@@ -15,6 +15,25 @@ fn external(v: &str) -> Result<String> {
         Ok(v.into())
     }
 }
+
+// A blank path expression is not itself a shape. Check its structure only
+// when a shape uses it via sh:path. Other SHACL predicates still require
+// compilation, including any target or constraint on the same blank node.
+fn starts_shape(id: &str, predicate: &str) -> bool {
+    let Some(name) = short(predicate) else {
+        return false;
+    };
+    !(id.starts_with("_:")
+        && matches!(
+            name,
+            "inversePath"
+                | "alternativePath"
+                | "zeroOrMorePath"
+                | "oneOrMorePath"
+                | "zeroOrOnePath"
+        ))
+}
+
 fn path(g: &Graph<'_>, v: &str) -> Result<PropertyPath> {
     if v.starts_with('<') {
         return Ok(PropertyPath {
@@ -22,10 +41,15 @@ fn path(g: &Graph<'_>, v: &str) -> Result<PropertyPath> {
             inverse: false,
         });
     }
-    if !v.starts_with("_:") || g.out.get(v).is_none_or(|map| map.len() != 1) {
+    let inverse = sh("inversePath");
+    if !v.starts_with("_:")
+        || g.out
+            .get(v)
+            .is_none_or(|map| map.len() != 1 || !map.contains_key(inverse.as_str()))
+    {
         return Err(invalid("unsupported SHACL property path"));
     }
-    let predicate = iri(g.one(v, &sh("inversePath"))?)?;
+    let predicate = iri(g.one(v, &inverse)?)?;
     Ok(PropertyPath {
         predicate,
         inverse: true,
@@ -199,9 +223,7 @@ impl Shapes {
         let mut compiled = BTreeMap::new();
         for (&id, values) in &g.out {
             budget.tick(1 + values.len())?;
-            if values
-                .keys()
-                .any(|p| short(p).is_some_and(|p| p != "inversePath"))
+            if values.keys().any(|p| starts_shape(id, p))
                 || g.values(id, TYPE, false)
                     .any(|ty| matches!(short(ty), Some("NodeShape" | "PropertyShape")))
             {
@@ -224,5 +246,64 @@ impl Shapes {
         }
         budget.check()?;
         Ok(Self { items: compiled })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(text: &str) -> Result<Vec<Fact>> {
+        let ttl = format!("@prefix : <urn:> . @prefix sh: <http://www.w3.org/ns/shacl#> . {text}");
+        Ok(
+            Document::parse_rdf(Format::Turtle, ttl.as_bytes(), None, &Budget::default())?
+                .assertions
+                .into_iter()
+                .map(|a| a.fact)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn detached_path_expressions_are_not_shapes() -> Result<()> {
+        let b = Budget::default();
+        let shapes = graph(
+            ":S a sh:NodeShape ; sh:targetNode :i, :j ; sh:class :C .
+             _:x sh:inversePath _:y . _:y sh:zeroOrMorePath ( _:y ) ; sh:zeroOrOnePath [] .
+             _:z sh:alternativePath ( :p ) . _:k sh:oneOrMorePath [] .",
+        )?;
+        let compiled = Shapes::compile(&shapes, &b)?;
+        assert_eq!(compiled.items.len(), 1);
+        let report = compiled.validate(&graph(":i a :C .")?, &b)?;
+        assert!(!report.conforms);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].focus_node, "<urn:j>");
+        assert_eq!(report.results[0].value.as_deref(), Some("<urn:j>"));
+        assert_eq!(report.results[0].source_shape, "<urn:S>");
+        Ok(())
+    }
+
+    #[test]
+    fn referenced_paths_and_shapes_still_fail_closed() -> Result<()> {
+        for invalid in [
+            ":S sh:path [ sh:alternativePath ( :p :q ) ] .",
+            ":S sh:path [ sh:oneOrMorePath :p ] .",
+            ":S sh:path [ sh:zeroOrOnePath :p ] .",
+            ":S sh:path [ sh:zeroOrMorePath :p ] .",
+            ":S sh:path [ sh:inversePath [ sh:inversePath :p ] ] .",
+            ":S sh:path [ sh:inversePath :p ; sh:alternativePath ( :p :q ) ] .",
+            ":S sh:property [ sh:zeroOrOnePath :p ] .",
+            "[] a sh:PropertyShape ; sh:zeroOrOnePath :p .",
+            "[] sh:targetNode :i ; sh:alternativePath ( :q ) .",
+            "[] sh:class :C ; sh:zeroOrMorePath :p .",
+            ":S sh:targetNode :i . [] sh:unknownPath :p .",
+            "[] sh:alternativePath ( :p :q ) .",
+        ] {
+            assert!(
+                Shapes::compile(&graph(invalid)?, &Budget::default()).is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
     }
 }

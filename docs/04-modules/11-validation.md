@@ -21,6 +21,8 @@
 - `sh:datatype` 限 string、integer、decimal、boolean、date 和 rdf:langString。日期限定无时区、四位非零年份的公历年月日。不能用这个日期子集验证带时区输入。IRI、字面量的词法和语言须符合[交换合同](09-rdf-skos.md)。
 - 不接受跨图空白节点目标、命名图直接混检、复合路径、任意 SPARQL 约束、脚本或未支持的 SHACL 谓词。标注消息不参与判定。该子集不覆盖完整 SHACL Core。运行 `cargo test --locked -p pavodb-knowledge --test validation` 复验。
 
+形状图中孤立的路径表达式空白节点不会自行成为形状。形状经 `sh:path` 引用路径时才检查该路径的结构，仍只支持直接谓词和单谓词逆向路径。路径构造和显式形状类型、目标或约束混用时也会校验，不能借此隐藏错误。运行 `cargo test --locked -p pavodb-knowledge --lib validation::compile` 复查未使用的畸形路径及已引用路径的拒绝行为。
+
 ## 三、增量复核
 
 用 `Shapes::baseline` 建立不可变校验快照。`ValidatedGraph::refresh` 接收下一份完整集合，检查新旧对称差涉及的主体和客体，覆盖直接路径、逆向路径以及基于谓词的动态目标。未受影响的违规项原样保留并重新排序。类型或子类关系变化时全检。切换形状或视图规则时重新建立基线。增量只缩小逐目标约束检查，建立数据索引和识别目标仍会读入整图。预算失败或取消不会修改之前的结果。
