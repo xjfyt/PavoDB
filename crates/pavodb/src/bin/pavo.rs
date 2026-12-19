@@ -1,49 +1,320 @@
-//! Local line-oriented Cypher shell. Scripts must contain one statement per line.
-use pavodb::{Database, Params, json};
-use std::io::{self, BufRead, Write};
+//! PavoDB's local CLI. The legacy stdin protocol still uses one statement per line.
+#[path = "pavo/format.rs"]
+mod format;
+#[path = "pavo/script.rs"]
+mod script;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let path = args.next().unwrap_or_else(|| ":memory:".into());
-    if path == "--copy" {
-        let (Some(source), Some(target), None) = (args.next(), args.next(), args.next()) else {
-            return Err("usage: pavo --copy SOURCE NEW_DIRECTORY".into());
-        };
-        let output = Database::open_read_only(source)?.copy_to(target)?;
-        println!("{}", output.display());
-        return Ok(());
+use format::Format;
+use pavodb::{Database, Params, Session, Value};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::process::ExitCode;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
+pavo --copy SOURCE NEW_DIRECTORY
+
+  --read-only          Open an existing database without writing or recovery
+  -c, --execute QUERY  Execute one Cypher statement
+  -f, --file PATH      Execute a UTF-8, semicolon-delimited script
+  --script             Read a semicolon-delimited script from stdin
+  --params JSON        Bind a JSON object to all queries
+  --params-file PATH   Read the JSON object from a file (up to 4 MiB)
+  --format FORMAT      json (one object per statement), csv or table
+  --atomic             Commit the entire input as one transaction on success
+  -h, --help           Print usage and exit
+
+Without a path, use a temporary in-memory database. A writable path may be
+created. Piped input defaults to JSON output and one statement per line.
+The terminal uses tables and semicolons. A script may omit the last semicolon.
+Each statement is limited to 1 MiB. CSV is raw data with a header per result.
+
+Commands on separate lines:
+  :tables  :stats  :procedures  :schema TABLE  :explain QUERY  :help  :quit
+  :begin  :begin read  :commit  :rollback
+Transactions cannot be nested. A script error or unfinished transaction exits
+with failure. Prior commits remain. With --atomic, output is provisional until
+successful exit. Do not include manual transaction commands with --atomic."#;
+
+enum Source {
+    Stdin,
+    Script,
+    File(File),
+    Execute(String),
+}
+
+#[derive(Default)]
+struct Options {
+    path: Option<String>,
+    source: Option<Source>,
+    params: Option<Params>,
+    format: Option<Format>,
+    read_only: bool,
+    atomic: bool,
+}
+
+fn bind(input: &str) -> Result<Params> {
+    if input.len() > 4 * 1024 * 1024 {
+        return Err("parameters exceed 4 MiB".into());
     }
-    if path == "--help" || args.next().is_some() {
-        println!(
-            "pavo [DATABASE.pavo | :memory:]\npavo --copy SOURCE NEW_DIRECTORY\nRead one Cypher statement per line. Transaction commands: :begin :commit :rollback"
-        );
-        return Ok(());
+    match input.parse::<Value>()? {
+        Value::Object(values) => Ok(values),
+        _ => Err("expected a JSON parameter object".into()),
+    }
+}
+
+fn once<T>(slot: &mut Option<T>, value: T, message: &str) -> Result<()> {
+    if slot.replace(value).is_some() {
+        return Err(message.into());
+    }
+    Ok(())
+}
+
+impl Options {
+    fn parse(args: Vec<String>) -> Result<Self> {
+        let mut opts = Self::default();
+        let mut args = args.into_iter();
+        let mut positional = false;
+        while let Some(arg) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("missing argument to {arg}"))
+            };
+            match if positional { "" } else { arg.as_str() } {
+                "--" => positional = true,
+                "--read-only" => opts.read_only = true,
+                "--atomic" => opts.atomic = true,
+                "-c" | "--execute" | "-f" | "--file" | "--script" => {
+                    let source = match arg.as_str() {
+                        "--script" => Source::Script,
+                        "-c" | "--execute" => Source::Execute(value()?),
+                        _ => Source::File(File::open(value()?)?),
+                    };
+                    once(&mut opts.source, source, "use only one input source")?;
+                }
+                "--params" | "--params-file" => {
+                    let mut input = value()?;
+                    if arg == "--params-file" {
+                        let file = File::open(&input)?;
+                        input.clear();
+                        file.take(4 * 1024 * 1024 + 1).read_to_string(&mut input)?;
+                    }
+                    once(
+                        &mut opts.params,
+                        bind(&input)?,
+                        "use only one parameter object",
+                    )?;
+                }
+                "--format" => {
+                    let format = match value()?.as_str() {
+                        "json" => Format::Json,
+                        "table" => Format::Table,
+                        "csv" => Format::Csv,
+                        _ => return Err("expected --format json, csv or table".into()),
+                    };
+                    once(&mut opts.format, format, "use only one output format")?;
+                }
+                s if s.starts_with('-') => return Err(format!("unknown option {s}").into()),
+                _ => once(&mut opts.path, arg, "supply only one database path")?,
+            }
+        }
+        Ok(opts)
+    }
+}
+
+struct Shell<W> {
+    session: Session,
+    read_only: bool,
+    atomic: bool,
+    params: Params,
+    format: Format,
+    writer: W,
+}
+
+impl<W: Write> Shell<W> {
+    fn execute(&mut self, statement: &str) -> Result<()> {
+        let out = match statement {
+            ":begin" | ":begin read" | ":commit" | ":rollback" => {
+                if self.atomic {
+                    return Err("manual transaction commands conflict with --atomic".into());
+                }
+                match statement {
+                    ":commit" => self.session.commit()?,
+                    ":rollback" => self.session.rollback()?,
+                    _ => self
+                        .session
+                        .begin(self.read_only || statement == ":begin read")?,
+                }
+                return Ok(());
+            }
+            ":help" => {
+                eprintln!("{HELP}");
+                return Ok(());
+            }
+            ":stats" => self.session.call("pavo.stats", Params::new())?,
+            ":tables" => self.session.call("pavo.tables", Params::new())?,
+            ":procedures" => self.session.call("pavo.procedures", Params::new())?,
+            s if s.starts_with(":explain ") => {
+                let prepared = self.session.prepare(s[9..].trim())?;
+                self.session.explain(&prepared, self.params.clone())?
+            }
+            s if s.starts_with(":schema ") => {
+                let name = s[8..].trim();
+                self.session.execute(
+                    "CALL table_info($table) RETURN *",
+                    Params::from_iter([("table".into(), Value::from(name))]),
+                )?
+            }
+            s if s.starts_with(':') => return Err("unknown command, see :help".into()),
+            query => self.session.execute(query, self.params.clone())?,
+        };
+        self.format.write(&mut self.writer, out)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn run(&mut self, source: Source, terminal: bool) -> Result<()> {
+        let stdin = io::stdin();
+        if self.atomic {
+            self.session.begin(self.read_only)?;
+        }
+        match source {
+            Source::Execute(query) => self.execute(query.trim())?,
+            Source::File(file) => self.input(BufReader::new(file), true, false)?,
+            Source::Script => self.input(stdin.lock(), true, false)?,
+            Source::Stdin => self.input(stdin.lock(), terminal, terminal)?,
+        }
+        if self.atomic {
+            self.session.commit()?;
+        } else if self.session.in_transaction() {
+            self.session.rollback()?;
+            return Err("uncommitted transaction rolled back".into());
+        }
+        Ok(())
+    }
+
+    fn input(&mut self, mut input: impl BufRead, script: bool, terminal: bool) -> Result<()> {
+        let mut buffer = script::Buffer::default();
+        let mut line = String::new();
+        let mut n = 0usize;
+        loop {
+            if terminal {
+                eprint!(
+                    "{}",
+                    if buffer.is_empty() {
+                        "pavo> "
+                    } else {
+                        " ...> "
+                    }
+                );
+            }
+            line.clear();
+            if input.by_ref().take(1_048_579).read_line(&mut line)? == 0 {
+                break;
+            }
+            n += 1;
+            if line.trim_end_matches(['\r', '\n']).len() > 1_048_576 || line.len() == 1_048_579 {
+                return Err(format!("line {n}: input line exceeds 1 MiB").into());
+            }
+            let trimmed = line.trim();
+            if buffer.is_empty() && (trimmed.is_empty() || !script && trimmed.starts_with("//")) {
+                continue;
+            }
+            if buffer.is_empty() && trimmed == ":quit" {
+                if !terminal || self.atomic {
+                    return Err(format!(
+                        "line {n}: :quit is only available in the non-atomic terminal"
+                    )
+                    .into());
+                }
+                break;
+            }
+            let had_tx = self.session.in_transaction();
+            let result = if !script || (buffer.is_empty() && trimmed.starts_with(':')) {
+                self.execute(trimmed)
+            } else {
+                buffer.push(&line, |query| self.execute(query))
+            };
+            if let Err(err) = result {
+                if !terminal || self.atomic || had_tx || self.session.in_transaction() {
+                    return Err(format!("line {n}: {err}").into());
+                }
+                eprintln!("line {n}: {err}");
+                buffer = script::Buffer::default();
+            }
+        }
+        if !buffer.is_empty() {
+            if terminal {
+                return Err("incomplete terminal input, missing ';'".into());
+            }
+            buffer
+                .finish(|query| self.execute(query))
+                .map_err(|e| format!("line {n}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn run() -> Result<()> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    match args.as_slice() {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        [flag, source, target] if flag == "--copy" => {
+            let output = Database::open_read_only(source)?.copy_to(target)?;
+            println!("{}", output.display());
+            return Ok(());
+        }
+        _ => {}
+    }
+    let opts = Options::parse(args)?;
+    let source = opts.source.unwrap_or(Source::Stdin);
+    let terminal = matches!(source, Source::Stdin) && io::stdin().is_terminal();
+    let format = opts
+        .format
+        .unwrap_or(if terminal && io::stdout().is_terminal() {
+            Format::Table
+        } else {
+            Format::Json
+        });
+    let path = opts.path.as_deref().unwrap_or(":memory:");
+    if opts.read_only && path == ":memory:" {
+        return Err("--read-only requires an existing file".into());
     }
     let db = if path == ":memory:" {
         Database::memory()
+    } else if opts.read_only {
+        Database::open_read_only(path)?
     } else {
         Database::open(path)?
     };
-    let mut session = db.session();
-    let mut stdout = io::stdout().lock();
-    for (i, line) in io::stdin().lock().lines().enumerate() {
-        let line = line?;
-        let query = line.trim();
-        match query {
-            "" => continue,
-            ":begin" => session.begin(false)?,
-            ":commit" => session.commit()?,
-            ":rollback" => session.rollback()?,
-            _ => {
-                let out = session
-                    .execute(query, Params::new())
-                    .map_err(|e| format!("line {}: {e}", i + 1))?;
-                writeln!(stdout, "{}", json!({"columns":out.columns,"rows":out.rows}))?;
-            }
+    let mut shell = Shell {
+        session: db.session(),
+        params: opts.params.unwrap_or_default(),
+        atomic: opts.atomic,
+        read_only: opts.read_only,
+        format,
+        writer: BufWriter::new(io::stdout().lock()),
+    };
+    let result = shell.run(source, terminal);
+    if result.is_err() && shell.session.in_transaction() {
+        shell.session.rollback()?;
+        eprintln!("transaction rolled back");
+    }
+    result
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pavo: {error}");
+            ExitCode::FAILURE
         }
     }
-    if session.in_transaction() {
-        return Err("uncommitted transaction rolled back".into());
-    }
-    Ok(())
 }

@@ -1,15 +1,38 @@
 # 宿主与工具
 
-> **对应代码** — `crates/pavodb/src/bin/pavo.rs`、`prototypes/runner` 与 `prototypes/hosts`
+> **对应代码** — `crates/pavodb/src/bin/pavo.rs`、`prototypes/runner`、`crates/pavodb-server` 与 `prototypes/hosts`
 > **维护提示** — 新增宿主、分发形式或 AtlasGraph 对接行为时更新
 > **最后验证** — 2026-12-19
 
 ## 一、桌面与开发工具
 
 - Rust 库是默认入口。[会话](../10-developer-api/00-overview.md) 在宿主进程内执行，不监听网络。同步 API 可能阻塞，异步应用应交给合适的工作线程。
-- `pavo [路径]` 读取标准输入，每行一条语句，输出列名与行的 JSON。默认内存库。`:begin`、`:commit`、`:rollback` 必须独占一行。首个错误终止脚本，未提交事务在退出时丢弃，已提交写入保留。可用[文章图脚本](../../examples/knowledge.cypher)起步。
+- [C ABI](../../crates/pavodb-ffi/README.md) 适用于支持 C 调用约定的宿主。[独立 HTTP 服务](01-http.md)适用于共享一个数据库文件的多客户端，默认只读，需要单独启动。两者均可独立关闭默认分析特性。
+- `pavo [路径]` 默认内存库。管道输入保持每行一条语句和 JSON 输出。可用[文章图脚本](../../examples/knowledge.cypher)起步。
 - [MCP](../../tools/mcp/README.md) 用于本机 Agent 只读访问副本。服务不启动 HTTP。使用 [Python](../../tools/python/README.md)、[TypeScript](../../tools/typescript/README.md) 或 [RDF 工具](../../tools/rdf/README.md) 时，应显式选择可写工作库和只读副本。
 - [pavo-runner](../../prototypes/runner/README.md) 在可信本地进程间使用 JSONL，支持参数、句柄、事务及结果分页。不要直接开放给网络。文件路径由调用者选择。
+
+### 1、独立命令行
+
+从仓库根目录运行 `cargo build --locked -p pavodb`。以下示例在独立目录建库并只读查询。
+
+```bash
+dir=$(mktemp -d)
+target/debug/pavo --script --atomic "$dir/demo.pavo" <<'CYPHER'
+CREATE NODE TABLE V(id INT64 PRIMARY KEY, score INT64);
+UNWIND [1,2,3] AS i
+CREATE (:V {id:i,score:i*10});
+CYPHER
+target/debug/pavo --read-only "$dir/demo.pavo" --params '{"k":2}' \
+  -c 'MATCH (v:V {id:$k}) RETURN v.id,v.score' --format csv
+target/debug/pavo --read-only "$dir/demo.pavo" --format table \
+  -c ':explain MATCH (v:V) RETURN v.score ORDER BY v.score DESC LIMIT 1'
+```
+
+- `-c/--execute` 运行一条语句。`-f/--file PATH` 和 `--script` 分别从文件及标准输入读取 UTF-8 分号脚本，最后一个分号可省略。交互终端支持跨行语句，以分号结束。单行和单条各限 1 MiB。`--params` 或 `--params-file` 提供至多 4 MiB 的 JSON 参数对象，在同一次调用中复用。敏感值使用受保护的文件。
+- `--format json|csv|table` 控制输出。交互默认表格，表格截断长值。CSV 每个有列结果都有表头，NULL 留空，空串为双引号，复合值为 JSON。CSV 保留原始数据，不处理电子表格公式。
+- 独占一行的命令有 `:tables`、`:stats`、`:schema V`、`:procedures`、`:explain QUERY`、`:begin`、`:begin read`、`:commit`、`:rollback` 和 `:help`。普通交互可用 `:quit`。`--read-only` 仅打开已有库。文件复制使用独立入口 `pavo --copy SOURCE NEW_DIRECTORY`。
+- `--atomic` 让整段输入共享事务，不能与手工事务命令混合，输出在成功退出前为暂定。脚本首错或事务未关闭时退出失败，回滚未提交内容。未加 `--atomic` 时先前提交仍保留。
 
 ## 二、浏览器
 

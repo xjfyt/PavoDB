@@ -28,7 +28,7 @@ fn main() -> Result<()> {
 
 ## 二、事务与失败
 
-- `Database::open(path)` 只接受新路径或本版本文件。读事务 `begin(true)` 固定快照。写事务 `begin(false)` 可读己写，已有写者时立即报错。不可嵌套。
+- `Database::open(path)` 打开或创建。`create_new` 仅排他新建，`open_existing` 仅独占打开已有库，`is_read_only` 报告句柄是否禁止写入。旧版 v1 始终只读。读事务 `begin(true)` 固定快照。写事务 `begin(false)` 可读己写，已有写者时立即报错。不可嵌套。
 - `execute` 和 `run` 默认自动提交。显式事务中执行失败后只能 `rollback` 或放弃会话。单独调用 `prepare` 只解析文本。显式事务的 `commit` 同步发布，放弃会话丢弃未提交数据。
 - `run_with_budget` 接受 `&Budget`。可将克隆传给其他线程调用 `cancel`。执行在检查点停止，提交开始后不支持中断。预算按次新建，克隆共享计数。
 - `Error.stage` 区分 `parse`、`bind`、`constraint`、`transaction`、`execute`、`unsupported`、`budget`、`cancelled`、`storage`。进程协议另有 `protocol`。提交结果不明时关闭并重开核对，勿自动重放写入。
@@ -55,3 +55,11 @@ fn main() -> Result<()> {
 支持 `SET n.name = $name`、`REMOVE n.name` 和 `MERGE ... ON CREATE SET ... ON MATCH SET ...`。字段须已声明，主键不可更新。删除可空属性使字段回到 NULL。与建图一样，显式事务出错后回滚。
 
 `Database::open_read_only(path)` 使用文件只读模式，不创建缺失文件，不修复不干净的库。调用 `db.copy_to(new_directory)` 将最近已提交的快照复制到新目录的 `graph.pavo`，关闭重开后核对图内容及身份。返回路径前不切换使用者。目标目录必须不存在，失败时可能留下半成品，请换新路径。v1 文件通过此方式写出 v2 格式。
+
+## 六、批量写入与逻辑计划
+
+- [批量 API 与示例](../../crates/pavodb/src/bulk.rs)接收 `session.bulk_insert(nodes, edges, &budget)`，直接处理迭代器，先写 `BulkNode` 再写 `BulkEdge`。边用 `(表名, 主键值)` 指定两端，保留整数或字符串类型。目标表需要提前声明。重复主键、端点缺失、约束或预算错误回滚整批。`try_bulk_insert` 可接收有失败返回值的行解码器。迭代器工作期间占用单写者，取消点在行之间。大输入按事务规模选择分批策略。
+- 返回的 `BulkIds.nodes` 和 `BulkIds.edges` 分别保持输入顺序。自动提交模式成功即已提交，显式事务中身份在提交前临时有效，失败后应回滚。Cypher 中以 `MATCH` 找端点再 `CREATE` 的语句会跳过没有匹配的行，直接批量接口要求每行都可写。
+- `session.explain(&prepared, params)` 按当前事务视图或已提交快照绑定。返回列 `branch, operator, detail`。普通语句及联合结果使用分支 0，联合子句从 1 编号。可解释 DDL 和写语句，不执行表达式、过程或更新。解释失败不改变事务状态。解析和绑定仍会拒绝无效输入，过程仅核验注册与参数外形，执行期选项及约束仍以实际调用为准。
+- 计划显示逻辑算子，包括 `PrimaryKeySeek`、`PrimaryKeyLink`、`NodeCount`、`EdgeCount`、`NodeProjection` 和 `TopK`。一般 `Match` 仍可在执行中按前序绑定或小集合选择索引。计划不含成本估计、运行计时或参数值。该接口通过 [CLI](../11-hosts/00-overview.md) 的 `:explain` 和 [HTTP](../11-hosts/01-http.md) 的 `/v1/explain` 提供，未扩展 Cypher 文法中的 `EXPLAIN` 语句。
+- 非 Rust 宿主也可在同一进程使用 [C ABI v1](../../crates/pavodb-ffi/README.md)，或通过 [JSONL](../../prototypes/runner/README.md) 使用独立进程。入口的自动提交、凭据和结果上限按各接口约定。

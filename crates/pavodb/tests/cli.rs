@@ -1,0 +1,210 @@
+use pavodb::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SETUP: &str =
+    ":begin\nCREATE NODE TABLE V(id INT64, PRIMARY KEY(id))\nCREATE (:V {id:1})\n:commit\n";
+const QUERY: &str = "MATCH (v:V) RETURN v.id AS id";
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pavo-cli-{}-{time}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).into_os_string().into_string().unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn invoke(args: &[&str], input: &str, success: bool) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pavo"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{args:?}: {stdout}, {stderr}"
+    );
+    if success {
+        stdout
+    } else {
+        assert!(!stderr.is_empty());
+        stderr
+    }
+}
+
+fn run(args: &[&str], input: &str) -> Vec<Value> {
+    invoke(args, input, true)
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn line_protocol_and_introspection() {
+    let input = format!(
+        "{SETUP}{QUERY}\n:begin read\n:tables\n:schema V\n:stats\n:procedures\n:rollback\n"
+    );
+    let out = run(&[":memory:"], &input);
+    assert_eq!(out.len(), 7);
+    assert_eq!(out[2], json!({"columns":["id"],"rows":[[1]]}));
+    assert_eq!(out[3]["rows"][0][0], "V");
+    assert_eq!(out[4]["rows"][0][1], "id");
+    assert_eq!(out[5]["rows"][0][0], 1);
+    assert!(
+        out[6]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r[0] == "pavo.stats")
+    );
+}
+
+#[test]
+fn script_delimiters_preserve_quoted_text_and_comments() {
+    let out = run(
+        &["--script"],
+        r#"
+    // ignore ;
+    RETURN/* ;
+    */'a;''b' AS `x;y`; RETURN
+    "c\";d" AS text; // ignored ;
+    RETURN '/* ; */' AS s"#,
+    );
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0], json!({"columns":["x;y"],"rows":[["a;'b"]]}));
+    assert_eq!(out[1]["rows"], json!([["c\";d"]]));
+    assert_eq!(out[2]["rows"], json!([["/* ; */"]]));
+    for input in ["RETURN 1; /*", "RETURN 'x;", "RETURN `foo;"] {
+        assert!(invoke(&["--script"], input, false).contains("unterminated"));
+    }
+}
+
+#[test]
+fn atomic_and_unfinished_writes_roll_back_on_errors() {
+    let dir = Temp::new();
+    let db = dir.path("test.pavo");
+    run(&[&db], SETUP);
+    let err = invoke(
+        &[&db, "--script", "--atomic"],
+        "CREATE (:V {id:2});\nCREATE (:V {id:1});",
+        false,
+    );
+    assert!(
+        err.contains("line 2") && err.contains("rolled back"),
+        "{err}"
+    );
+    let err = invoke(&[&db], ":begin\nCREATE (:V {id:3})\n", false);
+    assert!(err.contains("uncommitted"));
+    invoke(&[&db, "--atomic"], "CREATE (:V {id:4})\n:commit\n", false);
+    invoke(
+        &[&db, "--script", "--atomic"],
+        "CREATE (:V {id:5}); /*",
+        false,
+    );
+    assert_eq!(run(&[&db, "-c", QUERY], "")[0]["rows"], json!([[1]]));
+}
+
+#[test]
+fn read_only_and_copy_preserve_source() {
+    let dir = Temp::new();
+    let db = dir.path("test.pavo");
+    let target = dir.path("backup");
+    invoke(&[&db, "--read-only", "-c", QUERY], "", false);
+    assert!(!std::path::Path::new(&db).exists());
+    run(&[&db], SETUP);
+    let bytes = fs::read(&db).unwrap();
+    invoke(&[&db, "--read-only", "-c", "CREATE (:V {id:2})"], "", false);
+    run(&[&db, "--read-only", "--atomic"], QUERY);
+    invoke(&["--copy", &db, &target], "", true);
+    invoke(&["--copy", &db, &target], "", false);
+    let copied = dir.path("backup/graph.pavo");
+    assert_eq!(
+        run(&["--read-only", &copied, "-c", QUERY], "")[0]["rows"],
+        json!([[1]])
+    );
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+}
+
+#[test]
+fn file_script_and_bound_parameters() {
+    let dir = Temp::new();
+    let query = dir.path("query.cypher");
+    let params = dir.path("params.json");
+    fs::write(&query, "RETURN $s AS txt;\nRETURN $x\nAS n;").unwrap();
+    fs::write(&params, r#"{"s":"'; RETURN true;","x":42}"#).unwrap();
+    let out = run(&["--atomic", "-f", &query, "--params-file", &params], "");
+    assert_eq!(out[0]["rows"], json!([["'; RETURN true;"]]));
+    assert_eq!(out[1]["rows"], json!([[42]]));
+}
+
+#[test]
+fn csv_quotes_records_and_table_escapes_controls() {
+    let csv = invoke(
+        &[
+            "--format",
+            "csv",
+            "--params",
+            r#"{"a":"a,\"b\"\nc"}"#,
+            "-c",
+            "RETURN $a AS a, NULL AS b, '' AS c",
+        ],
+        "",
+        true,
+    );
+    assert_eq!(csv, "a,b,c\r\n\"a,\"\"b\"\"\nc\",,\"\"\r\n");
+    let table = invoke(
+        &[
+            "--format",
+            "table",
+            "--params",
+            r#"{"s":"图\u001b\n"}"#,
+            "-c",
+            "RETURN $s AS text",
+        ],
+        "",
+        true,
+    );
+    assert!(table.contains("图") && table.contains("1 row(s)") && !table.contains('\x1b'));
+}
+
+#[test]
+fn invalid_options_fail_before_creating_files() {
+    let dir = Temp::new();
+    let db = dir.path("test.pavo");
+    invoke(&[&db, "--format", "tsv"], "", false);
+    invoke(&[&db, "--params", "null"], "", false);
+    invoke(&[&db, "--script", "-c", "RETURN 1"], "", false);
+    invoke(&[&db, "--file", &dir.path("missing.cypher")], "", false);
+    invoke(&["--read-only"], "", false);
+    assert!(!std::path::Path::new(&db).exists());
+    assert!(invoke(&["--help"], "", true).contains(":schema"));
+}
