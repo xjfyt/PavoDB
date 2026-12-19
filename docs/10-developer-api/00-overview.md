@@ -30,6 +30,8 @@ fn main() -> Result<()> {
 
 需要按表、行和字段建立只读事务时，见[按可见范围读取](01-projected-reads.md)。宿主还需按已解析的调用名授权，并在权限变化后废弃旧事务。
 
+- `StoreOptions::new(bytes)?.with_max_open_records(n)` 限制 v2 整库打开时节点和边的总数，超限在解码实体前返回 `budget`。默认只检查逻辑字节。启用计数预查后拒绝 v1。该选项不限制已打开的写入、按需读取或进程内存。
+- `PointWriter` 与 `PointSnapshot` 供受信调用方在已建索引的 v2 库上按需修改一个节点的等长整数。打开先独占并完整校验。旧快照保持原值。只接受无约束目录中的非主键、非索引、原值非空 `INT64` 字段，修改前后 JSON 编码长度必须一致。详见[按需点写与故障处理](../../prototypes/storage/TRANSACTIONS.md)与[回归](../../crates/pavodb/tests/point_writer.rs)。
 - `Database::open(path)` 打开或创建。`create_new` 仅排他新建，`open_existing` 仅独占打开已有库，`is_read_only` 报告句柄是否禁止写入。旧版 v1 始终只读。读事务 `begin(true)` 固定快照。写事务 `begin(false)` 可读己写，已有写者时立即报错。不可嵌套。
 - `execute` 和 `run` 默认自动提交。显式事务中执行失败后只能 `rollback` 或放弃会话。执行出错会立即丢弃未提交数据并释放快照或写者，`in_transaction()` 仍为真，直至 `rollback`。宿主在提交前遇到结果编码等外部失败时可调用 `session.mark_rollback_only()` 达到同一效果。它可以重复调用，事务外无副作用。单独调用 `prepare` 只解析文本。显式事务的 `commit` 同步发布，放弃会话丢弃未提交数据。
 - `run_with_budget` 接受 `&Budget`。可将克隆传给其他线程调用 `cancel`。执行在检查点停止，提交开始后不支持中断。预算按次新建，克隆共享计数。
@@ -37,7 +39,7 @@ fn main() -> Result<()> {
 
 ## 三、方言
 
-参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *`、`CALL show_constraints('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持顶层 count、sum、avg、min、max、collect。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
+参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *`、`CALL show_constraints('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持 count、sum、avg、min、max、collect，也可在分组后组合标量表达式。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
 
 缺参数默认在绑定时报错。仅为验证或适配旧查询，事务外调用 `session.set_missing_parameters_as_null(true)?`。此选项在执行时生效，含已准备语句和写入。在查询、过滤、赋值等每个独立表达式中，只要含未提供的参数，整个表达式在绑定前替换成 NULL。显式传入 NULL 则按普通表达式求值。示例 `RETURN $x IS NULL` 在缺少 x 时得到 NULL，传入 `{"x":null}` 时得到 true。过程仍检查自身必需参数。此行为可能掩盖表达式内其他错误，也可能清空可空属性。勿在未知写入脚本上开启。验证边界见[对照报告](../08-progress/04-m2-integration.md)。
 

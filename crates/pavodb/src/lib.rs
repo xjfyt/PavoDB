@@ -30,7 +30,7 @@ pub use pavodb_contracts::{Budget, Direction, Error, Output, Params, Result, Val
 use pavodb_contracts::{Expr, Graph, Statement};
 use pavodb_language::Parsed;
 pub use pavodb_storage::StoreOptions;
-pub use pavodb_storage::{RecordInfo, RecordKind, RecordReader};
+pub use pavodb_storage::{PointSnapshot, PointWriter, RecordInfo, RecordKind, RecordReader};
 use pavodb_storage::{Store, WriteTxn};
 use std::path::Path;
 use std::sync::Arc;
