@@ -8,7 +8,11 @@ fn segmented(c: char) -> bool {
         0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x323af)
 }
 
-fn tokens(input: &str, budget: &Budget, mut accept: impl FnMut(&str, usize)) -> Result<usize> {
+pub(crate) fn tokens(
+    input: &str,
+    budget: &Budget,
+    mut accept: impl FnMut(&str, usize),
+) -> Result<usize> {
     budget.tick(1 + input.len() / 32)?;
     budget.charge(input.len().saturating_mul(3))?;
     let mut count = 0;

@@ -2,12 +2,13 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-mod lexical;
+mod global;
+pub(crate) mod lexical;
 #[cfg(test)]
 mod tests;
-mod vectors;
+pub(crate) mod vectors;
 
-pub const NAMES: &[&str] = &["rag.search", "rag.context"];
+pub const NAMES: &[&str] = &["rag.search", "rag.context", "rag.global"];
 
 #[derive(Clone, Default)]
 struct Hit {
@@ -71,9 +72,21 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
         "rrfK",
         "snippetChars",
         "sourceField",
+        "maxPerSource",
     ];
     if name == "rag.context" {
         keys.extend(["maxNodes", "hops", "maxChars", "evidenceField"]);
+    }
+    if name == "rag.global" {
+        keys.extend([
+            "maxChars",
+            "evidenceField",
+            "maxEvidence",
+            "perCommunity",
+            "resolution",
+            "maxIterations",
+            "maxLevels",
+        ]);
     }
     check_keys(opts, &keys)?;
     let cfg = Config {
@@ -90,7 +103,11 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
     if cfg.fields.iter().any(|s| s.starts_with('_')) {
         return Err(invalid("fields must name user properties"));
     }
-    let hits = search(g, opts, &cfg, budget)?;
+    let mut hits = search(g, opts, &cfg, budget)?;
+    if name == "rag.global" {
+        return global::aggregate(g, opts, &cfg, hits, budget);
+    }
+    hits.truncate(cfg.top_k);
     if name == "rag.context" {
         return context(g, opts, &cfg, hits, budget);
     }
@@ -183,8 +200,56 @@ fn search(g: &Projection<'_>, opts: &Props, cfg: &Config<'_>, budget: &Budget) -
     }
     budget.check()?;
     hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
-    hits.truncate(cfg.top_k);
+    if opts.contains_key("maxPerSource") {
+        let cap = limit(opts, "maxPerSource", 1, 1000)?;
+        return diversify(hits, g, cfg, cap, budget);
+    }
     Ok(hits)
+}
+
+// Apply the quota after fusion, before topK. Do not collapse documents that
+// have unknown provenance into a single source or merge numeric and text IDs.
+fn diversify(
+    hits: Vec<Hit>,
+    g: &Projection<'_>,
+    cfg: &Config<'_>,
+    cap: usize,
+    budget: &Budget,
+) -> Result<Vec<Hit>> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key<'a> {
+        Text(&'a str),
+        Id(i64),
+    }
+    let mut counts = BTreeMap::new();
+    budget.charge(hits.len().saturating_mul(size_of::<Hit>()))?;
+    let mut kept = Vec::with_capacity(hits.len());
+    for hit in hits {
+        budget.tick(1)?;
+        let value = &g.nodes[hit.index][cfg.source];
+        let key = match value {
+            Value::Null => None,
+            Value::String(s) => {
+                budget.tick(s.len() / 32)?;
+                (!s.trim().is_empty()).then_some(Key::Text(s))
+            }
+            _ => Some(Key::Id(value.as_i64().ok_or_else(|| {
+                invalid("maxPerSource requires STRING or INT64 sources")
+            })?)),
+        };
+        if let Some(key) = key {
+            let count = counts.entry(key).or_insert(0);
+            if *count == 0 {
+                budget.charge(96)?;
+            }
+            if *count == cap {
+                continue;
+            }
+            *count += 1;
+        }
+        kept.push(hit);
+    }
+    Ok(kept)
 }
 
 fn str_len(v: &Value) -> usize {
@@ -233,6 +298,26 @@ fn excerpt(
             .unwrap_or_default()
     };
     clip(text, cfg.excerpt, remaining, budget)
+}
+
+fn fact(
+    edge: &Value,
+    id: u64,
+    field: &str,
+    excerpt: usize,
+    remaining: &mut usize,
+    budget: &Budget,
+) -> Result<Value> {
+    budget.charge(512 + str_len(&edge["_label"]))?;
+    let text = if let Some(s) = edge[field].as_str() {
+        Value::String(clip(s, excerpt, remaining, budget)?)
+    } else {
+        Value::Null
+    };
+    let mut item =
+        json!({"edgeId":id,"label":edge["_label"],"source":edge["_src"],"target":edge["_dst"]});
+    item["text"] = text;
+    Ok(item)
 }
 
 struct Visit {
@@ -285,14 +370,14 @@ fn context(
         let mut facts = Vec::new();
         for id in &path.edges {
             budget.tick(1)?;
-            let edge = &g.graph.edges[id];
-            budget.charge(512 + str_len(&edge["_label"]))?;
-            let fact = if let Some(s) = edge[evidence].as_str() {
-                json!(clip(s, cfg.excerpt, &mut remaining, budget)?)
-            } else {
-                Value::Null
-            };
-            facts.push(json!({"edgeId":id,"label":edge["_label"],"source":edge["_src"],"target":edge["_dst"],"text":fact}));
+            facts.push(fact(
+                &g.graph.edges[id],
+                *id,
+                evidence,
+                cfg.excerpt,
+                &mut remaining,
+                budget,
+            )?);
         }
         rows.push(vec![
             json!(g.ids[i]),

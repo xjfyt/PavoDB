@@ -204,3 +204,160 @@ fn bad_queries_fail_without_partial_results() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn global_uses_every_hit_before_ranking_groups_and_preserves_ties() -> Result<()> {
+    let mut graph = corpus()?;
+    graph.insert_node("Doc", props(json!({"id":"d","embedding":"[1,0]"})))?;
+    let mut opts = props(json!({
+        "vector":[1,0], "vectors":{"1":[1,0],"2":[1,0]},
+        "directed":false, "topK":1, "perCommunity":2
+    }));
+    let invoke = |o: &Props| call("rag.global", &graph, o, &Budget::default());
+    let out = invoke(&opts)?;
+    assert_eq!(out.rows.len(), 1);
+    let first = &out.rows[0];
+    assert_eq!(first[0], 1);
+    assert_eq!(first[1], 3);
+    assert_eq!(first[2], 3);
+    assert_eq!(first[3], json!(2.0));
+    assert_eq!(first[4], true);
+    let matches = first[5].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["rank"], 1);
+    assert_eq!(matches[1]["rank"], 1);
+    assert_eq!(matches[0]["source"], "paper A");
+    assert_eq!(matches[1]["source"], "paper B");
+    assert_eq!(matches[1]["cosine"], json!(1.0));
+    let facts = first[6].as_array().unwrap();
+    assert_eq!(facts.len(), 5);
+    let ids: BTreeSet<_> = facts
+        .iter()
+        .map(|f| f["edgeId"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, BTreeSet::from([4, 5, 6, 7, 8]));
+    opts.insert("topK".into(), json!(2));
+    let all = invoke(&opts)?;
+    assert_eq!(all.rows[0], *first);
+    assert_eq!(all.rows[1][0], 9);
+    assert_eq!(all.rows[1][3], json!(1.0));
+    assert_eq!(all.rows[1][6], json!([]));
+    assert_eq!(all, invoke(&opts)?);
+    Ok(())
+}
+
+#[test]
+fn global_returns_incoming_evidence_with_source_and_budget() -> Result<()> {
+    let opts = json!({"query":"树冠","seedLabels":["Topic"]});
+    let outgoing = query("rag.global", opts.clone())?;
+    assert_eq!(outgoing.rows[0][6], json!([]));
+    let mut opts = opts;
+    opts["directed"] = json!(false);
+    opts["maxEvidence"] = json!(1);
+    opts["maxChars"] = json!(5);
+    let incoming = query("rag.global", opts.clone())?;
+    let row = &incoming.rows[0];
+    assert_eq!(row[5][0]["snippet"], "树冠覆盖");
+    assert_eq!(
+        row[6],
+        json!([{
+            "memberId":3, "peerId":1, "peerLabel":"Doc", "peerSource":"paper A",
+            "edgeId":4, "label":"Mentions", "source":1, "target":3, "text":"图"
+        }])
+    );
+    opts["edgeLabels"] = json!([]);
+    let isolated = query("rag.global", opts)?;
+    assert_eq!(isolated.rows[0][0], 3);
+    assert_eq!(isolated.rows[0][1], 1);
+    assert_eq!(isolated.rows[0][6], json!([]));
+    Ok(())
+}
+
+#[test]
+fn global_obeys_projection_time_and_zero_weight_edges() -> Result<()> {
+    let mut graph = corpus()?;
+    graph.create_table(
+        Schema {
+            name: "Links".into(),
+            fields: ["cost", "validTo"]
+                .map(|name| Field {
+                    name: name.into(),
+                    ty: "INT64".into(),
+                })
+                .to_vec(),
+            primary_key: None,
+            endpoints: vec![("Doc".into(), "Topic".into())],
+        },
+        false,
+    )?;
+    for (src, cost, end) in [(1, 2, 10), (1, 0, 15), (2, 1, 5)] {
+        graph.insert_edge("Links", src, 3, props(json!({"cost":cost,"validTo":end})))?;
+    }
+    let options = props(json!({
+        "query":"树冠", "directed":false, "edgeLabels":["Links"], "weight":"cost", "asOf":5
+    }));
+    let out = call("rag.global", &graph, &options, &Budget::default())?;
+    assert_eq!(out.rows[0][1], 2);
+    assert_eq!(out.rows[0][6].as_array().unwrap().len(), 1);
+    assert_eq!(out.rows[0][6][0]["edgeId"], 9);
+    Ok(())
+}
+
+#[test]
+fn source_quota_refills_after_dedup_and_keeps_unknown_origins() -> Result<()> {
+    let mut graph = corpus()?;
+    for (id, source) in [
+        ("d", json!("paper A")),
+        ("e", Value::Null),
+        ("f", json!("  ")),
+    ] {
+        graph.insert_node(
+            "Doc",
+            props(json!({"id":id, "source":source, "embedding":"[0,1]"})),
+        )?;
+    }
+    let mut opts = props(json!({"vector":[0,1],"topK":2}));
+    let invoke = |name: &str, o: &Props| call(name, &graph, o, &Budget::default());
+    assert_eq!(invoke("rag.search", &opts)?.rows[1][0], 9);
+    opts.insert("maxPerSource".into(), json!(1));
+    let rows = invoke("rag.search", &opts)?.rows;
+    assert_eq!(rows[0][0], 1);
+    assert_eq!(rows[1][0], 10);
+    let ctx = invoke("rag.context", &opts)?;
+    assert_eq!(ctx.rows[1][2], 10);
+    opts.insert("topK".into(), json!(10));
+    assert_eq!(invoke("rag.search", &opts)?.rows.len(), 5);
+    let clustered = invoke("rag.global", &opts)?;
+    assert_eq!(clustered.rows.len(), 3);
+    assert!(clustered.rows.iter().all(|r| r[0] != 9));
+    Ok(())
+}
+
+#[test]
+fn global_validates_limits_and_shares_work_budget() -> Result<()> {
+    for key in [
+        "maxPerSource",
+        "perCommunity",
+        "maxChars",
+        "maxEvidence",
+        "resolution",
+        "maxIterations",
+        "maxLevels",
+        "hops",
+    ] {
+        let mut opts = json!({"query":"nothing"});
+        opts[key] = json!(0);
+        assert_eq!(query("rag.global", opts).unwrap_err().stage, "bind");
+    }
+    let graph = corpus()?;
+    let opts = props(json!({"vector":[0,1]}));
+    let p = Projection::new(&graph, &opts, &Budget::default())?;
+    // 3 examined candidates, 2 query and 6 embedding dimensions, then
+    // insufficient remaining work to partition the projection.
+    let budget = Budget::new(11, 1024 * 1024);
+    assert_eq!(
+        run("rag.global", &p, &opts, &budget).unwrap_err().stage,
+        "budget"
+    );
+    Ok(())
+}

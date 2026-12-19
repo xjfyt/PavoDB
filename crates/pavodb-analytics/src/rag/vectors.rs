@@ -1,6 +1,6 @@
 use super::*;
 
-fn unit(value: &Value, dims: Option<usize>, budget: &Budget) -> Result<Vec<f64>> {
+pub(crate) fn unit(value: &Value, dims: Option<usize>, budget: &Budget) -> Result<Vec<f64>> {
     let items = value
         .as_array()
         .filter(|a| (1..=4096).contains(&a.len()))

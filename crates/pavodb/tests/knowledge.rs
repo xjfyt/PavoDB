@@ -134,7 +134,7 @@ fn interval_projection_is_half_open() -> Result<()> {
 fn procedure_list_matches_this_build() -> Result<()> {
     let mut s = sample()?;
     let rows = execute(&mut s, "CALL pavo.procedures() RETURN *")?.rows;
-    assert_eq!(rows.len(), if cfg!(feature = "analytics") { 34 } else { 3 });
+    assert_eq!(rows.len(), if cfg!(feature = "analytics") { 35 } else { 3 });
     assert!(rows.iter().all(|row| row[1] == true));
     assert!(rows.windows(2).all(|w| w[0][0].as_str() < w[1][0].as_str()));
     assert_eq!(
