@@ -82,6 +82,45 @@ fn equal(a: &Value, b: &Value, budget: &Budget) -> Result<Option<bool>> {
     Ok(result)
 }
 
+// ORDER BY needs an ordering even across types. Relational predicates
+// can be unknown instead. In a list comparison only the first unequal or
+// incomparable pair matters; the lengths decide after an equal prefix.
+fn range_order(a: &Value, b: &Value, budget: &Budget) -> Result<Option<Ordering>> {
+    use Value::*;
+    match (a, b) {
+        (Number(_), Number(_)) | (String(_), String(_)) | (Bool(_), Bool(_)) => {
+            Ok(Some(compare(a, b)))
+        }
+        (Array(left), Array(right)) => {
+            for (x, y) in left.iter().zip(right) {
+                budget.tick(1)?;
+                match range_order(x, y, budget)? {
+                    Some(Ordering::Equal) => {}
+                    order => return Ok(order),
+                }
+            }
+            Ok(Some(left.len().cmp(&right.len())))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn comparison(a: &Value, op: &str, b: &Value, budget: &Budget) -> Result<Option<bool>> {
+    if matches!(op, "=" | "<>") {
+        return Ok(equal(a, b, budget)?.map(|value| value == (op == "=")));
+    }
+    let Some(order) = range_order(a, b, budget)? else {
+        return Ok(None);
+    };
+    Ok(Some(match op {
+        "<" => order.is_lt(),
+        "<=" => order.is_le(),
+        ">" => order.is_gt(),
+        ">=" => order.is_ge(),
+        _ => return Err(invalid()),
+    }))
+}
+
 fn membership(a: &Value, b: &Value, budget: &Budget) -> Result<Value> {
     if b.is_null() {
         return Ok(Value::Null);
@@ -115,10 +154,6 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     Ok(match op {
-        ">" => json!(compare(&a, &b).is_gt()),
-        "<" => json!(compare(&a, &b).is_lt()),
-        ">=" => json!(compare(&a, &b).is_ge()),
-        "<=" => json!(compare(&a, &b).is_le()),
         "CONTAINS" | "STARTS WITH" | "ENDS WITH" => {
             let (x, y) = (
                 a.as_str().ok_or_else(invalid)?,
@@ -220,10 +255,9 @@ pub(crate) fn operand<'a>(
             let b = operand(r, row, params, budget)?;
             match op.as_str() {
                 "IN" => membership(&a, &b, budget)?,
-                "=" | "<>" => match equal(&a, &b, budget)? {
-                    Some(value) => Value::Bool(value == (op == "=")),
-                    None => Value::Null,
-                },
+                "=" | "<>" | "<" | "<=" | ">" | ">=" => {
+                    Value::from(comparison(&a, op, &b, budget)?)
+                }
                 _ => binary(a.into_owned(), op, b.into_owned())?,
             }
         }

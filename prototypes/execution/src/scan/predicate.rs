@@ -85,24 +85,17 @@ impl<'a> Predicate<'a> {
                 if a.is_null() || b.is_null() {
                     return Ok(None);
                 }
+                if matches!(*op, "=" | "<>" | "<" | ">" | "<=" | ">=") {
+                    return expr::comparison(a, op, b, budget);
+                }
+                let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
+                    return Err(Error::new("execute", "expected STRING"));
+                };
                 Some(match *op {
-                    "=" => expr::compare(a, b).is_eq(),
-                    "<>" => !expr::compare(a, b).is_eq(),
-                    "<" => expr::compare(a, b).is_lt(),
-                    ">" => expr::compare(a, b).is_gt(),
-                    "<=" => expr::compare(a, b).is_le(),
-                    ">=" => expr::compare(a, b).is_ge(),
-                    string_op => {
-                        let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
-                            return Err(Error::new("execute", "expected STRING"));
-                        };
-                        match string_op {
-                            "CONTAINS" => a.contains(b),
-                            "STARTS WITH" => a.starts_with(b),
-                            "ENDS WITH" => a.ends_with(b),
-                            _ => unreachable!("compiled comparison"),
-                        }
-                    }
+                    "CONTAINS" => a.contains(b),
+                    "STARTS WITH" => a.starts_with(b),
+                    "ENDS WITH" => a.ends_with(b),
+                    _ => unreachable!("compiled string comparison"),
                 })
             }
             Condition::Not(arg) => arg.evaluate(node, budget)?.map(|b| !b),
