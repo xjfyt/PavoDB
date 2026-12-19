@@ -1,0 +1,41 @@
+:root { font: 14px system-ui, sans-serif; color: #193340; background: #fff; --line: #dfe7ea }
+* { box-sizing: border-box }
+body { margin: 0; display: grid; grid-template-rows: auto 1fr; height: 100dvh }
+header, strong, #tools, form, #catalog button { display:flex; align-items:center; gap: 8px }
+header { padding: 14px 22px; color: white; background: #123441 }
+strong { font-size: 21px; letter-spacing: -.7px }
+i { width: 20px; height:20px; border-radius: 55% 50% 55% 8%; background:#43d3b4; border:5px solid #b6f5d9 }
+small { color:#a6e5da; font-weight: 600; margin-left:6px }
+form { margin-left:auto }
+button, input { color:inherit; border:1px solid var(--line); font:inherit; border-radius:7px; background:white; padding:8px 12px }
+input { color:#18334a; max-width: 46vw }
+button { cursor:pointer }
+button:hover { border-color: #42b699; color:#036b5c; background:#effaf6 }
+button[aria-pressed="true"], form button, #expand { color:white; background:#077a6a; border-color:transparent }
+main { display:grid; grid-template-columns: 205px minmax(0,1fr) 235px; min-height:0 }
+aside { overflow:auto; padding: 20px }
+h2 { font-size:15px; margin:0 0 15px }
+#totals { line-height:1.7; color:#3d5662 }
+#catalog button { width:100%; justify-content:space-between; padding:8px 3px; border:none; text-align:left; overflow-wrap:anywhere }
+#catalog h3 { font-size:12px; margin:24px 0 6px; color:#657985 }
+section { display:grid; grid-template-rows:auto 1fr auto; border-inline:1px solid var(--line); min-height:0 }
+#tools { padding:12px; gap:4px; border-bottom:1px solid var(--line) }
+#tools button { padding:7px 10px }
+#all { margin-right:auto }
+#view { position:relative; overflow:hidden; background:radial-gradient(circle, #d8e6e9 1px, transparent 1px) 0 0/20px 20px #f7fafb }
+canvas, #sheet { width:100%; height:100%; position:absolute; inset:0 }
+canvas { touch-action:none; cursor:grab }
+#sheet { background:white; overflow:auto; padding:15px }
+footer { border-top:1px solid var(--line); padding:12px 16px; font-size:13px; color:#546974 }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.7; font-size:13px }
+table { border-collapse:collapse; min-width:100% }
+th,td { padding:10px; border-bottom:1px solid var(--line); text-align:left }
+@media (max-width: 920px) {
+  main { display:flex; flex-direction:column; overflow:auto }
+  header { padding:10px; flex-wrap:wrap }
+  aside { flex:none; padding:14px }
+  aside:first-child h2, #catalog h3 { display:none }
+  #catalog { display:flex; gap:12px; overflow-x:auto; white-space:nowrap }
+  section { flex:1 0 58dvh; border-inline:none; border-top:1px solid var(--line) }
+}
+#catalog small { color:#536877 }

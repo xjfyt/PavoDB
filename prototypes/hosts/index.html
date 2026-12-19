@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PavoDB · 图谱浏览</title>
+  <link rel="stylesheet" href="/graph.css">
+  <script defer src="/graph.js"></script>
+</head>
+<body>
+  <header>
+    <strong><i></i>PavoDB</strong><small>只读快照</small>
+    <form id="search"><input aria-label="查找节点" maxlength="128" required placeholder="名称、编码或 ID"><button>搜索</button></form>
+  </header>
+  <main>
+    <aside>
+      <h2>数据概览</h2>
+      <div id="totals"></div>
+      <nav id="catalog" aria-label="数据分类"></nav>
+    </aside>
+    <section>
+      <div id="tools">
+        <button id="all">全图采样</button>
+        <button id="graph" aria-pressed="true">图谱</button>
+        <button id="table">表格</button>
+        <button id="raw">JSON</button>
+      </div>
+      <div id="view">
+        <canvas aria-label="图谱，点选节点后可展开邻居。使用表格可通过键盘浏览。"></canvas>
+        <div id="sheet" hidden></div>
+      </div>
+      <footer role="status"></footer>
+    </section>
+    <aside>
+      <h2>记录详情</h2>
+      <button id="expand" hidden>＋ 展开邻居</button>
+      <pre id="detail">在图中点选节点，或在表格中选择节点与关系。</pre>
+    </aside>
+  </main>
+</body>
+</html>
