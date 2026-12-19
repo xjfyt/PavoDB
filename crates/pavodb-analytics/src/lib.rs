@@ -5,6 +5,7 @@ mod projection;
 pub use projection::{ArcEdge, Projection};
 
 pub mod communities;
+pub mod ontology;
 pub mod paths;
 pub mod rag;
 pub mod rank;
@@ -15,6 +16,7 @@ const FAMILIES: &[(&[&str], Handler)] = &[
     (rank::NAMES, rank::run),
     (communities::NAMES, communities::run),
     (rag::NAMES, rag::run),
+    (ontology::NAMES, ontology::run),
 ];
 
 /// List only compiled procedures.
