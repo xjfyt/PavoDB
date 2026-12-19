@@ -70,6 +70,7 @@ pub fn execute(
     writer: bool,
     budget: &Budget,
     deadline: Instant,
+    authorized: impl FnOnce() -> bool,
 ) -> std::result::Result<Vec<u8>, Failure> {
     checkpoint(budget, deadline)?;
     let batch = request::decode(body, path == "/v1/transaction")
@@ -113,6 +114,9 @@ pub fn execute(
         })?;
     }
     out.write_all(b"]}").map_err(|_| oversized())?;
+    if !authorized() {
+        return Err(Error::new("forbidden", "authorization expired").into());
+    }
     checkpoint(budget, deadline)?;
     s.commit()?;
     Ok(out.0)
@@ -128,8 +132,9 @@ mod tests {
         let tx=br#"{"readOnly":false,"statements":[{"query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY)"},{"query":"CREATE (:V {id:1})"}]}"#;
         let now = Instant::now();
         let future = now + Duration::from_secs(60);
-        let run =
-            |budget: &Budget, deadline| execute(&db, "/v1/transaction", tx, true, budget, deadline);
+        let run = |budget: &Budget, deadline| {
+            execute(&db, "/v1/transaction", tx, true, budget, deadline, || true)
+        };
         let expired = Budget::default();
         assert_eq!(run(&expired, now).unwrap_err().error.stage, "cancelled");
         assert!(expired.check().is_err());
@@ -139,5 +144,24 @@ mod tests {
         assert_eq!(failure.error.stage, "budget");
         assert_eq!(failure.statement_index, Some(1));
         run(&Budget::default(), future).unwrap();
+    }
+
+    #[test]
+    fn stale_permission_stops_an_already_encoded_transaction() {
+        let db = Database::memory();
+        let tx=br#"{"readOnly":false,"statements":[{"query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY)"},{"query":"CREATE (:V {id:1})"}]}"#;
+        let run = |allowed| {
+            execute(
+                &db,
+                "/v1/transaction",
+                tx,
+                true,
+                &Budget::default(),
+                Instant::now() + Duration::from_secs(60),
+                || allowed,
+            )
+        };
+        assert_eq!(run(false).unwrap_err().error.stage, "forbidden");
+        run(true).unwrap();
     }
 }

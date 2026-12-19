@@ -1,6 +1,13 @@
 use pavodb::StoreOptions;
-use std::{env, fs::File, io::Read, net::SocketAddr, path::PathBuf};
+use std::{
+    env,
+    fs::File,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
 
 const HELP: &str = "pavodb-server --database PATH --read-token-file FILE [--write-token-file FILE] [--create] [--max-graph-bytes N] [--listen 127.0.0.1:7668] [--allow-network] [--workers 1..16] [--timeout-ms 10..120000]\nThe v2 logical value limit defaults to 256 MiB. Use distinct 32-256 byte printable random tokens. Existing files are read-only unless a write token file is configured. No TLS; use a trusted reverse proxy for network access.";
 
@@ -11,13 +18,37 @@ pub struct Config {
     pub listen: SocketAddr,
     pub workers: usize,
     pub millis: u64,
-    pub read: Vec<u8>,
-    pub write: Option<Vec<u8>>,
+    read: TokenFile,
+    write: Option<TokenFile>,
+    sealed: watch::Sender<bool>,
 }
-fn token(path: PathBuf) -> Result<Vec<u8>, String> {
+
+struct TokenFile {
+    path: PathBuf,
+    value: Vec<u8>,
+}
+
+impl TokenFile {
+    fn load(path: PathBuf) -> Result<Self, String> {
+        Ok(Self {
+            value: token(&path)?,
+            path,
+        })
+    }
+
+    fn matches(&self, candidate: &[u8]) -> bool {
+        self.value.as_slice().ct_eq(candidate).into()
+    }
+
+    fn unchanged(&self) -> bool {
+        token(&self.path).is_ok_and(|v| self.matches(&v))
+    }
+}
+
+fn token(path: &Path) -> Result<Vec<u8>, String> {
     let mut value = Vec::new();
     let err = |_| "cannot read token file".to_owned();
-    if !std::fs::metadata(&path).map_err(err)?.is_file() {
+    if !std::fs::metadata(path).map_err(err)?.is_file() {
         return Err("token must be a regular file".into());
     }
     let f = File::open(path).map_err(err)?;
@@ -61,8 +92,8 @@ impl Config {
                 }
                 "--listen" => listen = next()?.parse().map_err(|_| "invalid socket address")?,
                 "--database" => database = Some(PathBuf::from(next()?)),
-                "--read-token-file" => read = Some(token(next()?.into())?),
-                "--write-token-file" => write = Some(token(next()?.into())?),
+                "--read-token-file" => read = Some(TokenFile::load(next()?.into())?),
+                "--write-token-file" => write = Some(TokenFile::load(next()?.into())?),
                 "--allow-network" => allow = true,
                 "--create" => create = true,
                 "--max-graph-bytes" => {
@@ -82,7 +113,7 @@ impl Config {
         if !(1..=16).contains(&workers) || !(10..=120000).contains(&millis) {
             return Err(HELP.into());
         }
-        if write.as_ref() == Some(&read) {
+        if write.as_ref().is_some_and(|w| w.matches(&read.value)) {
             return Err("use separate read and write tokens".into());
         }
         if !listen.ip().is_loopback() && !allow {
@@ -100,15 +131,40 @@ impl Config {
             millis,
             read,
             write,
+            sealed: watch::Sender::new(false),
         })
     }
+
+    pub fn writable(&self) -> bool {
+        self.write.is_some()
+    }
+
+    pub fn revoked(&self) -> watch::Receiver<bool> {
+        self.sealed.subscribe()
+    }
+
+    // A pair of independently replaced token files cannot express one
+    // atomic policy revision. Never grant new permissions from a partial
+    // rotation or silently re-enable old credentials after a rollback.
+    pub fn current(&self) -> bool {
+        if *self.sealed.borrow() {
+            return false;
+        }
+        if !self.read.unchanged() || self.write.as_ref().is_some_and(|w| !w.unchanged()) {
+            self.sealed.send_if_modified(|sealed| {
+                let changed = !*sealed;
+                *sealed = true;
+                changed
+            });
+            return false;
+        }
+        !*self.sealed.borrow()
+    }
+
     pub fn authorize(&self, auth: &[u8]) -> Option<bool> {
         let candidate = auth.strip_prefix(b"Bearer ")?;
-        let reader = bool::from(self.read.as_slice().ct_eq(candidate));
-        let writer = self
-            .write
-            .as_deref()
-            .is_some_and(|w| bool::from(w.ct_eq(candidate)));
-        (reader || writer).then_some(writer)
+        let reader = self.read.matches(candidate);
+        let writer = self.write.as_ref().is_some_and(|w| w.matches(candidate));
+        ((reader || writer) && self.current()).then_some(writer)
     }
 }

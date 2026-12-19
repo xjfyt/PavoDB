@@ -56,6 +56,15 @@ fn reject(status: u16, stage: &str, reason: &str) -> Reply {
             .into_bytes(),
     )
 }
+
+fn unauthorized() -> Reply {
+    let mut response = reject(401, "unauthorized", "bearer token required");
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
 fn task_error(failure: transaction::Failure) -> Reply {
     let e = failure.error;
     let code = match e.stage.as_str() {
@@ -128,12 +137,7 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
         .filter(|_| headers.next().is_none())
         .and_then(|v| state.config.authorize(v.as_bytes()))
     else {
-        let mut response = reject(401, "unauthorized", "bearer token required");
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            header::HeaderValue::from_static("Bearer"),
-        );
-        return response;
+        return unauthorized();
     };
     if path == "/v1/status" {
         if req.method() != hyper::Method::GET {
@@ -186,9 +190,13 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
     let deadline = Instant::now() + Duration::from_millis(state.config.millis);
     let cancel = Cancel(Budget::default());
     let budget = cancel.0.clone();
+    let guard = state.clone();
     let mut task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let result = transaction::execute(&state.db, &path, &bytes, writer, &budget, deadline);
+        let result =
+            transaction::execute(&state.db, &path, &bytes, writer, &budget, deadline, || {
+                state.config.current()
+            });
         if result.is_err() {
             state.errors.fetch_add(1, Relaxed);
         } else {
@@ -205,6 +213,9 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
             task.await
         }
     };
+    if !guard.config.current() {
+        return unauthorized();
+    }
     match result {
         Ok(Ok(bytes)) => reply(200, bytes),
         Err(_) => reject(500, "internal", "worker failed; verify write outcome"),
@@ -246,13 +257,13 @@ async fn serve(config: Config) -> Result<(), String> {
     let shutdown = stop().map_err(|e| e.to_string())?;
     let db = if config.create {
         Database::create_new_with_options(&config.database, config.store)
-    } else if config.write.is_some() {
+    } else if config.writable() {
         Database::open_existing_with_options(&config.database, config.store)
     } else {
         Database::open_read_only_with_options(&config.database, config.store)
     }
     .map_err(|e| e.to_string())?;
-    if config.write.is_some() && db.is_read_only() {
+    if config.writable() && db.is_read_only() {
         return Err("file is read-only".into());
     }
     catalog::ordinary(&mut db.session()).map_err(|e| e.to_string())?;
@@ -265,6 +276,9 @@ async fn serve(config: Config) -> Result<(), String> {
     });
     let mut tasks = tokio::task::JoinSet::new();
     let (closing, rx) = tokio::sync::watch::channel(false);
+    let mut monitor = tokio::time::interval(Duration::from_millis(100));
+    monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut active = true;
     tokio::pin!(shutdown);
     println!(
         "listening http://{}",
@@ -274,11 +288,13 @@ async fn serve(config: Config) -> Result<(), String> {
         tokio::select! {
             biased;
             _=&mut shutdown=>break,
+            _=monitor.tick(), if active=>active=state.config.current(),
             Some(_)=tasks.join_next(), if !tasks.is_empty()=>{},
             accepted=listener.accept(), if tasks.len()<128=>{
                 let (stream,_)=accepted.map_err(|e|e.to_string())?;
                 let shared=state.clone();
                 let mut stopping=rx.clone();
+                let mut revoked=state.config.revoked();
                 tasks.spawn(async move{
                     let handler=service_fn(move|req|{
                         let state=shared.clone();
@@ -291,11 +307,18 @@ async fn serve(config: Config) -> Result<(), String> {
                         .serve_connection(TokioIo::new(stream),handler);
                     tokio::pin!(conn);
                     tokio::select!{
+                        biased;
+                        // Drop active requests (including slow clients),
+                        // cancelling their budgets and private transactions.
+                        _=revoked.changed()=>{},
                         _=&mut conn=>{},
                         _=tokio::time::sleep(Duration::from_secs(300))=>{},
                         _=stopping.changed()=>{
                             conn.as_mut().graceful_shutdown();
-                            let _=timeout(Duration::from_secs(10),conn).await;
+                            tokio::select! {
+                                _=revoked.changed()=>{},
+                                _=timeout(Duration::from_secs(10),conn)=>{},
+                            }
                         }
                     }
                 });
@@ -304,7 +327,12 @@ async fn serve(config: Config) -> Result<(), String> {
     }
     drop(listener);
     let _ = closing.send(true);
-    while tasks.join_next().await.is_some() {}
+    while !tasks.is_empty() {
+        tokio::select! {
+            _=monitor.tick(), if active=>active=state.config.current(),
+            _=tasks.join_next()=>{},
+        }
+    }
     Ok(())
 }
 
