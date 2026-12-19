@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::*;
 
+mod fixed;
+
 // Path segments reference the transaction snapshot. Only named bindings are
 // materialized as owned JSON in a row.
 #[derive(Clone)]
@@ -34,16 +36,22 @@ impl Context<'_> {
         for row in input {
             self.budget.tick(1)?;
             let before = output.len();
-            let mut group = vec![row.clone()];
-            for pattern in patterns {
+            let mut group = Vec::new();
+            let mut remaining = patterns.iter();
+            if let Some(first) = remaining.next() {
+                self.matches(graph, &row, first, filter, &mut group)?;
+            } else {
+                group.push(row.clone());
+            }
+            for pattern in remaining {
+                if group.is_empty() {
+                    break;
+                }
                 let mut joined = Vec::new();
                 for partial in group {
                     self.matches(graph, &partial, pattern, filter, &mut joined)?;
                 }
                 group = joined;
-                if group.is_empty() {
-                    break;
-                }
             }
             for candidate in group {
                 self.budget.tick(1)?;
@@ -74,9 +82,9 @@ impl Context<'_> {
         Ok(output)
     }
 
-    pub(super) fn matches(
+    pub(super) fn matches<'g>(
         &self,
-        graph: &Graph,
+        graph: &'g Graph,
         row: &Row,
         pattern: &Pattern,
         filter: Option<&Expr>,
@@ -85,10 +93,14 @@ impl Context<'_> {
         let start = &pattern.start;
         let props = expr::props_with_budget(&start.props, row, self.params, self.budget)?;
         self.budget.tick(1)?;
-        let mut visit = |node: &Value| -> Result<()> {
+        let mut walk = fixed::walker(graph, pattern, row, self.params, self.budget)?;
+        let mut visit = |node: &'g Value| -> Result<()> {
             self.budget.tick(1)?;
             if !compatible(node, &start.label, &props) {
                 return Ok(());
+            }
+            if let Some(walk) = &mut walk {
+                return walk(node, output);
             }
             let mut first = row.clone();
             if !bind(&mut first, &start.var, node) {
@@ -141,11 +153,22 @@ impl Context<'_> {
                 .tables
                 .get(label)
                 .and_then(|schema| schema.primary_key.as_ref())
-            && let Some(key) = props.get(pk).or_else(|| {
-                seek_key(filter?, start.var.as_deref()?, pk, self.params).filter(|v| !v.is_f64())
-            })
+            && let Some(key) = props
+                .get(pk)
+                .or_else(|| seek_key(filter?, start.var.as_deref()?, Some(pk), self.params, row))
         {
             if let Some(node) = graph.lookup(label, key) {
+                visit(node)?;
+            }
+        } else if let Some(var) = &start.var
+            && let Some(key) = filter.and_then(|expr| seek_key(expr, var, None, self.params, row))
+            && let Some(id) = key.as_u64()
+        {
+            if let Some(node) = graph.nodes.get(&id) {
+                visit(node)?;
+            }
+        } else if let Some(roots) = seek_list(graph, start, filter, self.params, self.budget)? {
+            for (_, node) in roots {
                 visit(node)?;
             }
         } else {
@@ -274,30 +297,150 @@ fn bind(row: &mut Row, name: &Option<String>, value: &Value) -> bool {
     true
 }
 
-// Only seek on simple constant equality predicates. Keep the complete WHERE
-// in the plan, even when a primary key is available.
-fn seek_key<'a>(expr: &'a Expr, var: &str, pk: &str, params: &'a Params) -> Option<&'a Value> {
+// Resolve equality against a constant or an already-bound value. None for
+// the primary key means id(variable), the internal snapshot identity. Always
+// evaluate the complete WHERE on joined rows after visiting candidates.
+fn seek_key<'a>(
+    expr: &'a Expr,
+    var: &str,
+    pk: Option<&str>,
+    params: &'a Params,
+    row: &'a Row,
+) -> Option<&'a Value> {
     let Expr::Binary(lhs, op, rhs) = expr else {
         return None;
     };
     match op.as_str() {
-        "AND" => seek_key(lhs, var, pk, params).or_else(|| seek_key(rhs, var, pk, params)),
+        "AND" => {
+            // The right operand has not run yet. Seeking on it could suppress
+            // an error on the left. A NULL equality must still evaluate the
+            // right side, so it cannot exclude any rows at this point.
+            seek_key(lhs, var, pk, params, row).filter(|v| !v.is_null())
+        }
         "=" => {
-            let property =
-                |expr: &Expr| matches!(expr, Expr::Property(name, key) if name == var && key == pk);
-            let constant = if property(lhs) {
+            let property = |expr: &Expr| match (pk, expr) {
+                (Some(pk), Expr::Property(name, key)) => name == var && key == pk,
+                (None, Expr::Call(name, args)) => {
+                    name.eq_ignore_ascii_case("id")
+                        && matches!(args.as_slice(), [Expr::Var(v)] if v == var)
+                }
+                _ => false,
+            };
+            let other = if property(lhs) {
                 rhs
             } else if property(rhs) {
                 lhs
             } else {
                 return None;
             };
-            match constant.as_ref() {
-                Expr::Literal(value) => Some(value),
-                Expr::Param(key) => params.get(key),
-                _ => None,
-            }
+            let value = match other.as_ref() {
+                Expr::Literal(value) => value,
+                Expr::Param(key) => params.get(key)?,
+                Expr::Var(key) => row.get(key)?,
+                Expr::Property(name, key) => row.get(name)?.get(key)?,
+                _ => return None,
+            };
+            // WHERE compares integral and floating point numbers by value,
+            // but the primary-key and identity indexes take exact keys.
+            (!value.is_f64()).then_some(value)
         }
         _ => None,
     }
+}
+
+// Only a standalone membership predicate is eligible. The residual WHERE is
+// responsible for nulls and mixed-type equality, just as for scalar seeks.
+fn seek_list<'g>(
+    graph: &'g Graph,
+    start: &NodePattern,
+    filter: Option<&Expr>,
+    params: &Params,
+    budget: &Budget,
+) -> Result<Option<Vec<(u64, &'g Value)>>> {
+    let (Some(label), Some(Expr::Binary(lhs, op, rhs))) = (&start.label, filter) else {
+        return Ok(None);
+    };
+    let Expr::Property(var, key) = lhs.as_ref() else {
+        return Ok(None);
+    };
+    if op != "IN"
+        || start.var.as_ref() != Some(var)
+        || graph.tables.get(label).and_then(|s| s.primary_key.as_ref()) != Some(key)
+    {
+        return Ok(None);
+    }
+    match rhs.as_ref() {
+        Expr::List(values) => lookup_keys(
+            graph,
+            label,
+            budget,
+            values.iter().map(|e| match e {
+                Expr::Literal(v) => Some(v),
+                Expr::Param(k) => params.get(k),
+                _ => None,
+            }),
+        ),
+        Expr::Param(k) => match params.get(k) {
+            Some(Value::Array(values)) => {
+                lookup_keys(graph, label, budget, values.iter().map(Some))
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn lookup_keys<'g, 'k>(
+    graph: &'g Graph,
+    label: &str,
+    budget: &Budget,
+    keys: impl ExactSizeIterator<Item = Option<&'k Value>> + Clone,
+) -> Result<Option<Vec<(u64, &'g Value)>>> {
+    // Keep sorting bounded even when a caller supplies a large parameter.
+    if keys.len() > graph.nodes.len().min(256) || keys.clone().any(|v| v.is_none_or(Value::is_f64))
+    {
+        return Ok(None);
+    }
+    budget.charge(keys.len() * size_of::<(u64, &Value)>())?;
+    let mut roots = Vec::with_capacity(keys.len());
+    for key in keys.flatten() {
+        budget.tick(1)?;
+        if let Some(node) = graph.lookup(label, key) {
+            roots.push((identity(node)?, node));
+        }
+    }
+    // Reproduce scan order. A duplicate key must not multiply graph matches.
+    roots.sort_unstable_by_key(|(id, _)| *id);
+    roots.dedup_by_key(|(id, _)| *id);
+    Ok(Some(roots))
+}
+
+/// Static access path for the first pattern, before any row bindings.
+pub fn start_operator(
+    g: &Graph,
+    start: &NodePattern,
+    filter: Option<&Expr>,
+    params: &Params,
+) -> &'static str {
+    let row = Row::new();
+    if let Some(pk) = start
+        .label
+        .as_ref()
+        .and_then(|l| g.tables.get(l))
+        .and_then(|s| s.primary_key.as_ref())
+        && (start.props.iter().any(|(key, _)| key == pk)
+            || filter
+                .and_then(|e| seek_key(e, start.var.as_deref()?, Some(pk), params, &row))
+                .is_some())
+    {
+        return "PrimaryKeySeek";
+    }
+    if filter
+        .and_then(|e| seek_key(e, start.var.as_deref()?, None, params, &row))
+        .and_then(Value::as_u64)
+        .is_some()
+    {
+        return "IdentitySeek";
+    }
+    "Match"
 }

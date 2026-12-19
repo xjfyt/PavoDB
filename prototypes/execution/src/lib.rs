@@ -3,6 +3,7 @@
 
 pub mod expr;
 mod traversal;
+pub use traversal::start_operator;
 mod updates;
 mod writes;
 

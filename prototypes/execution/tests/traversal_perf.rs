@@ -1,0 +1,274 @@
+//! Structural performance regressions use work and materialization limits
+//! instead of hardware-specific timings. All fixtures are synthetic.
+use pavodb_binder::plan;
+use pavodb_contracts::*;
+use pavodb_execution::read;
+use pavodb_language::parse;
+
+fn graph(size: u64) -> Graph {
+    let mut graph = Graph::default();
+    for ddl in [
+        "CREATE NODE TABLE V(id INT64, payload STRING, PRIMARY KEY(id))",
+        "CREATE REL TABLE E(FROM V TO V, w INT64)",
+    ] {
+        let Statement::CreateTable { schema, .. } = parse(ddl).unwrap() else {
+            panic!("expected DDL")
+        };
+        graph.create_table(schema, false).unwrap();
+    }
+    for id in 1..=size {
+        graph
+            .insert_node("V", props(json!({"id":id + 100})))
+            .unwrap();
+    }
+    graph
+}
+
+fn props(value: Value) -> Props {
+    value.as_object().unwrap().clone()
+}
+
+fn identity(graph: &Graph, key: u64) -> u64 {
+    graph.lookup("V", &json!(key)).unwrap()["_id"]
+        .as_u64()
+        .unwrap()
+}
+
+fn connect(graph: &mut Graph, from: u64, to: u64, w: u64) {
+    graph
+        .insert_edge(
+            "E",
+            identity(graph, from),
+            identity(graph, to),
+            props(json!({"w":w})),
+        )
+        .unwrap();
+}
+
+fn cycles() -> Graph {
+    let mut g = graph(3);
+    for (a, b, w) in [
+        (101, 101, 0),
+        (101, 102, 1),
+        (101, 102, 2),
+        (102, 101, 3),
+        (102, 103, 4),
+    ] {
+        connect(&mut g, a, b, w);
+    }
+    g
+}
+
+fn query(graph: &Graph, q: &str, params: Params, budget: Budget) -> Result<Vec<Vec<Value>>> {
+    let stmt = parse(q)?;
+    let bound = plan(&stmt, graph, &params)?;
+    Ok(read(&bound, graph, &params, &budget)?.rows)
+}
+
+fn rows(graph: &Graph, q: &str) -> Vec<Vec<Value>> {
+    query(graph, q, Params::new(), Budget::default()).unwrap()
+}
+
+#[test]
+fn dead_ends_and_rejected_targets_never_copy_wide_prefixes() {
+    let mut g = graph(128);
+    g.insert_node(
+        "V",
+        props(json!({"id":900, "payload":"x".repeat(256 * 1024)})),
+    )
+    .unwrap();
+    for key in 101..=228 {
+        connect(&mut g, 900, key, 1);
+    }
+    for q in [
+        "MATCH (a:V {id:900})-[r:E]->(b:V {id:900}) RETURN r.w",
+        "MATCH (a:V {id:900})-[:E]->(b:V)-[:E]->(c:V) RETURN c.id",
+        "MATCH (a:V {id:900})-[:E*2..2]->(c:V) RETURN c.id",
+    ] {
+        assert!(
+            query(&g, q, Params::new(), Budget::new(1000, 16 * 1024))
+                .unwrap()
+                .is_empty(),
+            "{q}"
+        );
+    }
+    // Successful bindings are owned and remain subject to the allocation cap.
+    let q = "MATCH (a:V {id:900})-[:E]->(b:V) RETURN a.payload";
+    assert_eq!(
+        query(&g, q, Params::new(), Budget::new(1000, 16 * 1024))
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+}
+
+#[test]
+fn seek_on_internal_identity_and_correlated_primary_keys_avoids_a_scan() {
+    let g = graph(1024);
+    let params = props(json!({"entity":identity(&g, 1099)}));
+    let small = || Budget::new(64, 64 * 1024);
+    assert_eq!(
+        query(
+            &g,
+            "MATCH (n) WHERE $entity = id(n) RETURN n.id",
+            params,
+            small()
+        )
+        .unwrap(),
+        vec![vec![json!(1099)]]
+    );
+    for q in [
+        "MATCH (a:V {id:1099}), (b:V) WHERE a.id = b.id RETURN b.id",
+        "MATCH (a:V {id:1099}) MATCH (b:V) WHERE a.id = b.id RETURN b.id",
+        "UNWIND [1099, 0] AS key MATCH (b:V) WHERE b.id = key RETURN b.id",
+    ] {
+        assert_eq!(
+            query(&g, q, Params::new(), small()).unwrap(),
+            vec![vec![json!(1099)]],
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn seek_does_not_suppress_required_predicate_errors() {
+    let g = cycles();
+    for q in [
+        "MATCH (n:V) WHERE 1/0=1 AND n.id=999 RETURN n",
+        "MATCH (n:V) WHERE n.id=NULL AND 1/0=1 RETURN n",
+    ] {
+        assert_eq!(
+            query(&g, q, Params::new(), Budget::default())
+                .unwrap_err()
+                .stage,
+            "execute"
+        );
+    }
+    assert!(rows(&g, "MATCH (n:V) WHERE n.id=999 AND 1/0=1 RETURN n").is_empty());
+}
+
+#[test]
+fn equality_seeks_recheck_predicates_and_respect_numeric_comparison() {
+    let g = cycles();
+    assert!(rows(&g, "MATCH (n:V) WHERE id(n)=1 AND n.id > 101 RETURN n.id").is_empty());
+    for q in [
+        "MATCH (n:V) WHERE id(n)=1.0 RETURN n.id",
+        "UNWIND [101.0] AS key MATCH (n:V) WHERE n.id=key RETURN n.id",
+    ] {
+        assert_eq!(rows(&g, q), vec![vec![json!(101)]], "{q}");
+    }
+    assert_eq!(
+        rows(
+            &g,
+            "MATCH (n:V) WHERE id(n)=1 OR n.id=103 RETURN n.id ORDER BY n.id"
+        ),
+        vec![vec![json!(101)], vec![json!(103)]]
+    );
+}
+
+#[test]
+fn parallel_edges_repeated_nodes_and_loop_orientations_preserve_multiplicity() {
+    let g = cycles();
+    let q = "MATCH (a:V {id:101})-[r:E]->(b:V)-[s:E]->(a) RETURN b.id, r.w, s.w";
+    assert_eq!(
+        rows(&g, q),
+        vec![
+            vec![json!(101), json!(0), json!(0)],
+            vec![json!(102), json!(1), json!(3)],
+            vec![json!(102), json!(2), json!(3)],
+        ]
+    );
+    let q = "MATCH (a:V {id:101})-[:E {w:0}]-(a)-[:E {w:0}]-(a) RETURN a.id";
+    assert_eq!(rows(&g, q), vec![vec![json!(101)]; 4]);
+    let q = "MATCH (a:V {id:101})<-[:E]-(b:V)-[:E]->(c:V {id:103}) RETURN b.id";
+    assert_eq!(rows(&g, q), vec![vec![json!(102)]]);
+}
+
+#[test]
+fn fixed_walk_order_matches_named_paths_for_exact_and_mixed_steps() {
+    let g = cycles();
+    for pattern in [
+        "(a:V {id:101})-[:E*2]-(b:V {id:103})",
+        "(a:V {id:101})-[:E*2..2]-(b:V)-[:E]->(c:V)",
+        "(a:V)-[:E]->(:V)-[:E]->(b:V)",
+        "(a:V)-[:E*2..2 {w:0}]-(b:V)",
+    ] {
+        let unnamed = rows(&g, &format!("MATCH {pattern} RETURN a.id, b.id"));
+        let named = rows(&g, &format!("MATCH p = {pattern} RETURN a.id, b.id"));
+        assert!(!named.is_empty(), "{pattern}");
+        assert_eq!(unnamed, named, "{pattern}");
+    }
+}
+
+#[test]
+fn optional_predicate_filters_the_entire_join_and_keeps_prebound_nodes() {
+    let g = cycles();
+    let q = "MATCH (a:V {id:101}), (b:V {id:102})
+             OPTIONAL MATCH (a)-[r:E {w:$weight}]->(b), (b)-[s:E]->(c)
+             WHERE s.w = 4 RETURN a.id, b.id, r.w, c.id";
+    for (weight, r, c) in [(1, json!(1), json!(103)), (3, Value::Null, Value::Null)] {
+        assert_eq!(
+            query(&g, q, props(json!({"weight":weight})), Budget::default()).unwrap(),
+            vec![vec![json!(101), json!(102), r, c]]
+        );
+    }
+    assert_eq!(
+        rows(
+            &g,
+            "MATCH (a:V {id:101}) OPTIONAL MATCH (a)-[r:E]->(b) WHERE r.w > 10 RETURN a.id, b.id"
+        ),
+        vec![vec![json!(101), Value::Null]]
+    );
+}
+
+#[test]
+fn dynamic_endpoint_properties_and_relationship_lists_keep_their_bindings() {
+    let g = cycles();
+    let q = "MATCH (a:V {id:101})-[r:E]->(b:V {id:a.id + r.w}) RETURN b.id, r.w";
+    assert_eq!(
+        rows(&g, q),
+        vec![vec![json!(101), json!(0)], vec![json!(102), json!(1)]]
+    );
+    let q = "MATCH (a:V {id:101})-[r:E*2]->(b:V {id:103}) RETURN r";
+    let found = rows(&g, q);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0][0][0]["w"], json!(1));
+    assert_eq!(found[1][0][0]["w"], json!(2));
+    assert!(found.iter().all(|row| row[0][1]["w"] == json!(4)));
+}
+
+#[test]
+fn rejected_edges_use_work_and_cancellation_is_propagated() {
+    let g = cycles();
+    let q = "MATCH (a:V {id:101})-[:E*8..8]-(b:V {id:999}) RETURN b.id";
+    let error = query(&g, q, Params::new(), Budget::new(120, 1024 * 1024)).unwrap_err();
+    assert_eq!(error.stage, "budget");
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    assert_eq!(
+        query(&g, q, Params::new(), cancelled).unwrap_err().stage,
+        "cancelled"
+    );
+}
+
+#[test]
+fn small_key_lists_visit_unique_nodes_in_snapshot_order() {
+    let mut g = graph(1024);
+    for (a, b) in [(101, 102), (101, 102), (999, 102)] {
+        connect(&mut g, a, b, 1);
+    }
+    for list in ["[999, NULL, 101, 101, 0]", "$keys"] {
+        let q = format!("MATCH (a:V)-[:E]->(b) WHERE a.id IN {list} RETURN a.id");
+        let params = props(json!({"keys":[999, null, 101, 101, 0]}));
+        assert_eq!(
+            query(&g, &q, params, Budget::new(100, 64 * 1024)).unwrap(),
+            vec![vec![json!(101)], vec![json!(101)], vec![json!(999)]]
+        );
+    }
+    let q = "MATCH (a:V) WHERE a.id IN $keys RETURN a.id";
+    let params = props(json!({"keys":[999.0, null, 101]}));
+    assert_eq!(
+        query(&g, q, params, Budget::default()).unwrap(),
+        vec![vec![json!(101)], vec![json!(999)]]
+    );
+}
