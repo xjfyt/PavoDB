@@ -1,6 +1,7 @@
 """五条跨引擎断言均要求两种原版通过，另有十五条本地迁移检查。"""
 
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -46,14 +47,48 @@ CASES = [
 ]
 
 
-def roundtrip(runner, name, version):
+def failure_detail(stderr):
+    """Only carry fixed labels from the synthetic worker, never data or paths."""
+    exceptions = {
+        "TimeoutExpired", "TimeoutError", "PermissionError", "FileNotFoundError",
+        "OSError", "FileExistsError", "BrokenPipeError", "RuntimeError",
+        "ValueError", "AssertionError", "MemoryError", "UnicodeDecodeError",
+    }
+    assertions = {
+        "wrong node values", "wrong bool/double values", "wrong edge counts V -> V",
+        "wrong edge counts V -> W", "source file changed", "corruption not detected",
+        "wrong rejection",
+    }
+    for line in reversed(stderr.decode("utf-8", errors="replace").splitlines()):
+        kind, _, message = line.partition(": ")
+        if kind not in exceptions:
+            continue
+        if kind in ("ValueError", "AssertionError") and message in assertions:
+            return f"{kind} ({message})"
+        if kind == "RuntimeError":
+            stage = re.match(r"(open|close|execute|fetch)/(storage|protocol|constraint|parse|"
+                             r"bind|execute|budget|transaction|unsupported):", message)
+            if stage:
+                return f"{kind} ({stage[1]}/{stage[2]})"
+        if kind in ("PermissionError", "FileNotFoundError", "OSError", "FileExistsError"):
+            code = re.match(r"\[(WinError|Errno) ([0-9]{1,5})\]", message)
+            if code:
+                return f"{kind} ({code[1]} {code[2]})"
+        return kind
+    return "no classified diagnostic"
+
+
+def roundtrip(runner, name, version, diagnostics):
     require_package(name, version)
     source = shlex.join([sys.executable, str(ROOT / "tools/conformance/reference.py"), name])
     result = invoke(["tools/migration/roundtrip.py", "--source-runner", source,
                      "--runner", shlex.join([str(runner)])], timeout=240)
     if result.returncode not in (0, 1):
         result.check_returncode()
-    return verify_roundtrip(result.stdout, result.returncode)
+    observations = verify_roundtrip(result.stdout, result.returncode)
+    if result.returncode:
+        diagnostics[name] = failure_detail(result.stderr)
+    return observations
 
 
 def verify_roundtrip(output, status):
@@ -70,6 +105,7 @@ class RoundTrips:
     def __init__(self, runner):
         self.runner = runner
         self.results = {}
+        self.diagnostics = {}
 
     def check(self, spec):
         problem = {}
@@ -77,14 +113,15 @@ class RoundTrips:
         for engine, version in spec["origins"].items():
             if engine not in self.results:
                 try:
-                    self.results[engine] = roundtrip(self.runner, engine, version)
+                    self.results[engine] = roundtrip(self.runner, engine, version, self.diagnostics)
                 except (Blocked, Difference, OSError, ValueError, subprocess.SubprocessError) as error:
                     self.results[engine] = error
             data = self.results[engine]
             if isinstance(data, Exception):
                 problem[engine] = data
             elif not data[point]:
-                problem[engine] = Difference(f"{engine} {point} failed or not reached")
+                detail = self.diagnostics.get(engine, "no classified diagnostic")
+                problem[engine] = Difference(f"{engine} {point} failed or not reached ({detail})")
         if problem:
             for error in problem.values():
                 if not isinstance(error, Blocked):

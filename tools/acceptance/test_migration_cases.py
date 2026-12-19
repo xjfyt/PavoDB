@@ -1,10 +1,11 @@
 """复验原版拒绝、部分结果及 Python 测试跳过。"""
 
 import json
+from subprocess import CompletedProcess
 import unittest
 from unittest.mock import patch
 
-from migration_cases import CASES, RoundTrips, verify_roundtrip
+from migration_cases import CASES, RoundTrips, failure_detail, verify_roundtrip
 from python_cases import Blocked, verify_unittest
 from runner_cases import Difference
 
@@ -28,6 +29,35 @@ class MigrationHarness(unittest.TestCase):
             self.assertEqual(runs.check(CASES[0].spec)["point"], "C31")
             with self.assertRaises(Difference):
                 runs.check(CASES[4].spec)
+
+    def test_roundtrip_failure_keeps_only_bounded_labels(self):
+        for stderr, want in [
+            (b"TimeoutExpired: command with private arguments", "TimeoutExpired"),
+            (b"PermissionError: [WinError 32] private-file", "PermissionError (WinError 32)"),
+            (b"OSError: [Errno 28] /private", "OSError (Errno 28)"),
+            (b"RuntimeError: open/storage: /private", "RuntimeError (open/storage)"),
+            (b"ValueError: wrong node values", "ValueError (wrong node values)"),
+            (b"ValueError: wrong node values /private", "ValueError"),
+            (b"private: \xff", "no classified diagnostic"),
+        ]:
+            with self.subTest(want=want):
+                self.assertEqual(failure_detail(stderr), want)
+
+    def test_origin_diagnostic_does_not_change_points(self):
+        first = CompletedProcess([], 0, json.dumps(self.good).encode(), b"")
+        partial = dict.fromkeys(self.good, False)
+        partial["C32"] = True
+        second = CompletedProcess([], 1, json.dumps(partial).encode(),
+                                  b"TimeoutExpired: private command")
+        with patch("migration_cases.require_package"), \
+                patch("migration_cases.invoke", side_effect=[first, second]) as call:
+            runs = RoundTrips("runner")
+            self.assertEqual(runs.check(CASES[1].spec)["point"], "C32")
+            for case in (CASES[0], *CASES[2:5]):
+                with self.assertRaisesRegex(Difference, r"^ladybug C\d+ failed or not reached "
+                                                       r"\(TimeoutExpired\)$"):
+                    runs.check(case.spec)
+            self.assertEqual(call.call_count, 2)
 
     def test_missing_non_boolean_or_inconsistent_status(self):
         for bad in [{"C31": True}, {**self.good, "C31": 1}, {**self.good, "C32": False}]:
