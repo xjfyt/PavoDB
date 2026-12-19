@@ -10,9 +10,12 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod parameters;
 mod procedures;
+mod unions;
 pub use pavodb_contracts::{Budget, Error, Output, Params, Result, Value, json};
 use pavodb_contracts::{Expr, Graph, Statement};
+use pavodb_language::Parsed;
 use pavodb_storage::{Store, WriteTxn};
 use std::path::Path;
 use std::sync::Arc;
@@ -57,16 +60,21 @@ impl Database {
             store: self.0.clone(),
             txn: None,
             failed: false,
+            missing_as_null: false,
         }
     }
 }
 
 /// Parsed syntax only. Every call binds against its own snapshot and parameters.
 #[derive(Debug, Clone)]
-pub struct Prepared(Statement);
+pub struct Prepared {
+    parsed: Parsed,
+    names: Vec<String>,
+    bytes: usize,
+}
 impl Prepared {
     pub fn is_write(&self) -> bool {
-        self.0.is_write()
+        self.parsed.is_write()
     }
 }
 enum Transaction {
@@ -82,21 +90,47 @@ pub struct Session {
     store: Store,
     txn: Option<Transaction>,
     failed: bool,
+    missing_as_null: bool,
 }
 impl Session {
     /// Call a registered read-only procedure without interpolating query text.
     pub fn call(&mut self, name: &str, options: Params) -> Result<Output> {
-        let plan = Prepared(Statement::Call {
-            name: name.into(),
-            args: vec![Expr::Param("options".into())],
-        });
+        let plan = Prepared {
+            parsed: Parsed::Single(Statement::Call {
+                name: name.into(),
+                args: vec![Expr::Param("options".into())],
+            }),
+            names: vec![],
+            bytes: 0,
+        };
         self.run(
             &plan,
             Params::from_iter([("options".into(), Value::Object(options))]),
         )
     }
     pub fn prepare(&self, query: &str) -> Result<Prepared> {
-        pavodb_language::parse(query).map(Prepared)
+        let stmt = pavodb_language::parse_compound(query)?;
+        let names = if query.as_bytes().contains(&b'$') {
+            pavodb_language::parameter_names(query)?
+        } else {
+            Vec::new()
+        };
+        Ok(Prepared {
+            parsed: stmt,
+            names,
+            bytes: query.len(),
+        })
+    }
+    /// Opt in to replacing expressions containing omitted parameters with NULL, including writes.
+    /// Applies at execution time even to existing prepared plans. Strict by default.
+    pub fn set_missing_parameters_as_null(&mut self, enabled: bool) -> Result<()> {
+        if self.in_transaction() {
+            return Err(transaction(
+                "cannot change parameter policy within a transaction",
+            ));
+        }
+        self.missing_as_null = enabled;
+        Ok(())
     }
     pub fn in_transaction(&self) -> bool {
         self.txn.is_some()
@@ -152,15 +186,27 @@ impl Session {
         if self.failed {
             return Err(transaction("rollback required"));
         }
-        let result = self.dispatch(&stmt.0, &params, budget);
+        let result =
+            if self.missing_as_null && stmt.names.iter().any(|key| !params.contains_key(key)) {
+                parameters::substitute(stmt, &params, budget)
+                    .and_then(|plan| self.dispatch(&plan, &params, budget))
+            } else {
+                self.dispatch(&stmt.parsed, &params, budget)
+            };
         if result.is_err() && self.in_transaction() {
             self.failed = true;
         }
         result
     }
-    fn dispatch(&mut self, stmt: &Statement, params: &Params, budget: &Budget) -> Result<Output> {
+    fn dispatch(&mut self, stmt: &Parsed, params: &Params, budget: &Budget) -> Result<Output> {
         budget.check()?;
         let read = |graph: &Graph| -> Result<Output> {
+            let stmt = match stmt {
+                Parsed::Single(stmt) => stmt,
+                Parsed::Union { branches, mode } => {
+                    return unions::read(branches, *mode, graph, params, budget);
+                }
+            };
             if let Statement::Call { name, args } = stmt
                 && name.contains('.')
             {
@@ -176,6 +222,9 @@ impl Session {
             Ok(output)
         };
         let write = |writer: &mut WriteTxn| -> Result<Output> {
+            let Parsed::Single(stmt) = stmt else {
+                return Err(Error::new("unsupported", "updating UNION branches"));
+            };
             let plan = pavodb_binder::plan(stmt, writer.view(), params)?;
             let stmt = plan.as_ref();
             let output = match stmt {

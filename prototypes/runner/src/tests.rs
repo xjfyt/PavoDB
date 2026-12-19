@@ -136,3 +136,19 @@ fn read_only_open_preserves_file_and_refuses_creation() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn missing_parameter_policy_is_scoped_to_an_open_session() {
+    let replies = run(
+        r#"{"id":1,"op":"open","path":":memory:","missingParametersAsNull":true}
+{"id":2,"op":"prepare","query":"RETURN $x AS x"}
+{"id":3,"op":"execute","handle":1}
+{"id":4,"op":"execute","handle":1,"params":{"x":17}}
+{"id":5,"op":"close"}
+{"id":6,"op":"open","path":":memory:"}
+{"id":7,"op":"execute","query":"RETURN $x AS x"}"#,
+    );
+    assert_eq!(replies[2]["rows"], json!([[null]]));
+    assert_eq!(replies[3]["rows"], json!([[17]]));
+    assert_eq!(replies[6]["stage"], "bind");
+}

@@ -41,9 +41,95 @@ pub fn plan<'a>(
             if_not_exists,
         } => graph.check_schema(schema, *if_not_exists),
         Statement::Call { name, args } => binder.procedure(name, args),
-        Statement::Query(clauses) => binder.query(clauses, &mut expanded),
+        Statement::Query(clauses) => binder.query(clauses, &mut expanded).map(drop),
     }?;
     Ok(expanded)
+}
+
+/// Column constraints shared across branches, including columns whose type
+/// cannot be resolved until UNWIND or another dynamic expression produces a row.
+pub struct UnionTypes(Vec<Kind>);
+
+impl UnionTypes {
+    pub fn check_row(&mut self, values: &[Value]) -> Result<()> {
+        if values.len() != self.0.len() {
+            return Err(invalid("unexpected UNION result width"));
+        }
+        for (index, (slot, value)) in self.0.iter_mut().zip(values).enumerate() {
+            let actual = Kind::value(value)?;
+            // Entities and paths are returned as JSON objects. Never infer
+            // entity identity by inspecting a user map's property names.
+            if matches!(slot, Kind::Node(_) | Kind::Edge(_) | Kind::Path) && actual == Kind::Map {
+                continue;
+            }
+            Self::merge(index, slot, actual, "execute")?;
+        }
+        Ok(())
+    }
+
+    fn merge(index: usize, slot: &mut Kind, ty: Kind, stage: &str) -> Result<()> {
+        if matches!(ty, Kind::Null | Kind::Dynamic) {
+            return Ok(());
+        }
+        if matches!(slot, Kind::Null | Kind::Dynamic) {
+            *slot = ty;
+        } else if std::mem::discriminant(slot) != std::mem::discriminant(&ty) {
+            return Err(Error::new(
+                stage,
+                format!(
+                    "incompatible types in UNION column {}: {slot:?} and {ty:?}",
+                    index + 1
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Bind every branch before execution and compare types by position, not
+/// alias. The first branch supplies names, even when it produces no rows.
+pub fn union_plans<'a>(
+    branches: &'a [Statement],
+    graph: &Graph,
+    params: &Params,
+    budget: &Budget,
+) -> Result<(Vec<std::borrow::Cow<'a, Statement>>, UnionTypes)> {
+    let binder = Binder { graph, params };
+    let mut types = Vec::new();
+    let mut plans = Vec::new();
+    for (index, branch) in branches.iter().enumerate() {
+        budget.tick(1)?;
+        let Statement::Query(clauses) = branch else {
+            return Err(Error::new("unsupported", "UNION requires query branches"));
+        };
+        if branch.is_write() {
+            return Err(Error::new("unsupported", "updating UNION branches"));
+        }
+        let mut plan = std::borrow::Cow::Borrowed(branch);
+        let mut projected = binder.query(clauses, &mut plan)?;
+        let Statement::Query(bound) = plan.as_ref() else {
+            unreachable!()
+        };
+        let Some(Clause::Return(projection)) = bound.last() else {
+            return Err(invalid("UNION requires RETURN in each branch"));
+        };
+        if index == 0 {
+            types.resize(projection.items.len(), Kind::Dynamic);
+        } else if types.len() != projection.items.len() {
+            return Err(invalid(format!(
+                "UNION branch {} has a different column count",
+                index + 1
+            )));
+        }
+        for (position, (slot, (_, name))) in types.iter_mut().zip(&projection.items).enumerate() {
+            let ty = projected
+                .remove(name)
+                .ok_or_else(|| invalid("missing UNION column"))?;
+            UnionTypes::merge(position, slot, ty, "bind")?;
+        }
+        plans.push(plan);
+    }
+    Ok((plans, UnionTypes(types)))
 }
 
 impl Binder<'_> {
@@ -85,7 +171,11 @@ impl Binder<'_> {
         Ok(())
     }
 
-    fn query(&self, clauses: &[Clause], expanded: &mut std::borrow::Cow<Statement>) -> Result<()> {
+    fn query(
+        &self,
+        clauses: &[Clause],
+        expanded: &mut std::borrow::Cow<Statement>,
+    ) -> Result<Scope> {
         let mut scope = Scope::new();
         let mut reference_bytes = 8 * 1024 * 1024;
         for (i, clause) in clauses.iter().enumerate() {
@@ -167,7 +257,7 @@ impl Binder<'_> {
                     if i + 1 != clauses.len() {
                         return Err(invalid("RETURN must be the last clause"));
                     }
-                    self.project(&scope, projection)?;
+                    return self.project(&scope, projection);
                 }
             }
         }
@@ -175,7 +265,7 @@ impl Binder<'_> {
             Some(Clause::Match { .. } | Clause::With(_) | Clause::Unwind { .. }) | None => {
                 Err(invalid("query must end with RETURN or an update"))
             }
-            _ => Ok(()),
+            _ => Ok(Scope::new()),
         }
     }
 

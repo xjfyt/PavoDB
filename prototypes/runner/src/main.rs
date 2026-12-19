@@ -29,6 +29,8 @@ enum Command {
         #[serde(default)]
         existing: bool,
         #[serde(default)]
+        missing_parameters_as_null: bool,
+        #[serde(default)]
         read_only: bool,
     },
     Begin {
@@ -271,9 +273,13 @@ impl Runner {
             Command::Open {
                 path,
                 existing,
+                missing_parameters_as_null,
                 read_only,
             } if self.connection.is_none() => {
-                self.connection = Some(Connection::open(path, existing, read_only)?);
+                let mut conn = Connection::open(path, existing, read_only)?;
+                conn.session
+                    .set_missing_parameters_as_null(missing_parameters_as_null)?;
+                self.connection = Some(conn);
                 Ok(Page::default())
             }
             op => self

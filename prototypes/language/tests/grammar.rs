@@ -236,3 +236,62 @@ fn merge_actions_are_unambiguous() {
         assert_eq!(parse(bad).unwrap_err().stage, "parse", "{bad}");
     }
 }
+
+#[test]
+fn compound_source_offsets_and_boundaries() {
+    use pavodb_language::{Parsed, UnionMode, parse_compound};
+    let text = "RETURN 'x UNION y' AS `Union` // UNION\n uNiOn /* ALL */ AlL RETURN $union;";
+    let Parsed::Union { branches, mode } = parse_compound(text).unwrap() else {
+        panic!("expected UNION ALL");
+    };
+    assert_eq!(branches.len(), 2);
+    assert_eq!(mode, UnionMode::All);
+    assert!(parse(text).is_err());
+    assert!(matches!(
+        parse_compound("RETURN 1 UNION RETURN 1 UNION ALL RETURN 1"),
+        Ok(Parsed::Union {
+            mode: UnionMode::Mixed,
+            ..
+        })
+    ));
+    let bad = "RETURN '中' UNION ALL RETURN (1 + )";
+    assert!(
+        parse_compound(bad)
+            .unwrap_err()
+            .message
+            .contains(&format!("byte {}:", bad.find(')').unwrap()))
+    );
+    for input in [
+        "UNION RETURN 1",
+        "RETURN 1 UNION",
+        "RETURN 1 UNION ALL;",
+        "RETURN 1; UNION RETURN 2",
+        "RETURN 1 UNION RETURN 2; RETURN 3",
+        "RETURN 1 UNION UNION RETURN 2",
+    ] {
+        assert_eq!(parse_compound(input).unwrap_err().stage, "parse", "{input}");
+    }
+    let max = format!("{}RETURN 1", "RETURN 1 UNION ".repeat(255));
+    assert!(parse_compound(&max).is_ok());
+    assert!(parse_compound(&format!("{max} UNION RETURN 2")).is_err());
+}
+
+#[test]
+fn parameter_discovery_uses_the_original_lexer() {
+    use pavodb_language::parameter_names;
+    let query = r#"RETURN $编号, $`a``b`, $z, $`two words`, "$ignore", 'it\'s $fake' AS `$quoted`
+        // $line
+        UNION ALL RETURN $z, $编号, $ /* $block */ foo, 'a''$b', 1, 2"#;
+    assert_eq!(
+        parameter_names(query).unwrap(),
+        ["a`b", "foo", "two words", "z", "编号"]
+    );
+    assert!(
+        parameter_names("RETURN '$x' AS `$name`")
+            .unwrap()
+            .is_empty()
+    );
+    for bad in ["RETURN $", "RETURN $123", "RETURN $``", "RETURN $'quoted'"] {
+        assert_eq!(parameter_names(bad).unwrap_err().stage, "parse");
+    }
+}

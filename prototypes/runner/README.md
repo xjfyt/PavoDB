@@ -19,6 +19,15 @@
 
 成功响应包含 `id`、`ok`、`columns`、`rows`、`more` 和 `inTransaction`。第一个 `prepare` 成功时另返回 `handle: 1`，后续句柄由响应读取。失败响应包含 `id`、`ok: false`、`stage` 和 `error`。请求 ID 为整数或至多 128 字节的字符串，无法解析或缺少 ID 时返回空值。
 
+`open` 可选布尔值 `missingParametersAsNull`，默认 `false`。设为 `true` 后按[缺参表达式合同](../../docs/10-developer-api/00-overview.md)处理，关闭连接即失效。显式空值和缺失键行为不同。命名空间过程仍要求有效的参数对象。
+
+```jsonl
+{"id":1,"op":"open","path":":memory:","missingParametersAsNull":true}
+{"id":2,"op":"execute","query":"RETURN $x IS NULL AS absent"}
+{"id":3,"op":"execute","query":"RETURN $x IS NULL AS absent","params":{"x":null}}
+{"id":4,"op":"close"}
+```
+
 ## 二、事务和分页
 
 - `execute` 传字符串 `query` 或整数 `handle`，二选一。`params` 默认空对象。可选字段省略时取默认值，参数对象内部可以包含空值。

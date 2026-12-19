@@ -12,46 +12,81 @@ fn syntax(at: usize, msg: &str) -> Error {
     Error::new("parse", format!("byte {at}: {msg}"))
 }
 
-/// Parse a single query or table definition. No database access or parameter interpolation.
+/// A complete input, preserving the single-statement AST for each branch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Parsed {
+    Single(Statement),
+    Union {
+        branches: Vec<Statement>,
+        mode: UnionMode,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnionMode {
+    Distinct,
+    All,
+    /// The binder rejects chains that mix UNION with UNION ALL.
+    Mixed,
+}
+
+impl Parsed {
+    pub fn is_write(&self) -> bool {
+        match self {
+            Self::Single(stmt) => stmt.is_write(),
+            Self::Union { branches, .. } => branches.iter().any(Statement::is_write),
+        }
+    }
+}
+
+/// Parse a single branch or table definition. Does not accept a compound query.
 pub fn parse(query: &str) -> Result<Statement> {
-    if query.len() > 1_048_576 {
-        return Err(syntax(0, "statement exceeds 1 MiB"));
-    }
-    let mut p = Parser {
-        source: query,
-        tokens: lexer::lex(query)?,
-        pos: 0,
-        operators: 0,
-    };
-    let statement = if p.take("CALL") {
-        let mut name = p.ident()?;
-        while p.take(".") {
-            name.push('.');
-            name.push_str(&p.ident()?);
-        }
-        p.expect("(")?;
-        let args = p.arguments(")", 0)?;
-        if p.take("RETURN") {
-            p.expect("*")?;
-        }
-        Statement::Call { name, args }
-    } else if p.take("CREATE") {
-        if p.take("NODE") {
-            p.ddl(true)?
-        } else if p.take("REL") {
-            p.ddl(false)?
-        } else {
-            p.pos = 0;
-            p.query()?
-        }
-    } else {
-        p.query()?
-    };
-    p.take(";");
-    if p.token().kind != Kind::End {
-        return Err(p.err("unexpected input after statement"));
-    }
+    let mut parser = Parser::new(query)?;
+    let statement = parser.statement()?;
+    parser.end()?;
     Ok(statement)
+}
+
+/// Extract parameter tokens without interpreting strings, comments or quoted identifiers.
+/// This is a lexical operation. Use parse_compound to validate the full syntax.
+pub fn parameter_names(query: &str) -> Result<Vec<String>> {
+    let mut parser = Parser::new(query)?;
+    let mut names = std::collections::BTreeSet::new();
+    while parser.token().kind != Kind::End {
+        if parser.take("$") {
+            names.insert(parser.ident()?);
+        } else {
+            parser.pos += 1;
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Parse one statement, optionally consisting of a chain of UNION branches.
+/// The lexer, source positions and input limits are shared by all branches.
+pub fn parse_compound(query: &str) -> Result<Parsed> {
+    let mut parser = Parser::new(query)?;
+    let first = parser.statement()?;
+    if !parser.take("UNION") {
+        parser.end()?;
+        return Ok(Parsed::Single(first));
+    }
+    let mut branches = vec![first];
+    let mut mode = parser.union_mode();
+    loop {
+        if branches.len() >= 256 {
+            return Err(parser.err("more than 256 UNION branches"));
+        }
+        branches.push(parser.statement()?);
+        if !parser.take("UNION") {
+            break;
+        }
+        if parser.union_mode() != mode {
+            mode = UnionMode::Mixed;
+        }
+    }
+    parser.end()?;
+    Ok(Parsed::Union { branches, mode })
 }
 
 struct Parser<'a> {
@@ -62,6 +97,60 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Result<Self> {
+        if source.len() > 1_048_576 {
+            return Err(syntax(0, "statement exceeds 1 MiB"));
+        }
+        Ok(Self {
+            source,
+            tokens: lexer::lex(source)?,
+            pos: 0,
+            operators: 0,
+        })
+    }
+
+    fn union_mode(&mut self) -> UnionMode {
+        if self.take("ALL") {
+            UnionMode::All
+        } else {
+            UnionMode::Distinct
+        }
+    }
+
+    fn statement(&mut self) -> Result<Statement> {
+        if self.take("CALL") {
+            let mut name = self.ident()?;
+            while self.take(".") {
+                name.push('.');
+                name.push_str(&self.ident()?);
+            }
+            self.expect("(")?;
+            let args = self.arguments(")", 0)?;
+            if self.take("RETURN") {
+                self.expect("*")?;
+            }
+            return Ok(Statement::Call { name, args });
+        }
+        if self.take("CREATE") {
+            if self.take("NODE") {
+                return self.ddl(true);
+            }
+            if self.take("REL") {
+                return self.ddl(false);
+            }
+            self.pos -= 1;
+        }
+        self.query()
+    }
+
+    fn end(&mut self) -> Result<()> {
+        self.take(";");
+        if self.token().kind != Kind::End {
+            return Err(self.err("unexpected input after statement"));
+        }
+        Ok(())
+    }
+
     fn token(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -170,7 +259,10 @@ impl<'a> Parser<'a> {
 
     fn query(&mut self) -> Result<Statement> {
         let mut clauses = Vec::new();
-        while self.token().kind != Kind::End && self.raw() != ";" {
+        while self.token().kind != Kind::End
+            && self.raw() != ";"
+            && !self.raw().eq_ignore_ascii_case("UNION")
+        {
             let optional = self.take("OPTIONAL");
             let clause = if optional || self.raw().eq_ignore_ascii_case("MATCH") {
                 self.expect("MATCH")?;
