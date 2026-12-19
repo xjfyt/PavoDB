@@ -9,4 +9,4 @@
 
 ## 二、底座风险
 
-[存储说明](https://github.com/relatedb/relate/blob/main/docs/guides/storage-engine.md)描述内存匹配、日志和快照。说明文件跟随上游主线，完整引擎试验需另锁提交，评估大于内存预算的工作集。当前未采用解析器或引擎。
+[存储说明](https://github.com/relatedb/relate/blob/main/docs/guides/storage-engine.md)描述内存匹配、日志和快照。说明文件跟随上游主线，完整引擎试验需另锁提交，评估大于内存预算的工作集。[路线 A](../../../prototypes/adapter/README.md) 在 Rust 1.98.1 下使用 Relate 和 relate-parser 1.2.0，按 Apache-2.0 引入独立程序。路线 B 使用自有解析器，以上 1.7.0 探针结果不可移用。

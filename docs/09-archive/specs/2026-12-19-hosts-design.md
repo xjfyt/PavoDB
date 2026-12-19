@@ -1,6 +1,6 @@
 # SDK、独立服务和 AtlasGraph 设计
 
-> **DRAFT · 2026-12-19**　下列命令、端点和选项为设计目标。当前项目没有启动服务或开放端口。参考[AtlasGraph 调研](../../07-inspired/projects/atlasgraph.md)。
+> **DRAFT · 2026-12-19**　下列命令、端点和选项为设计目标。当前本机浏览器见[宿主现状](../../11-hosts/00-overview.md)。参考[AtlasGraph 调研](../../07-inspired/projects/atlasgraph.md)。
 
 ## 一、同一引擎的四种交付
 

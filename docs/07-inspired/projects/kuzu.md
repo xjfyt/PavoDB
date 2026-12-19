@@ -5,7 +5,7 @@
 
 ## 一、冻结参照
 
-[Kuzu 0.11.1](https://github.com/kuzudb/kuzu/tree/v0.11.1) 对照提交 `13ca63816`。[存储头](https://github.com/kuzudb/kuzu/blob/v0.11.1/src/include/storage/storage_version_info.h)标明 KUZU 与版本 39。该版的 457 个测试文件提取出 4,555 条单行样本。未运行这一版二进制。
+[Kuzu 0.11.1](https://github.com/kuzudb/kuzu/tree/v0.11.1) 对照提交 `13ca63816`。[存储头](https://github.com/kuzudb/kuzu/blob/v0.11.1/src/include/storage/storage_version_info.h)标明 KUZU 与版本 39。该版的 457 个测试文件提取出 4,555 条单行样本。M1 已用 0.11.1 Python 包及同版原生库执行[原版对照](../../08-progress/02-m1-results.md)。
 
 ## 二、可借鉴部分
 

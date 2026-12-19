@@ -17,4 +17,4 @@ python3 scripts/check-docs.py
 
 ## 二、可以验证什么
 
-`cargo tree --locked` 当前仅列出本仓库。运行测试命令可以验证测试框架能够启动，当前无数据库测试。后续任务按[实施台账](../08-progress/01-status.md)推进。不要用个人数据库试验未验证的打开或升级逻辑。
+按[首页示例](../../README.md)运行内存图、持久化图和可选浏览器。通过[集中检查](../06-build/01-local-checks.md)验证 Rust、Python 和原版对照。后续任务按[实施台账](../08-progress/01-status.md)推进。不要用个人数据库试验未验证的打开或升级逻辑。
