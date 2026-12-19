@@ -1,11 +1,13 @@
 //! Optional temporal values. Keep civil time, offset and the zone identifier
 //! separate. Nothing here consults the machine clock or the system timezone.
+mod duration;
 mod fields;
 mod iso;
 mod truncate;
 
 pub(super) use truncate::apply as truncate;
 
+use duration::Duration;
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, ISOWeekDate, Time, Weekday, date, time};
 use jiff::tz::{Offset, TimeZone, TimeZoneDatabase};
@@ -64,7 +66,10 @@ impl Moment {
             offset: offset.unwrap_or(Offset::UTC),
             zone,
         };
-        if local.year() < 0 || (!result.zoned() && (offset.is_some() || result.zone.is_some())) {
+        if kind == TemporalKind::Duration
+            || local.year() < 0
+            || (!result.zoned() && (offset.is_some() || result.zone.is_some()))
+        {
             return Err(invalid());
         }
         if let Some(zone) = &result.zone {
@@ -151,10 +156,19 @@ pub(super) fn tag(value: &Value) -> Option<TemporalKind> {
 }
 
 pub(super) fn compare(a: &Value, b: &Value) -> Result<Ordering> {
+    if tag(a) != tag(b) {
+        return Ok(tag(a).cmp(&tag(b)));
+    }
+    if tag(a) == Some(TemporalKind::Duration) {
+        return Ok(Duration::decode(a)?.key().cmp(&Duration::decode(b)?.key()));
+    }
     Moment::decode(a)?.compare(&Moment::decode(b)?)
 }
 
 pub(super) fn component(value: &Value, key: &str) -> Result<Value> {
+    if tag(value) == Some(TemporalKind::Duration) {
+        return Duration::decode(value)?.component(key);
+    }
     let v = Moment::decode(value)?;
     let dt = v.local;
     let ns = dt.subsec_nanosecond();
@@ -203,6 +217,9 @@ pub(super) fn component(value: &Value, key: &str) -> Result<Value> {
 }
 
 pub(super) fn construct(kind: TemporalKind, arg: &Value, budget: &Budget) -> Result<Value> {
+    if kind == TemporalKind::Duration {
+        return Duration::construct(arg)?.encode(budget);
+    }
     let value = match arg {
         Value::String(s) => iso::parse(kind, s)?,
         _ if tag(arg).is_some() => Moment::decode(arg)?.select(kind)?,

@@ -10,6 +10,7 @@ pub enum TemporalKind {
     Time,
     LocalDateTime,
     DateTime,
+    Duration,
 }
 
 impl TemporalKind {
@@ -20,6 +21,7 @@ impl TemporalKind {
             "time" => Self::Time,
             "localdatetime" => Self::LocalDateTime,
             "datetime" => Self::DateTime,
+            "duration" => Self::Duration,
             _ => return None,
         })
     }
@@ -31,6 +33,7 @@ impl TemporalKind {
             Self::Time => "time",
             Self::LocalDateTime => "localdatetime",
             Self::DateTime => "datetime",
+            Self::Duration => "duration",
         }
     }
 }

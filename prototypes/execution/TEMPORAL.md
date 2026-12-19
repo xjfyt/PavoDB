@@ -52,7 +52,15 @@ RETURN datetime({date:day,time:clock,timezone:'Asia/Shanghai'});
 
 可追加字段覆盖结果。时区覆盖保留截断后的当地时间，区域偏移按新日期重算。毫秒和微秒截断后保留高位，较小单位从零开始。例如 `localtime.truncate('microsecond',localtime('12:13:14.123456789'),{nanosecond:2})` 得到 `12:13:14.123456002`。
 
-## 五、JSON 传输
+## 五、持续时间
+
+`duration` 分别保存整月、日和纳秒精度的经过时间。三者不能相互抵消，例如 `P1D` 与 `PT24H` 不相等。可接受 ISO 期间文本、扩展形式 `P0002-03-04T05:06:07.000000008` 及包含 `years`、`months`、`weeks`、`days`、`hours`、`minutes`、`seconds`、`milliseconds`、`microseconds`、`nanoseconds` 的非空映射。单位大小写重复、数字越界或不足一纳秒的精度均拒绝。
+
+按固定十进制拆分小数，仅小数月折算时按公历年平均 365.2425 天除以 12，日的小数部分按一天 86400 秒拆分。ISO 文本只有最后一项可带小数。以 `PT-0.001S` 为例，`seconds` 为 -1，`nanosecondsOfSecond` 为 999000000。整月、整日、整秒和读取的整数分量均不得超过 INT64。按秒数合并超大期间时同样拒绝溢出。
+
+不同期间的大小比较返回 NULL，`ORDER BY` 按上述平均月长度给出稳定次序，并用月、日和经过时间打破平局。见[持续时间回归](../../crates/pavodb/tests/duration.rs)及[参考探针](../../tools/conformance/k0_cases.py)的 `duration` 组。
+
+## 六、JSON 传输
 
 输出保留类型和规范 ISO 文本。未指定区域名时不从宿主补充。秒及小数为零时只显示时分，亚秒去除结尾零，零偏移显示 `Z`。
 

@@ -17,6 +17,7 @@ SAMPLES = (
     ("datetime", "2024-11-03T01:30-04:00[America/New_York]"),
     ("datetime", "2024-11-03T01:30-05:00[America/New_York]"),
     ("datetime", "1969-12-31T23:59:59.999999999Z"),
+    ("duration", "P-1Y-3M9DT-2H-58M-0.000000001S"),
 )
 
 

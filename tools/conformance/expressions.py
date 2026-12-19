@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from cases import op, sql
-from k0_cases import NUMERIC, PATHS, SUBQUERIES, TEMPORAL, list_probes, scalar_probes
+from k0_cases import DURATION, NUMERIC, PATHS, SUBQUERIES, TEMPORAL, list_probes, scalar_probes
 from cypher import candidate_steps
 from run import BASE, PY, VERSIONS, fingerprint, replay
 
@@ -81,6 +81,7 @@ if __name__ == "__main__":
               "numeric": scalar_probes(NUMERIC),
               "paths": PATHS,
               "subqueries": SUBQUERIES,
+              "duration": scalar_probes(DURATION),
               "temporal": scalar_probes(TEMPORAL)}
     cli.add_argument("--suite", choices=suites, default="functions")
     args = cli.parse_args()

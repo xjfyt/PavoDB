@@ -78,6 +78,19 @@ LISTS = [
 ]
 
 
+DURATION = [
+    ("elapsed-zero", "toString(duration({minutes:1,seconds:-60}))", "PT0S"),
+    ("elapsed-negative", "toString(duration('PT-60.1S'))", "PT-1M-0.1S"),
+    ("elapsed-nanos", "duration('PT-0.000000001S').nanosecondsOfSecond", 999999999),
+    ("elapsed-floor", "duration('PT-0.000000001S').seconds", -1),
+    ("elapsed-fields", "duration({years:1,months:5}).monthsOfQuarter", 2),
+    ("elapsed-fraction", "toString(duration({months:0.75}))", "P22DT19H51M49.5S"),
+    ("elapsed-calendar", "duration('P1D')=duration('PT24H')", False),
+    ("elapsed-compare", "duration('P1D')<duration('P2D')", None),
+    ("elapsed-null", "duration(null)", None),
+]
+
+
 TEMPORAL = [
     ("civil-date", "toString(date('2024-02-29'))", "2024-02-29"),
     ("ordinal-date", "date({year:2024,ordinalDay:60})=date('2024-02-29')", True),

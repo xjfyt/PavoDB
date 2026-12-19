@@ -337,6 +337,7 @@ impl Binder<'_> {
         if let Some(kind) = name
             .strip_suffix(".truncate")
             .and_then(TemporalKind::from_name)
+            .filter(|k| *k != TemporalKind::Duration)
         {
             let [unit, source, fields @ ..] = args else {
                 return Err(invalid(

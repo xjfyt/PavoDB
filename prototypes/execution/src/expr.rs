@@ -129,6 +129,13 @@ fn range_order(a: &Value, b: &Value, budget: &Budget) -> Result<Option<Ordering>
     match (a, b) {
         #[cfg(feature = "temporal")]
         (Object(_), Object(_))
+            if temporal::tag(a) == Some(TemporalKind::Duration)
+                && temporal::tag(b) == Some(TemporalKind::Duration) =>
+        {
+            Ok((a == b).then_some(Ordering::Equal))
+        }
+        #[cfg(feature = "temporal")]
+        (Object(_), Object(_))
             if temporal::tag(a).is_some() && temporal::tag(a) == temporal::tag(b) =>
         {
             temporal::compare(a, b).map(Some)

@@ -173,6 +173,7 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
     if let Some(kind) = name
         .strip_suffix(".truncate")
         .and_then(TemporalKind::from_name)
+        .filter(|k| *k != TemporalKind::Duration)
     {
         return super::temporal::truncate(kind, &args, budget);
     }

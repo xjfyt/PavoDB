@@ -98,6 +98,7 @@ pub(super) fn parse(kind: TemporalKind, text: &str) -> Result<Moment> {
         (text, None)
     };
     let (day, clock) = match kind {
+        TemporalKind::Duration => return Err(invalid()),
         TemporalKind::Date => (parse_date(value)?, "00:00"),
         TemporalKind::LocalTime | TemporalKind::Time => (date(1970, 1, 1), value),
         TemporalKind::LocalDateTime | TemporalKind::DateTime => match value.split_once('T') {
