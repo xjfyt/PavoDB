@@ -5,18 +5,19 @@ mod format;
 mod script;
 
 use format::Format;
-use pavodb::{Database, Params, Session, Value};
+use pavodb::{Database, Params, Session, StoreOptions, Value};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
-pavo --copy SOURCE NEW_DIRECTORY
+pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
 
   --create             Create a new database, failing if the path exists
   --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
+  --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
   -c, --execute QUERY  Execute one Cypher statement
   -f, --file PATH      Execute a UTF-8, semicolon-delimited script
   --script             Read a semicolon-delimited script from stdin
@@ -50,6 +51,8 @@ enum Source {
 #[derive(Default)]
 struct Options {
     path: Option<String>,
+    copy: Option<(String, String)>,
+    store: Option<StoreOptions>,
     source: Option<Source>,
     params: Option<Params>,
     format: Option<Format>,
@@ -88,6 +91,15 @@ impl Options {
             };
             match if positional { "" } else { arg.as_str() } {
                 "--" => positional = true,
+                "--copy" => once(&mut opts.copy, (value()?, value()?), "use only one --copy")?,
+                "--max-graph-bytes" => {
+                    let bytes = value()?.parse().map_err(|_| "invalid --max-graph-bytes")?;
+                    once(
+                        &mut opts.store,
+                        StoreOptions::new(bytes)?,
+                        "use only one --max-graph-bytes",
+                    )?;
+                }
                 "--create" => opts.create = true,
                 "--existing" => opts.existing = true,
                 "--read-only" => opts.read_only = true,
@@ -132,13 +144,35 @@ impl Options {
                 _ => once(&mut opts.path, arg, "supply only one database path")?,
             }
         }
+        if let Some((source, target)) = &opts.copy {
+            if opts.source.is_some()
+                || opts.params.is_some()
+                || opts.format.is_some()
+                || opts.path.is_some()
+                || opts.atomic
+                || opts.create
+                || opts.existing
+                || opts.read_only
+            {
+                return Err("--copy can only be combined with --max-graph-bytes".into());
+            }
+            if matches!(source.as_str(), "" | ":memory:" | "--max-graph-bytes")
+                || matches!(target.as_str(), "" | ":memory:" | "--max-graph-bytes")
+            {
+                return Err("--copy requires a file and a new directory".into());
+            }
+            return Ok(opts);
+        }
         if opts.create && (opts.existing || opts.read_only) {
             return Err("--create conflicts with --existing and --read-only".into());
         }
-        if (opts.create || opts.existing || opts.read_only)
+        if (opts.create || opts.existing || opts.read_only || opts.store.is_some())
             && matches!(opts.path.as_deref(), None | Some("" | ":memory:"))
         {
-            return Err("--create, --existing and --read-only require a file path".into());
+            return Err(
+                "--create, --existing, --read-only and --max-graph-bytes require a file path"
+                    .into(),
+            );
         }
         Ok(opts)
     }
@@ -292,19 +326,17 @@ fn run() -> Result<()> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    match args.as_slice() {
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("{HELP}");
-            return Ok(());
-        }
-        [flag, source, target] if flag == "--copy" => {
-            let output = Database::open_read_only(source)?.copy_to(target)?;
-            println!("{}", output.display());
-            return Ok(());
-        }
-        _ => {}
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        println!("{HELP}");
+        return Ok(());
     }
     let opts = Options::parse(args)?;
+    let store = opts.store.unwrap_or_default();
+    if let Some((source, target)) = opts.copy {
+        let output = Database::open_read_only_with_options(source, store)?.copy_to(target)?;
+        println!("{}", output.display());
+        return Ok(());
+    }
     let source = opts.source.unwrap_or(Source::Stdin);
     let terminal = matches!(source, Source::Stdin) && io::stdin().is_terminal();
     let format = opts
@@ -318,13 +350,13 @@ fn run() -> Result<()> {
     let db = if path == ":memory:" {
         Database::memory()
     } else if opts.read_only {
-        Database::open_read_only(path)?
+        Database::open_read_only_with_options(path, store)?
     } else if opts.create {
-        Database::create_new(path)?
+        Database::create_new_with_options(path, store)?
     } else if opts.existing {
-        Database::open_existing(path)?
+        Database::open_existing_with_options(path, store)?
     } else {
-        Database::open(path)?
+        Database::open_with_options(path, store)?
     };
     let mut shell = Shell {
         session: db.session(),

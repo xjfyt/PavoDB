@@ -1,11 +1,13 @@
+use pavodb::StoreOptions;
 use std::{env, fs::File, io::Read, net::SocketAddr, path::PathBuf};
 use subtle::ConstantTimeEq;
 
-const HELP: &str = "pavodb-server --database PATH --read-token-file FILE [--write-token-file FILE] [--create] [--listen 127.0.0.1:7668] [--allow-network] [--workers 1..16] [--timeout-ms 10..120000]\nUse distinct 32-256 byte printable random tokens. Existing files are read-only unless a write token file is configured. No TLS; use a trusted reverse proxy for network access.";
+const HELP: &str = "pavodb-server --database PATH --read-token-file FILE [--write-token-file FILE] [--create] [--max-graph-bytes N] [--listen 127.0.0.1:7668] [--allow-network] [--workers 1..16] [--timeout-ms 10..120000]\nThe v2 logical value limit defaults to 256 MiB. Use distinct 32-256 byte printable random tokens. Existing files are read-only unless a write token file is configured. No TLS; use a trusted reverse proxy for network access.";
 
 pub struct Config {
     pub database: PathBuf,
     pub create: bool,
+    pub store: StoreOptions,
     pub listen: SocketAddr,
     pub workers: usize,
     pub millis: u64,
@@ -39,6 +41,7 @@ impl Config {
     pub fn parse() -> Result<Self, String> {
         let mut args = env::args().skip(1);
         let mut database = None;
+        let mut store = StoreOptions::default();
         let mut read = None;
         let mut write = None;
         let mut listen: SocketAddr = "127.0.0.1:7668".parse().unwrap();
@@ -62,6 +65,10 @@ impl Config {
                 "--write-token-file" => write = Some(token(next()?.into())?),
                 "--allow-network" => allow = true,
                 "--create" => create = true,
+                "--max-graph-bytes" => {
+                    let bytes = next()?.parse().map_err(|_| "invalid --max-graph-bytes")?;
+                    store = StoreOptions::new(bytes).map_err(|err| err.to_string())?;
+                }
                 "--workers" => workers = next()?.parse().map_err(|_| "invalid worker count")?,
                 "--timeout-ms" => millis = next()?.parse().map_err(|_| "invalid timeout")?,
                 _ => return Err(HELP.into()),
@@ -69,6 +76,9 @@ impl Config {
         }
         let read = read.ok_or(HELP)?;
         let database = database.ok_or(HELP)?;
+        if database.as_os_str().is_empty() || database.as_os_str() == ":memory:" {
+            return Err("--database requires a file path".into());
+        }
         if !(1..=16).contains(&workers) || !(10..=120000).contains(&millis) {
             return Err(HELP.into());
         }
@@ -84,6 +94,7 @@ impl Config {
         Ok(Self {
             database,
             create,
+            store,
             listen,
             workers,
             millis,

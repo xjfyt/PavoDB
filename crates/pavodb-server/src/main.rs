@@ -140,6 +140,7 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
         return reply(
             200,
             json!({"ok":true,"version":1,"writable":writer,
+                "maxGraphBytes":state.config.store.max_graph_bytes(),
                 "workers":state.config.workers,"available":state.workers.available_permits(),
                 "completed":state.completed.load(Relaxed),"errors":state.errors.load(Relaxed)
             })
@@ -209,27 +210,44 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
     }
 }
 
-#[cfg(unix)]
-async fn stop() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
-}
-#[cfg(not(unix))]
-async fn stop() {
-    let _ = tokio::signal::ctrl_c().await;
+// Subscribe before publishing the listening address. A new Windows
+// console process group receives targeted Ctrl+Break instead of Ctrl+C.
+fn stop() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    #[cfg(windows)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::windows::{ctrl_break, ctrl_c};
+        (ctrl_c()?, ctrl_break()?)
+    };
+    Ok(async move {
+        #[cfg(any(unix, windows))]
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 async fn serve(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|e| e.to_string())?;
+    let shutdown = stop().map_err(|e| e.to_string())?;
     let db = if config.create {
-        Database::create_new(&config.database)
+        Database::create_new_with_options(&config.database, config.store)
     } else if config.write.is_some() {
-        Database::open_existing(&config.database)
+        Database::open_existing_with_options(&config.database, config.store)
     } else {
-        Database::open_read_only(&config.database)
+        Database::open_read_only_with_options(&config.database, config.store)
     }
     .map_err(|e| e.to_string())?;
     if config.write.is_some() && db.is_read_only() {
@@ -244,7 +262,6 @@ async fn serve(config: Config) -> Result<(), String> {
     });
     let mut tasks = tokio::task::JoinSet::new();
     let (closing, rx) = tokio::sync::watch::channel(false);
-    let shutdown = stop();
     tokio::pin!(shutdown);
     println!(
         "listening http://{}",

@@ -265,3 +265,52 @@ fn file_open_modes_fail_closed_and_reopen_only_when_requested() {
     );
     assert_eq!(out[0]["rows"], json!([[2]]));
 }
+
+#[test]
+fn logical_size_limit_applies_to_open_commit_and_copy() {
+    let dir = Temp::new();
+    let db = dir.path("bounded.pavo");
+    let target = dir.path("backup");
+    let limit = "--max-graph-bytes";
+    for bad in ["", "-1", "0", "4294967297", "256MiB"] {
+        invoke(&[&db, limit, bad], "", false);
+    }
+    invoke(&[&db, limit, "100", limit, "200"], "", false);
+    invoke(&[&db, limit], "", false);
+    invoke(&[limit, "1"], "", false);
+    invoke(&[limit, "1", ":memory:"], "", false);
+    assert!(!std::path::Path::new(&db).exists());
+
+    run(&[&db, "--create", limit, "4096"], SETUP);
+    // Each command is valid by itself. Commit would exceed the v2 byte limit.
+    let batch = "CREATE (:V {id:2}); UNWIND range(3,500) AS i CREATE (:V {id:i});";
+    let error = invoke(
+        &[&db, "--existing", limit, "4096", "--script", "--atomic"],
+        batch,
+        false,
+    );
+    assert!(error.contains("storage"), "{error}");
+    for mode in ["--existing", "--read-only"] {
+        invoke(&[&db, mode, limit, "1", "-c", QUERY], "", false);
+    }
+    invoke(&[&db, limit, "1", "-c", QUERY], "", false);
+    invoke(&["--copy", &db, &target, limit, "1"], "", false);
+    invoke(&["--copy", &db, &target, "-c", QUERY], "", false);
+    assert!(!std::path::Path::new(&target).exists());
+
+    invoke(&[limit, "4096", "--copy", &db, &target], "", true);
+    let copy = dir.path("backup/graph.pavo");
+    assert_eq!(
+        run(&[&copy, "--read-only", "-c", QUERY], "")[0]["rows"],
+        json!([[1]])
+    );
+    // Capacity is a handle policy. The same batch succeeds after reopening.
+    run(&[&db, "--existing", "--script", "--atomic"], batch);
+    assert_eq!(
+        run(
+            &[&db, "--read-only", "-c", "MATCH (v:V) RETURN count(*)"],
+            ""
+        )[0]["rows"],
+        json!([[500]])
+    );
+}
