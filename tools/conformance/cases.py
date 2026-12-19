@@ -108,3 +108,16 @@ SCENARIOS = {
     "C27": [V, E, ONE, LOOP, sql("MATCH (a:V) DETACH DELETE a"), count(0),
             sql("MATCH (a:V)-[:E]->(b:V) RETURN count(*) AS n", ["n"], [[0]])],
 }
+
+# Separate contract for the opt-in execution policy. Require exactly the
+# constraint stage reported by both engines. Keep the strict fixture unchanged.
+NULL_PARAMETERS = dict(SCENARIOS, C07=[
+    V, sql("CREATE (:V {id:$missing})", errors=("constraint",)), count(0),
+    sql("CREATE NODE TABLE Opt(id INT64, note STRING, PRIMARY KEY(id))"),
+    sql("CREATE (:Opt {id:1, note:$absent})"),
+    sql("MATCH (n:Opt) RETURN n.note AS note", ["note"], [[None]]),
+    sql("RETURN $absent IS NULL AS absent", ["absent"], [[None]]),
+    sql("RETURN $absent IS NULL AS absent", ["absent"], [[True]], params={"absent": None}),
+    sql("RETURN coalesce($absent, 'yes') AS value", ["value"], [[None]]),
+    sql("RETURN coalesce($absent, 'yes') AS value", ["value"], [["yes"]], params={"absent": None}),
+])

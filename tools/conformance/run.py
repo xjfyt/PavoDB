@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
-from cases import CORE, REGISTRY, SCENARIOS, op
+from cases import CORE, REGISTRY, SCENARIOS, NULL_PARAMETERS, op
 from reference import VERSIONS
 
 BASE = Path(__file__).resolve().parent
@@ -92,11 +92,18 @@ def replay(command, steps, timeout, reference=False):
     return result
 
 
-def direct(case, runner, reference, timeout):
-    steps = [op("open"), *SCENARIOS[case], op("close")]
+def direct(case, runner, reference, timeout, null_parameters=False):
+    scenarios = NULL_PARAMETERS if null_parameters else SCENARIOS
+    steps = [op("open"), *scenarios[case], op("close")]
     scenario = [asdict(step) for step in steps]
     result = dict(steps=scenario, sha256=hashlib.sha256(encoded(scenario).encode()).hexdigest())
-    candidate = replay([runner], steps, timeout)
+    inputs = steps
+    if null_parameters:
+        opening = op('open')
+        opening.request['missingParametersAsNull'] = True
+        inputs = [opening, *steps[1:]]
+        result['candidateOpen'] = opening.request
+    candidate = replay([runner], inputs, timeout)
     result.update(candidate=candidate, status=candidate["status"])
     if reference:
         baseline = replay(reference, steps, timeout, reference=True)
@@ -162,7 +169,7 @@ def run(args):
                        else "not selected") for c in REGISTRY}
     for case in SCENARIOS:
         if case in selected:
-            results[case] = direct(case, runner, reference, args.timeout)
+            results[case] = direct(case, runner, reference, args.timeout, args.null_parameters)
     if not args.direct_only:
         if args.storage_tests:
             for case, name in [
@@ -185,7 +192,7 @@ def run(args):
                      ["--runner", runner, case], 45, results)
     for case, row in results.items():
         row.update(name=REGISTRY[case], core=case in CORE)
-    return dict(runner=args.runner.name, sha256=fingerprint(args.runner),
+    return dict(directParameterPolicy='null' if args.null_parameters else 'strict', runner=args.runner.name, sha256=fingerprint(args.runner),
                 system=platform.system(), machine=platform.machine(),
                 reference=args.reference, packageVersion=VERSIONS.get(args.reference),
                 cases=results, counts=dict(Counter(row["status"] for row in results.values())),
@@ -206,6 +213,7 @@ def main():
     parser.add_argument("--reference", choices=VERSIONS)
     parser.add_argument("--timeout", type=int, default=20, help="seconds per direct scenario")
     parser.add_argument("--report", type=Path, help="new JSON file")
+    parser.add_argument('--null-parameters', action='store_true', help='opt in to NULL for omitted parameters on direct PavoDB scenarios')
     parser.add_argument("--direct-only", action="store_true", help="omit external suites")
     parser.add_argument("--storage-tests", action="store_true",
                         help="run route B Rust tests in this checkout for C23 and C24")

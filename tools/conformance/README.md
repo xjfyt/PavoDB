@@ -18,7 +18,19 @@ python3.11 -m venv .local/oracle
 
 可追加 `--cases C03 C13 C15` 局部复现。报告文件必须不存在。返回码 0 表示选中的用例通过，1 表示至少一项失败或未执行。每份报告保留全部 40 项，局部运行不能当作全量通过。未指定原版时只做独立预期断言，不能记为版本兼容。
 
-## 二、结果边界
+## 二、两种参数约定
+
+默认 `C07` 要求缺少主键参数在绑定阶段拒绝。附加 `--null-parameters` 时，直接查询组在候选 `open` 中设置 `missingParametersAsNull:true`，原版仍使用自身默认行为。`C07` 切换为独立预期，要求两个引擎均在约束阶段拒绝写入并保持零行，随后检查可空字段、`IS NULL` 和 `coalesce` 的缺参与显式空值。报告的 `directParameterPolicy` 和 `candidateOpen` 记录配置。此选项不会改变外部迁移、故障和宿主套件。不得合并两套结果或把一个阶段降格为另一阶段。
+
+[表达式探针](expressions.py) 单列 40 条 UNION 及函数用例。每条比较列别名、值和多重集。候选或原版任一不满足预期就计为差异并以非零状态退出，包括原版没有的函数和参数形式。使用同一隔离环境运行。
+
+```bash
+out=$(mktemp -d)
+python3 tools/conformance/run.py --runner target/debug/pavo-runner --reference ladybug --storage-tests --null-parameters --report "$out/null.json"
+python3 tools/conformance/expressions.py --runner target/debug/pavo-runner --reference ladybug --report "$out/expressions.json"
+```
+
+## 三、结果边界
 
 - C01–22、C25–27 检查操作成败、负例阶段、查询列名与列序以及 JSON 值。无序行按含重复的多重集比较。保留原始回复。DDL 描述文本不参与比较。负例后的读操作检查副作用。C25 只覆盖同一进程关闭后再次打开。
 - `reference.py kuzu` 与 `reference.py ladybug` 支持 JSONL 的 open、execute、fetch、begin、commit、rollback、cancel 和 close。按包版本及原生版本核验，标准错误保留诊断。错误阶段依据部分原版异常文本归类，未知异常保留为 execute。直接场景的结果分别对固定预期断言，原版若有差异，保留两份记录并阻止将该场景记为通过。
