@@ -218,3 +218,143 @@ fn cyclic_relations_have_finite_closure_or_exhaust_budget() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn chains_join_late_premises_and_explain_an_inverse() -> Result<()> {
+    let g = fixture()?;
+    let opts = json!({
+        "chains":[
+            {"left":"EMPLOYS","right":"ISA","relation":"HIRES"},
+            {"left":"HIRES","right":"PARENT","relation":"HIRES"}
+        ],
+        "inverse":{"WORKS":"EMPLOYS"},
+        "explain":true
+    });
+    let rows = query(&g, "ontology.infer", opts)?;
+    // 5 <-WORKS- 1 -ISA-> 2 -PARENT-> 3 -PARENT-> 4.
+    let row = rows.iter().find(|r| r[1] == "HIRES" && r[2] == 4).unwrap();
+    assert_eq!(row[0], 5);
+    assert_eq!(row[3], "chain");
+    assert_eq!(row[4], json!([9, 6, 7, 8]));
+    let steps = row[5].as_array().unwrap();
+    assert_eq!(steps.len(), 8);
+    let final_step = &steps[7];
+    assert_eq!(final_step["target"], 4);
+    assert_eq!(final_step["relation"], "HIRES");
+    let rule = steps.iter().find(|v| v["rule"] == "inverse").unwrap();
+    let premise = rule["premises"][0].as_u64().unwrap() as usize;
+    assert_eq!(steps[premise]["edgeId"], 9);
+    for (i, step) in steps.iter().enumerate() {
+        for parent in step["premises"].as_array().unwrap() {
+            assert!(parent.as_u64().unwrap() < i as u64);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn asserted_chain_result_wins_and_rules_are_strict() -> Result<()> {
+    let mut g = fixture()?;
+    g.insert_edge("BACK", 1, 3, Props::new())?;
+    let rows = query(
+        &g,
+        "ontology.infer",
+        json!({
+            "chains":[{"left":"ISA","right":"PARENT","relation":"BACK"}]
+        }),
+    )?;
+    assert!(rows.is_empty());
+    for chain in [
+        json!({"left":"LINK","right":"LINK","relation":""}),
+        json!({"left":"LINK","right":"LINK","relation":"OTHER","typo":"x"}),
+        json!({"left":"LINK","right":null,"relation":"OTHER"}),
+    ] {
+        assert_eq!(
+            query(&g, "ontology.infer", json!({"chains":[chain]}))
+                .unwrap_err()
+                .stage,
+            "bind"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn properties_validate_inherited_classes_and_distinct_edges() -> Result<()> {
+    let mut g = fixture()?;
+    g.create_table(
+        Schema {
+            name: "SCORES".into(),
+            fields: vec![
+                Field {
+                    name: "raw".into(),
+                    ty: "INT64".into(),
+                },
+                Field {
+                    name: "ratio".into(),
+                    ty: "DOUBLE".into(),
+                },
+            ],
+            primary_key: None,
+            endpoints: vec![("N".into(), "N".into())],
+        },
+        false,
+    )?;
+    for score in [9007199254740992_i64, 9007199254740993_i64] {
+        g.insert_edge(
+            "SCORES",
+            1,
+            5,
+            Props::from_iter([("raw".into(), json!(score)), ("ratio".into(), json!(1))]),
+        )?;
+    }
+    let rows = query(
+        &g,
+        "ontology.validate",
+        json!({
+            "instanceOf":"ISA","subClassOf":"PARENT",
+            "properties":[
+                {"class":"Human","property":"name","datatype":"STRING","minLength":6,"in":["Lab"]},
+                {"class":"Human","property":"email","datatype":"STRING","required":true},
+                {"class":"Human","property":"name","datatype":"BOOLEAN"},
+                {"relation":"SCORES","property":"raw","datatype":"INT64","maxInclusive":9007199254740992_i64},
+                {"relation":"SCORES","property":"ratio","datatype":"DOUBLE","minInclusive":1,"in":[1]}
+            ]
+        }),
+    )?;
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0][1], "in");
+    assert_eq!(rows[1][1], "minLength");
+    assert_eq!(rows[1][4]["actual"], 5);
+    assert_eq!(rows[2][1], "required");
+    assert_eq!(rows[3][1], "datatype");
+    assert_eq!(rows[4][1], "maxInclusive");
+    assert_eq!(rows[4][2], "SCORES");
+    assert_eq!(rows[4][3], 5);
+    assert_eq!(rows[4][4]["index"], 3);
+    assert_eq!(rows[4][4]["edgeId"], 15);
+    Ok(())
+}
+
+#[test]
+fn invalid_property_contracts_fail_even_without_matching_instances() -> Result<()> {
+    let g = fixture()?;
+    for conflict in [
+        json!({"relation":"WORKS"}),
+        json!({"in":[]}),
+        json!({"in":[1]}),
+        json!({"minLength":2,"maxLength":1}),
+        json!({"minInclusive":5}),
+        json!({"minLength":null}),
+        json!({"datatype":"ANY"}),
+        json!({"maxLenght":4}),
+    ] {
+        let mut rule = json!({"class":"Absent","property":"name","datatype":"STRING"});
+        rule.as_object_mut()
+            .unwrap()
+            .extend(conflict.as_object().unwrap().clone());
+        let result = query(&g, "ontology.validate", json!({"properties":[rule]}));
+        assert_eq!(result.unwrap_err().stage, "bind");
+    }
+    Ok(())
+}

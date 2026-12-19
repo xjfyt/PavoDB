@@ -23,7 +23,9 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
     match name {
         "ontology.hierarchy" => keys.push("source"),
         "ontology.types" => keys.extend(["instanceOf", "source"]),
-        "ontology.validate" => keys.extend(["instanceOf", "shapes", "disjoint", "required"]),
+        "ontology.validate" => {
+            keys.extend(["instanceOf", "shapes", "disjoint", "required", "properties"])
+        }
         "ontology.infer" => return infer::closure(g, opts, budget),
         _ => return Err(invalid("unknown ontology procedure")),
     }

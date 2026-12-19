@@ -1,5 +1,6 @@
 use super::*;
 use serde::Deserialize;
+mod property;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +16,7 @@ struct Shape {
 #[derive(Default)]
 struct Rules {
     shapes: Vec<Shape>,
+    properties: Vec<property::Property>,
     required: BTreeMap<String, Vec<String>>,
     disjoint: Vec<[String; 2]>,
 }
@@ -38,11 +40,26 @@ fn option<T: serde::de::DeserializeOwned + Default>(
 
 impl Rules {
     fn parse(opts: &Props, budget: &Budget) -> Result<Self> {
+        if let Some(properties) = opts.get("properties").and_then(Value::as_array) {
+            for property in properties {
+                budget.tick(1)?;
+                if !property
+                    .as_object()
+                    .is_some_and(|p| p.values().all(|v| !v.is_null()))
+                {
+                    return Err(invalid("properties require objects with non-null values"));
+                }
+            }
+        }
         let rules = Self {
+            properties: option(opts, "properties", budget)?,
             shapes: option(opts, "shapes", budget)?,
             required: option(opts, "required", budget)?,
             disjoint: option(opts, "disjoint", budget)?,
         };
+        for rule in &rules.properties {
+            rule.check(budget)?;
+        }
         for shape in &rules.shapes {
             budget.tick(1)?;
             identifier(&shape.relation)?;
@@ -160,6 +177,9 @@ pub(super) fn constraints(
     let kinds = classes(g, labels, &mut issues)?;
     for (i, &id) in g.ids.iter().enumerate() {
         budget.tick(1)?;
+        for (index, rule) in rules.properties.iter().enumerate() {
+            rule.validate(index, g, i, &kinds[i], &mut issues)?;
+        }
         for [a, b] in &rules.disjoint {
             budget.tick(1)?;
             if kinds[i].contains(a.as_str()) && kinds[i].contains(b.as_str()) {

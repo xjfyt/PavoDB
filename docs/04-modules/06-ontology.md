@@ -1,6 +1,6 @@
 # 本体推理与图约束
 
-> **对应代码** — [入口与类层级](../../crates/pavodb-analytics/src/ontology.rs)、[关系闭包](../../crates/pavodb-analytics/src/ontology/infer.rs)、[约束检查](../../crates/pavodb-analytics/src/ontology/validate.rs)
+> **对应代码** — [入口与类层级](../../crates/pavodb-analytics/src/ontology.rs)、[关系闭包](../../crates/pavodb-analytics/src/ontology/infer.rs)、[约束检查](../../crates/pavodb-analytics/src/ontology/validate.rs)、[节点与边的属性约束](../../crates/pavodb-analytics/src/ontology/validate/property.rs)
 > **维护提示** — 新增推理规则、证据格式、形状约束或预算策略时更新
 > **最后验证** — 2026-12-19
 
@@ -46,7 +46,23 @@ CALL ontology.types() RETURN *
 
 `inverse` 指定互逆关系对，`symmetric` 为对称关系名数组，`transitive` 为传递关系名数组。至少指定一条规则。每种关系至多对应一种逆关系，对称关系的逆是自身。可推导库中尚未建表的逆关系。未配置的标签不参与计算。
 
-结果列为 `source, relation, target, rule, evidence`。原有三元组先入队，后续规则不断补充新三元组直到没有新增。相同三元组只保留首次证明，忽略平行边及属性差异，证明未必是最短路径。传递环可能推导自关系。默认仅输出新增事实，将 `includeAsserted` 设为真可同时查看相关原始断言。规则列取值为 `asserted`、`inverse`、`symmetric` 或 `transitive`。证据为推导所用的原始边 ID，逆向推导时按相反顺序列出。
+结果列为 `source, relation, target, rule, evidence`。原有三元组先入队，后续规则不断补充新三元组直到没有新增。相同三元组只保留首次证明，忽略平行边及属性差异，证明未必是最短路径。传递环可能推导自关系。默认仅输出新增事实，将 `includeAsserted` 设为真可同时查看相关原始断言。规则列取值为 `asserted`、`inverse`、`symmetric`、`transitive` 或 `chain`。证据为推导所用的原始边 ID，逆向推导时按相反顺序列出。
+
+### 1、从引用和提及推导关联主题
+
+在文章图中，社区公园观察引用城市树木调查，后者提及城市热岛。下面的参数可让 `ontology.infer` 推导前者与城市热岛存在间接关联。可用 `RelatedTopic` 区分这类关联与文中直接提及的主题。
+
+```json
+{
+  "options": {
+    "chains": [{"left":"Cites", "right":"Mentions", "relation":"RelatedTopic"}],
+    "explain": true
+  }
+}
+```
+
+- `chains` 中每个对象声明一条二元关系链。存在 `a -left→ b` 和 `b -right→ c` 时可推出 `a -relation→ c`。三个名称都必填。结论可成为其他链、逆关系或传递规则的前提，长链可通过命名中间关系组合。原有断言优先保留。投影的 `edgeLabels` 限制输入边，无法用它隐藏推导结果。
+- `explain:true` 在每行末尾追加 `proof` 列。其数组依次给出所用事实和推导步骤，最后一步为本行结论。每项含 `source, relation, target, rule, premises`。断言的 `premises` 为空并额外带有 `edgeId`。其他步骤引用当前数组中从 0 开始计数的前提位置，关系链按左右顺序引用。多步推导共享的前提在同一证明中仅列一次。默认省略该列，保留基础证据。
 
 ## 四、验证与定位
 
@@ -76,8 +92,29 @@ CALL ontology.types() RETURN *
 
 结果列为 `subject, rule, relation, target, detail`。无违规时返回零行。详情包含违反的条件、边 ID、实际计数或环证据。缺少断言与未声明的规则应分别处理，不能将空结果等同于本体完备。
 
+### 1、节点与关系属性
+
+可将 `properties` 与上面的验证选项合用。在文章图中传入以下参数可检查业务键、题名和证据非空，限制业务键范围，并限定主题集合。
+
+```json
+{
+  "options": {
+    "properties": [
+      {"class":"Paper", "property":"id", "datatype":"INT64", "required":true, "minInclusive":1},
+      {"class":"Paper", "property":"name", "datatype":"STRING", "required":true, "minLength":1, "maxLength":256},
+      {"class":"Topic", "property":"name", "datatype":"STRING", "in":["城市热岛","树冠覆盖","步行舒适度"]},
+      {"relation":"Mentions", "property":"evidence", "datatype":"STRING", "required":true, "minLength":1}
+    ]
+  }
+}
+```
+
+- 每条规则用 `class` 或 `relation` 二选一指定适用对象。前者包括继承该类型的节点，后者对每条显式边单独检查，保留平行边。`property` 指属性名，不允许以下划线开头。`datatype` 必填，取 `STRING`、`BOOLEAN`、`INT64`、`DOUBLE`。属性未声明或值为空时仅在 `required:true` 下报告。值类型不符时报告 `datatype` 并停止该条规则对该值的其他检查。
+- `in` 是同类型非空数组，字符串精确匹配。数字可配置含端点的 `minInclusive` 和 `maxInclusive`。`INT64` 按整数比较，`DOUBLE` 允许使用整数作参数，按双精度比较。字符串长度限制 `minLength` 和 `maxLength` 按 Unicode 标量个数计算。规则内的取值约束同时生效，每个违规分别报告。空值参数、额外字段、类型不匹配的范围及上下界颠倒均使整次请求失败。
+- `detail.index` 是原 `properties` 数组从 0 开始计数的位置。`detail` 还含属性名、预期类型、适用类和边 ID。`actual` 给出实际类型、数字或长度，缺失属性和枚举违规时留空。用 `subject` 或 `detail.edgeId` 回查对应记录。
+
 ## 五、资源与回归
 
-关系闭包在稠密图上可能产生平方数量的三元组，传递连接代价可达立方量级，证明也会占用内存。全量类型与验证会多次遍历类层级。规则名或配置无效时返回 `bind`。取消或超过预算时返回 `cancelled` 或 `budget`，不交付部分结果。工作单位与内存分配为估算。
+关系闭包在稠密图上可能产生平方数量的三元组，传递连接代价可达立方量级。解释会为每行结果单独展开证明，在大图上应先缩小投影。全量类型与验证会多次遍历类层级。规则名或配置无效时返回 `bind`。取消或超过预算时返回 `cancelled` 或 `budget`，不交付部分结果。工作单位与内存分配为估算。
 
-集中验证命令为 `cargo test --locked -p pavodb-analytics ontology`。[合成用例](../../crates/pavodb-analytics/src/ontology/tests.rs)覆盖多级继承、环、晚到逆关系、平行边、互斥与基数、失效规则及取消。
+集中验证命令为 `cargo test --locked -p pavodb-analytics ontology`。[合成用例](../../crates/pavodb-analytics/src/ontology/tests.rs)覆盖多级继承、环、晚到逆关系、递归关系链及证明、平行边、互斥与基数、属性类型与大整数边界、失效规则及取消。
