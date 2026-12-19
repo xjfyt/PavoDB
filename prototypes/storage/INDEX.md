@@ -58,3 +58,14 @@ python3 tools/bench/v2_roundtrip.py --baseline "$BASELINE" --runner target/relea
 ```
 
 [交替读写脚本](../../tools/bench/v2_roundtrip.py)使用旧版建库、新版写入、旧版等长修改和带边删除、新版重用主键、旧版再读。提供 `--cli` 时，额外断言 `hasIndexes` 依次为假、真、假、假、真，并检查只读探测保持文件摘要。不同系统的动态库和文件交换仍需按[换机清单](../../docs/06-build/02-platform-validation.md)实测。
+
+### 1、属性索引的更新成本和旧写者
+
+将 `OLD_CLI` 指向支持 v2、尚未引入属性索引的同平台 `pavo` 程序，例如提交 `14cb79a` 的发布构建。以下命令使用同一份旧版合成库的两个临时副本，分别只重建基本索引和增建 `V.score`。每次更新由新进程重开、修改一条记录并同步落盘。再由旧程序执行等长更新，核对扫描与定位、新旧键、字段统计、逻辑字节和只读文件摘要，最后重建并逐键验证。
+
+```bash
+python3 tools/bench/property_indexes.py --baseline "$OLD_CLI" --cli target/release/pavo --nodes 10000 --updates 3
+python3 -m unittest discover -s tools/bench -p test_property_indexes.py
+```
+
+[测量结果](../../tools/bench/property_indexes.py)包含每步墙钟时间、文件增长、进程峰值和进程读写字节。`writeRatio` 为选配属性与基本索引的全部普通更新进程写入量之比，单列旧写者和重建。Windows 用 `GetProcessIoCounters` 和峰值工作集，Linux 用 `/proc/pid/io` 的 `rchar/wchar` 和 `wait4` 峰值 RSS。进程计数包含标准输出等其他 I/O，不代表存储设备实际写入量。Linux 还单列内核记账的存储读写量。调用时直接传可执行文件，避免计入启动包装程序。
