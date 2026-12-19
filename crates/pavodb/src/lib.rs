@@ -14,6 +14,8 @@
 mod index;
 #[cfg(feature = "analytics")]
 pub use index::SearchIndex;
+mod bulk;
+pub use bulk::{BulkEdge, BulkIds, BulkNode};
 mod parameters;
 mod procedures;
 mod unions;
