@@ -341,3 +341,93 @@ fn failed_staging_aborts_partial_catalog_and_data_writes() -> Result<()> {
     assert_eq!(view.nodes.len(), 2);
     Ok(())
 }
+
+#[test]
+fn touched_page_preserves_unmodified_payloads_and_pinned_readers() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0)?;
+    let mut write = store.begin()?;
+    properties_table(write.graph())?;
+    for i in 1..=600 {
+        let props = Props::from_iter([
+            ("id".into(), json!(i)),
+            ("text".into(), json!("a".repeat(2048))),
+        ]);
+        write.graph().insert_node("P", props)?;
+    }
+    write.commit()?;
+    let old = store.snapshot()?;
+    let mut write = store.begin()?;
+    write.graph().update(256, "text", json!("changed"))?;
+    assert_eq!(write.view().nodes.unshared_pages(&old.nodes).count(), 256);
+    for i in 1..=600 {
+        assert_eq!(
+            std::ptr::eq(&write.view().nodes[&i], &old.nodes[&i]),
+            i != 256
+        );
+    }
+    assert_eq!(write.commit_with_stats()?.changed_records, 1);
+    assert_eq!(old.nodes[&256]["text"].as_str().unwrap().len(), 2048);
+    let mid = store.snapshot()?;
+    let mut write = store.begin()?;
+    for i in 256..512 {
+        write.graph().delete(i, false)?;
+    }
+    write.graph().update(600, "value", json!(7))?;
+    let added = write
+        .graph()
+        .insert_node("P", Props::from_iter([("id".into(), json!(257))]))?;
+    assert_eq!(added["_id"], 601);
+    assert_eq!(write.commit_with_stats()?.changed_records, 258);
+    assert_eq!(mid.nodes[&256]["text"], json!("changed"));
+    assert_eq!(mid.lookup("P", &json!(257)).unwrap()["_id"], 257);
+    drop(store);
+    let final_graph = Store::open_read_only(&fixture.0)?.snapshot()?;
+    assert_eq!(final_graph.nodes.len(), 345);
+    assert!(final_graph.nodes.get(&256).is_none());
+    assert_eq!(final_graph.lookup("P", &json!(257)).unwrap()["_id"], 601);
+    assert!(final_graph.lookup("P", &json!("257")).is_none());
+    assert_eq!(final_graph.nodes[&600]["value"], json!(7.0));
+    Ok(())
+}
+
+#[test]
+fn invalid_record_or_index_does_not_publish() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0)?;
+    let mut write = store.begin()?;
+    let (a, b) = seed(write.graph())?;
+    properties_table(write.graph())?;
+    let p = write
+        .graph()
+        .insert_node("P", Props::from_iter([("id".into(), json!(1))]))?;
+    let id = p["_id"].as_u64().unwrap();
+    write.commit()?;
+    let original = store.snapshot()?;
+    // Both endpoints are legal. A swapped endpoint must still fail the
+    // membership check even when the adjacency cardinality is unchanged.
+    let mut write = store.begin()?;
+    write.graph().edges.get_mut(&3).unwrap()["_src"] = json!(b);
+    assert!(write.commit().is_err());
+    let mut write = store.begin()?;
+    write.graph().nodes.get_mut(&a).unwrap()["id"] = json!(25);
+    assert!(write.commit().is_err());
+    let mut write = store.begin()?;
+    let row = write
+        .graph()
+        .nodes
+        .get_mut(&id)
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    row.remove("text");
+    row.insert("wrong".to_owned(), json!(null));
+    assert!(write.commit().is_err());
+    let mut write = store.begin()?;
+    write.graph().nodes.get_mut(&id).unwrap()["value"] = json!(7);
+    assert!(write.commit().is_err());
+    assert!(std::sync::Arc::ptr_eq(&original, &store.snapshot()?));
+    drop(store);
+    assert_eq!(original, Store::open_read_only(&fixture.0)?.snapshot()?);
+    Ok(())
+}

@@ -4,7 +4,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Adj = BTreeMap<u64, BTreeSet<u64>>;
+mod indexes;
+mod records;
+use indexes::Indexes;
+use records::Records;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,16 +15,10 @@ pub struct Graph {
     pub epoch: u64,
     next_id: u64,
     pub tables: BTreeMap<String, Schema>,
-    pub nodes: BTreeMap<u64, Value>,
-    pub edges: BTreeMap<u64, Value>,
+    pub nodes: Records,
+    pub edges: Records,
     #[serde(skip)]
     indexes: Indexes,
-}
-#[derive(Debug, Default, Clone, PartialEq)]
-struct Indexes {
-    primary: BTreeMap<(String, String), u64>,
-    outgoing: Adj,
-    incoming: Adj,
 }
 fn constraint(reason: impl Into<String>) -> Error {
     Error::new("constraint", reason)
@@ -51,8 +48,8 @@ impl Graph {
             epoch,
             next_id,
             tables,
-            nodes,
-            edges,
+            nodes: nodes.into(),
+            edges: edges.into(),
             indexes: Indexes::default(),
         };
         graph.rebuild()?;
@@ -67,6 +64,9 @@ impl Graph {
                 Err(constraint(format!("table {} already exists", s.name)))
             };
         }
+        self.validate_schema(s)
+    }
+    fn validate_schema(&self, s: &Schema) -> Result<()> {
         if s.name.is_empty() {
             return Err(bind("empty table name"));
         }
@@ -126,7 +126,26 @@ impl Graph {
             .filter(|s| s.is_node() == node)
             .ok_or_else(|| bind(format!("wrong or missing table {name}")))
     }
-    pub(crate) fn entity(&self, s: &Schema, mut props: Props) -> Result<Props> {
+    /// Return a replacement only if an input requires coercion. A stored
+    /// property is valid only when it already has its canonical type.
+    pub(crate) fn coercion(s: &Schema, f: &Field, v: &Value) -> Result<Option<Value>> {
+        if v.is_null() {
+            return if s.primary_key.as_ref() == Some(&f.name) {
+                Err(constraint("NULL primary key"))
+            } else {
+                Ok(None)
+            };
+        }
+        match f.ty.as_str() {
+            "INT64" if v.is_i64() => Ok(None),
+            "STRING" if v.is_string() => Ok(None),
+            "BOOLEAN" if v.is_boolean() => Ok(None),
+            "DOUBLE" if v.is_f64() => Ok(None),
+            "DOUBLE" if v.is_number() => Ok(Some(json!(v.as_f64().ok_or_else(corrupt)?))),
+            _ => Err(constraint(format!("{} expects {}", f.name, f.ty))),
+        }
+    }
+    fn entity(&self, s: &Schema, mut props: Props) -> Result<Props> {
         if let Some(k) = props
             .keys()
             .find(|k| !s.fields.iter().any(|f| f.name == **k))
@@ -135,18 +154,8 @@ impl Graph {
         }
         for f in &s.fields {
             let v = props.entry(f.name.clone()).or_insert(Value::Null);
-            if v.is_null() {
-                if s.primary_key.as_ref() == Some(&f.name) {
-                    return Err(constraint("NULL primary key"));
-                }
-                continue;
-            }
-            match f.ty.as_str() {
-                "INT64" if v.is_i64() => {}
-                "STRING" if v.is_string() => {}
-                "BOOLEAN" if v.is_boolean() => {}
-                "DOUBLE" if v.is_number() => *v = json!(v.as_f64().ok_or_else(corrupt)?),
-                _ => return Err(constraint(format!("{} expects {}", f.name, f.ty))),
+            if let Some(normalized) = Self::coercion(s, f, v)? {
+                *v = normalized;
             }
         }
         props.insert("_label".into(), json!(s.name));
@@ -164,16 +173,13 @@ impl Graph {
     pub fn insert_node(&mut self, label: &str, props: Props) -> Result<Value> {
         let s = self.table(label, true)?;
         let mut node = self.entity(s, props)?;
-        let key = (
-            label.to_owned(),
-            node[s.primary_key.as_ref().ok_or_else(corrupt)?].to_string(),
-        );
-        if self.indexes.primary.contains_key(&key) {
+        let pk = s.primary_key.as_ref().ok_or_else(corrupt)?.clone();
+        if self.indexes.find(label, &node[&pk]).is_some() {
             return Err(constraint(format!("duplicate primary key in {label}")));
         }
         let id = self.allocate(&mut node)?;
         let node = Value::Object(node);
-        self.indexes.primary.insert(key, id);
+        self.indexes.add(label, &node[&pk], id)?;
         self.nodes.insert(id, node.clone());
         Ok(node)
     }
@@ -203,63 +209,15 @@ impl Graph {
         Ok(edge)
     }
     pub fn lookup(&self, label: &str, key: &Value) -> Option<&Value> {
-        self.nodes.get(
-            self.indexes
-                .primary
-                .get(&(label.to_owned(), key.to_string()))?,
-        )
-    }
-    pub fn neighbors(&self, id: u64, dir: Direction) -> impl Iterator<Item = (&Value, &Value)> {
-        let out = self
-            .indexes
-            .outgoing
-            .get(&id)
-            .filter(|_| dir != Direction::In);
-        let incoming = self
-            .indexes
-            .incoming
-            .get(&id)
-            .filter(|_| dir != Direction::Out);
-        out.into_iter()
-            .flatten()
-            .map(|e| (e, "_dst"))
-            .chain(
-                incoming
-                    .into_iter()
-                    .flatten()
-                    .filter(move |e| dir != Direction::Both || self.edges[e]["_src"] != id)
-                    .map(|e| (e, "_src")),
-            )
-            .filter_map(|(e, key)| {
-                let edge = self.edges.get(e)?;
-                Some((edge, self.nodes.get(&edge[key].as_u64()?)?))
-            })
+        self.nodes.get(&self.indexes.find(label, key)?)
     }
     pub fn delete(&mut self, id: u64, detach: bool) -> Result<()> {
         if let Some(edge) = self.edges.remove(&id) {
-            for (index, key) in [
-                (&mut self.indexes.outgoing, "_src"),
-                (&mut self.indexes.incoming, "_dst"),
-            ] {
-                let node = edge[key].as_u64().ok_or_else(corrupt)?;
-                let set = index.get_mut(&node).ok_or_else(corrupt)?;
-                set.remove(&id);
-                if set.is_empty() {
-                    index.remove(&node);
-                }
-            }
+            return self.indexes.unlink(id, &edge);
+        }
+        if self.nodes.get(&id).is_none() {
             return Ok(());
         }
-        let Some(node) = self.nodes.get(&id) else {
-            return Ok(());
-        };
-        let label = node["_label"].as_str().ok_or_else(corrupt)?;
-        let pk = self
-            .table(label, true)?
-            .primary_key
-            .as_ref()
-            .ok_or_else(corrupt)?;
-        let key = (label.to_owned(), node[pk].to_string());
         let incident = self
             .neighbors(id, Direction::Both)
             .map(|(e, _)| e["_id"].as_u64().ok_or_else(corrupt))
@@ -270,86 +228,84 @@ impl Graph {
         for edge in incident {
             self.delete(edge, false)?;
         }
-        self.indexes.primary.remove(&key);
+        let node = self.nodes.get(&id).ok_or_else(corrupt)?;
+        let label = node["_label"].as_str().ok_or_else(corrupt)?;
+        let pk = self
+            .tables
+            .get(label)
+            .and_then(|s| s.primary_key.as_ref())
+            .ok_or_else(corrupt)?;
+        self.indexes.remove(label, &node[pk], id)?;
         self.nodes.remove(&id);
         Ok(())
     }
-    fn derive_indexes(&self) -> Result<Indexes> {
-        let mut check = Self::default();
-        for node in [true, false] {
-            for (name, s) in &self.tables {
-                if *name != s.name {
-                    return Err(corrupt());
-                }
-                if node == s.is_node() {
-                    check.create_table(s.clone(), false)?
-                }
-            }
-        }
-        if self.epoch != check.epoch {
+
+    /// Both modes visit every record. Reopening builds indexes, committing
+    /// checks existing membership directly without retaining a second copy.
+    fn inspect(&self, mut build: Option<&mut Indexes>) -> Result<()> {
+        if self.epoch != self.tables.len() as u64 {
             return Err(corrupt());
         }
-        let mut idx = Indexes::default();
+        for (name, s) in &self.tables {
+            if *name != s.name {
+                return Err(corrupt());
+            }
+            self.validate_schema(s)?;
+        }
+        if build.is_none() {
+            self.indexes
+                .check_counts(self.nodes.len(), self.edges.len())?;
+        }
         for (is_node, records) in [(true, &self.nodes), (false, &self.edges)] {
-            for (&id, v) in records {
+            for (&id, v) in records.iter() {
                 if id == 0
                     || id > self.next_id
                     || v["_id"] != id
-                    || (!is_node && self.nodes.contains_key(&id))
+                    || (!is_node && self.nodes.get(&id).is_some())
                 {
                     return Err(corrupt());
                 }
                 let label = v["_label"].as_str().ok_or_else(corrupt)?;
                 let schema = self.table(label, is_node)?;
-                let mut p = v.as_object().ok_or_else(corrupt)?.clone();
-                p.remove("_id");
-                p.remove("_label");
+                let fields = v.as_object().ok_or_else(corrupt)?;
+                let reserved = if is_node { 2 } else { 4 };
+                if fields.len() != schema.fields.len() + reserved {
+                    return Err(corrupt());
+                }
+                for f in &schema.fields {
+                    let value = fields.get(&f.name).ok_or_else(corrupt)?;
+                    if Self::coercion(schema, f, value)?.is_some() {
+                        return Err(corrupt());
+                    }
+                }
                 if let Some(pk) = &schema.primary_key {
-                    if idx
-                        .primary
-                        .insert((label.to_owned(), v[pk].to_string()), id)
-                        .is_some()
-                    {
+                    if let Some(idx) = build.as_deref_mut() {
+                        idx.add(label, &v[pk], id)?;
+                    } else if self.indexes.find(label, &v[pk]) != Some(id) {
                         return Err(corrupt());
                     }
                 } else {
-                    let src = p
-                        .remove("_src")
-                        .and_then(|x| x.as_u64())
-                        .ok_or_else(corrupt)?;
-                    let dst = p
-                        .remove("_dst")
-                        .and_then(|x| x.as_u64())
-                        .ok_or_else(corrupt)?;
+                    let src = v["_src"].as_u64().ok_or_else(corrupt)?;
+                    let dst = v["_dst"].as_u64().ok_or_else(corrupt)?;
                     self.check_pair(schema, src, dst)?;
-                    idx.link(id, src, dst);
-                }
-                if p.len() != schema.fields.len() {
-                    return Err(corrupt());
-                }
-                let normalized = self.entity(schema, p)?;
-                if normalized.iter().any(|(k, x)| v.get(k) != Some(x)) {
-                    return Err(corrupt());
+                    if let Some(idx) = build.as_deref_mut() {
+                        idx.link(id, src, dst);
+                    } else if !self.indexes.linked(id, src, dst) {
+                        return Err(corrupt());
+                    }
                 }
             }
         }
-        Ok(idx)
+        Ok(())
     }
     pub fn rebuild(&mut self) -> Result<()> {
-        self.indexes = self.derive_indexes()?;
+        let mut indexes = Indexes::default();
+        self.inspect(Some(&mut indexes))?;
+        self.indexes = indexes;
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
-        if self.derive_indexes()? != self.indexes {
-            return Err(corrupt());
-        }
-        Ok(())
-    }
-}
-impl Indexes {
-    fn link(&mut self, id: u64, src: u64, dst: u64) {
-        self.outgoing.entry(src).or_default().insert(id);
-        self.incoming.entry(dst).or_default().insert(id);
+        self.inspect(None)
     }
 }
 
@@ -381,6 +337,40 @@ mod tests {
         assert_eq!(graph.lookup("N", &json!("changed")).unwrap()["_id"], id);
         graph.nodes.get_mut(&id).unwrap()["key"] = json!("second");
         assert!(graph.rebuild().is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_map_and_strongly_typed_primary_keys() -> Result<()> {
+        let raw = json!({
+            "epoch":1, "next_id":300,
+            "tables":{"N":{"name":"N","primary_key":"key","fields":[{"name":"key","ty":"STRING"}],"endpoints":[]}},
+            "nodes":{"1":{"_label":"N","_id":1,"key":"42"},"300":{"_label":"N","_id":300,"key":"a\"b"}},
+            "edges":{}
+        });
+        let mut g: Graph = serde_json::from_value(raw.clone()).unwrap();
+        assert!(g.validate().is_err());
+        g.rebuild()?;
+        assert!(g.lookup("N", &json!(42)).is_none());
+        assert_eq!(g.lookup("N", &json!("42")).unwrap()["_id"], 1);
+        assert_eq!(g.lookup("N", &json!("a\"b")).unwrap()["_id"], 300);
+        assert_eq!(serde_json::to_value(&g).unwrap(), raw);
+        let mut extra = g.clone();
+        extra.indexes.link(7, 1, 300);
+        assert!(extra.validate().is_err());
+        let mut extra = g.clone();
+        extra.indexes.add("N", &json!("extra"), 1)?;
+        assert!(extra.validate().is_err());
+        g.delete(1, false)?;
+        g.delete(300, false)?;
+        g.validate()?;
+        assert!(g.nodes.is_empty());
+        assert!(g.lookup("N", &json!("42")).is_none());
         Ok(())
     }
 }

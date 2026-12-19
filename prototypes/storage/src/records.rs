@@ -107,13 +107,13 @@ pub(super) fn load(tx: &ReadTransaction) -> Result<Graph> {
 
 // Merge sorted streams without collecting a changed-key set. A record present
 // on both sides is serialized only on replacement.
-fn changes<K: Ord, V>(
-    old: &BTreeMap<K, V>,
-    new: &BTreeMap<K, V>,
+fn changes<'a, K: Ord + 'a, V: 'a>(
+    old: impl IntoIterator<Item = (&'a K, &'a V)>,
+    new: impl IntoIterator<Item = (&'a K, &'a V)>,
     same: impl Fn(&V, &V) -> bool,
     mut apply: impl FnMut(&K, bool, Option<&V>) -> Result<()>,
 ) -> Result<()> {
-    let mut prev = old.iter().peekable();
+    let mut prev = old.into_iter().peekable();
     for (key, value) in new {
         while let Some((k, _)) = prev.next_if(|(k, _)| *k < key) {
             apply(k, true, None)?;
@@ -135,6 +135,9 @@ fn changes<K: Ord, V>(
 // Equality of JSON numbers equates -0.0 and 0.0. Preserve their signs in
 // durable DOUBLE properties as well as the in-memory view.
 fn same_entity(a: &Value, b: &Value) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
     a == b
         && a.as_object().is_some_and(|props| {
             props.iter().all(|(key, value)| {
@@ -227,17 +230,22 @@ pub(super) fn stage(
             (EDGES, &old.edges, &after.edges),
         ] {
             let mut table = tx.open_table(def).map_err(storage)?;
-            changes(left, right, same_entity, |key, existed, value| {
-                buf.clear();
-                let prev = if let Some(entity) = value {
-                    serde_json::to_writer(&mut buf, entity).map_err(storage)?;
-                    check_size(&buf)?;
-                    table.insert(*key, buf.as_slice()).map_err(storage)?
-                } else {
-                    table.remove(*key).map_err(storage)?
-                };
-                delta.change(existed, prev.map(|v| v.value().len()), buf.len())
-            })?;
+            changes(
+                left.unshared_pages(right),
+                right.unshared_pages(left),
+                same_entity,
+                |key, existed, value| {
+                    buf.clear();
+                    let prev = if let Some(entity) = value {
+                        serde_json::to_writer(&mut buf, entity).map_err(storage)?;
+                        check_size(&buf)?;
+                        table.insert(*key, buf.as_slice()).map_err(storage)?
+                    } else {
+                        table.remove(*key).map_err(storage)?
+                    };
+                    delta.change(existed, prev.map(|v| v.value().len()), buf.len())
+                },
+            )?;
         }
         let total = base.checked_sub(delta.removed).ok_or_else(inconsistent)?
             + delta.stats.encoded_bytes as u64;

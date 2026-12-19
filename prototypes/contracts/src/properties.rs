@@ -1,5 +1,5 @@
 //! Non-key scalar updates preserve entity identity and adjacency.
-use super::{Error, Graph, Props, Result, Value};
+use super::{Error, Graph, Result, Value};
 
 impl Graph {
     /// Validate the replacement with the same coercions used on insertion.
@@ -17,20 +17,12 @@ impl Graph {
         if schema.primary_key.as_deref() == Some(key) {
             return Err(Error::new("constraint", "primary keys are immutable"));
         }
-        if key.starts_with('_') || !schema.fields.iter().any(|field| field.name == key) {
-            return Err(Error::new(
-                "bind",
-                format!("unknown or reserved property {key}"),
-            ));
-        }
-        let mut props = Props::new();
-        for field in &schema.fields {
-            if field.name != key {
-                props.insert(field.name.clone(), current[&field.name].clone());
-            }
-        }
-        props.insert(key.to_owned(), value);
-        let mut normalized = self.entity(schema, props)?;
+        let field = schema
+            .fields
+            .iter()
+            .find(|field| field.name == key && !key.starts_with('_'))
+            .ok_or_else(|| Error::new("bind", format!("unknown or reserved property {key}")))?;
+        let normalized = Self::coercion(schema, field, &value)?.unwrap_or(value);
         let records = if schema.is_node() {
             &mut self.nodes
         } else {
@@ -40,7 +32,7 @@ impl Graph {
             .get_mut(&id)
             .and_then(|v| v.get_mut(key))
             .ok_or_else(missing)?;
-        *slot = normalized.remove(key).ok_or_else(missing)?;
+        *slot = normalized;
         Ok(())
     }
 }
