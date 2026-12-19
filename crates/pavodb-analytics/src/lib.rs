@@ -4,9 +4,11 @@ use pavodb_contracts::*;
 mod projection;
 pub use projection::{ArcEdge, Projection};
 
+pub mod paths;
 
 type Handler = fn(&str, &Projection<'_>, &Props, &Budget) -> Result<Output>;
 const FAMILIES: &[(&[&str], Handler)] = &[
+    (paths::NAMES, paths::run),
 ];
 
 /// List only compiled procedures.
