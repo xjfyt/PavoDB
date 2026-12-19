@@ -215,6 +215,17 @@ impl Payload {
     }
 }
 
+// Closing a descriptor alone can leave a Unix flock alive while a concurrently
+// spawned child still has its duplicate. At this point redb has released its
+// last backend reference. Unlock our own open file description explicitly.
+#[cfg(unix)]
+impl Drop for Payload {
+    fn drop(&mut self) {
+        let file = self.file.get_mut().unwrap_or_else(|err| err.into_inner());
+        let _ = file.unlock();
+    }
+}
+
 impl StorageBackend for Payload {
     fn len(&self) -> redb::Result<u64, BackendError> {
         self.file()?
@@ -267,4 +278,34 @@ pub(super) fn make_legacy(path: &Path, graph: &Graph) -> Result<()> {
         .insert("graph", bytes.as_slice())
         .map_err(storage)?;
     txn.commit().map_err(storage)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn closing_the_backend_releases_its_lock_even_with_a_duplicate_descriptor() -> Result<()> {
+    use super::tests::Fixture;
+    let fixture = Fixture::new();
+    drop(super::Store::create_new(&fixture.0)?);
+    let (first, _) = Payload::open(&fixture.0, Mode::ReadOnly)?;
+    let (second, _) = Payload::open(&fixture.0, Mode::ReadOnly)?;
+    drop(first);
+    assert!(Payload::open(&fixture.0, Mode::Existing).is_err());
+    drop(second);
+    for mode in [Mode::ReadOnly, Mode::Existing] {
+        let (backend, _) = Payload::open(&fixture.0, mode)?;
+        // Emulate the descriptor held between fork and exec by a different
+        // thread's child, without forking the test harness.
+        let inherited = backend
+            .file()
+            .map_err(storage)?
+            .try_clone()
+            .map_err(storage)?;
+        assert!(Payload::open(&fixture.0, Mode::Existing).is_err());
+        drop(backend);
+        let (writer, _) = Payload::open(&fixture.0, Mode::Existing)?;
+        drop(inherited);
+        assert!(Payload::open(&fixture.0, Mode::ReadOnly).is_err());
+        drop(writer);
+    }
+    Ok(())
 }
