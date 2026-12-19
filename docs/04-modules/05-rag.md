@@ -2,7 +2,7 @@
 
 > **对应代码** — [流程与上下文](../../crates/pavodb-analytics/src/rag.rs)、[词法打分](../../crates/pavodb-analytics/src/rag/lexical.rs)、[向量打分](../../crates/pavodb-analytics/src/rag/vectors.rs)、[社区排序与证据汇聚](../../crates/pavodb-analytics/src/rag/global.rs)
 > **维护提示** — 变更字段、排序、方向或限额时同步示例与回归
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、从问题定位到证据
 
@@ -53,6 +53,8 @@
 | `maxPerSource` | 可选，1 至 1000。排序后每个来源仅保留至多此数目的检索起点，再按 topK 截取节点或执行社区汇聚。省略时不限制 |
 
 单路的 `score` 为原始 BM25 或余弦。BM25 以含词节点为文档，k1 为 1.2，b 为 0.75，IDF 为 `ln((N+1)/(df+0.5))`。同一节点的字段分别分词、合并统计。汉字、假名及韩文音节按单字和相邻二元组检索，其他连续字母数字转小写。查询词去重，任意词命中即可。未做词干化、同义词扩展或 Unicode 规范化。
+
+扫描和[倒排索引](07-indexed-search.md)对相同的候选文档和字段采用同一 BM25 算式，按分词后查询词的字典序逐项累加。词频和长度相同的文档即使词序不同也保持同分，节点 ID 较小者排在前面。片段位置仍按原文选取。[排序回归](../../crates/pavodb-knowledge/tests/bm25_order.rs)核对单路、混合检索及刷新后的分数与首项。
 
 双路分别按分数降序、节点 ID 升序排列。每个节点对命中的通道累计 `1 / (rrfK + rank)`，名次从 1 起算，融合后再截取 topK。输出列为 `nodeId, label, score, bm25, cosine, snippet, source`，未命中的通道为 null。片段截自首个词法命中附近。没有词法命中时取首个非空文本字段开头。
 

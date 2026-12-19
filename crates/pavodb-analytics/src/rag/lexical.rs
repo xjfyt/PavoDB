@@ -50,6 +50,35 @@ pub(crate) fn tokens(
     Ok(count)
 }
 
+// Use the same term order for scans and postings. A different order of
+// floating-point additions can break exact ties even for identical bags.
+pub(crate) fn query_terms(query: &str, budget: &Budget) -> Result<BTreeMap<String, usize>> {
+    if query.len() > 16_384 {
+        return Err(invalid("query exceeds 16 KiB"));
+    }
+    budget.charge(query.len() * 64)?;
+    let mut terms = BTreeMap::new();
+    tokens(query, budget, |s, _| {
+        terms.insert(s.to_owned(), 0);
+    })?;
+    if terms.is_empty() {
+        return Err(invalid("query contains no searchable terms"));
+    }
+    for (id, slot) in terms.values_mut().enumerate() {
+        *slot = id;
+    }
+    Ok(terms)
+}
+
+pub(crate) fn idf(docs: usize, frequency: usize) -> f64 {
+    ((docs as f64 + 1.0) / (frequency as f64 + 0.5)).ln()
+}
+
+pub(crate) fn bm25_term(weight: f64, tf: usize, len: usize, avg: f64) -> f64 {
+    let norm = len as f64 / avg;
+    weight * (tf as f64 * 2.2) / (tf as f64 + 1.2 * (0.25 + 0.75 * norm))
+}
+
 pub(super) fn score(
     hits: &mut [Hit],
     g: &Projection<'_>,
@@ -57,18 +86,7 @@ pub(super) fn score(
     cfg: &Config<'_>,
     budget: &Budget,
 ) -> Result<()> {
-    if query.len() > 16_384 {
-        return Err(invalid("query exceeds 16 KiB"));
-    }
-    budget.charge(query.len() * 64)?;
-    let mut terms = BTreeMap::new();
-    tokens(query, budget, |s, _| {
-        let key = terms.len();
-        terms.entry(s.to_owned()).or_insert(key);
-    })?;
-    if terms.is_empty() {
-        return Err(invalid("query contains no searchable terms"));
-    }
+    let terms = query_terms(query, budget)?;
     let mut freq = vec![0usize; terms.len()];
     let mut tf = vec![0usize; terms.len()];
     let mut matched = Vec::new();
@@ -96,9 +114,11 @@ pub(super) fn score(
             docs += 1;
         }
         budget.charge(matched.len() * 64)?;
+        // Excerpt anchors still refer to the first match in the original text.
+        matched.sort_unstable();
         for t in matched.drain(..) {
             freq[t] += 1;
-            postings.push((h, t, tf[t] as f64, len as f64));
+            postings.push((h, t, tf[t], len));
             tf[t] = 0;
         }
     }
@@ -108,9 +128,7 @@ pub(super) fn score(
     let avg = total_len as f64 / docs as f64;
     for (h, t, count, len) in postings {
         budget.tick(1)?;
-        let idf = ((docs as f64 + 1.0) / (freq[t] as f64 + 0.5)).ln();
-        let saturation = (count * 2.2) / (count + 1.2 * (0.25 + 0.75 * len / avg));
-        *hits[h].bm25.get_or_insert(0.0) += idf * saturation;
+        *hits[h].bm25.get_or_insert(0.0) += bm25_term(idf(docs, freq[t]), count, len, avg);
     }
     Ok(())
 }

@@ -241,27 +241,15 @@ impl Index {
     }
 
     fn lexical(&self, query: &str, budget: &Budget) -> Result<Vec<(usize, f64)>> {
-        if query.len() > 16384 {
-            return Err(invalid("query exceeds 16 KiB"));
-        }
-        let mut terms = BTreeSet::new();
         let mut scores = BTreeMap::new();
-        budget.charge(query.len() * 64)?;
-        rag::lexical::tokens(query, budget, |s, _| {
-            terms.insert(s.to_owned());
-        })?;
-        if terms.is_empty() {
-            return Err(invalid("query contains no searchable terms"));
-        }
-        for term in terms {
+        for term in rag::lexical::query_terms(query, budget)?.into_keys() {
             if let Some(list) = self.data.postings.get(&term) {
-                let idf = ((self.count as f64 + 1.) / (list.len() as f64 + 0.5)).ln();
+                let idf = rag::lexical::idf(self.count, list.len());
                 budget.charge(list.len() * 96)?;
                 for &(id, tf) in list {
                     budget.tick(1)?;
-                    let norm = self.data.lengths[id] as f64 / self.avg;
                     *scores.entry(id).or_insert(0.) +=
-                        idf * (tf as f64 * 2.2) / (tf as f64 + 1.2 * (0.25 + 0.75 * norm));
+                        rag::lexical::bm25_term(idf, tf, self.data.lengths[id], self.avg);
                 }
             }
         }
