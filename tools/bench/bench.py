@@ -63,8 +63,11 @@ class Runner:
         try:
             with self.child.stdin as stdin, self.child.stdout as stdout:
                 while (request := self.requests.get()) is not None:
-                    stdin.write(request)
+                    data, sent = request
+                    stdin.write(data)
                     stdin.flush()
+                    if sent is not None:
+                        sent.put(time.monotonic())
                     self.replies.put(stdout.readline(MAX_LINE + 1))
         except OSError:
             self.replies.put(b"")
@@ -91,17 +94,24 @@ class Runner:
             self.child.wait(timeout=5)
             self.worker.join(timeout=1)
 
-    def call(self, op, **args):
+    def send(self, op, args, sent=None):
         self.seq += 1
         remaining = min(self.timeout, self.deadline - time.monotonic())
         if remaining <= 0:
             raise Failure("timeout", "suite deadline reached")
         request = {"id": self.seq, "op": op, **args}
-        self.requests.put((json.dumps(request) + "\n").encode())
+        self.requests.put(((json.dumps(request) + "\n").encode(), sent))
+        return remaining
+
+    def call(self, op, **args):
+        remaining = self.send(op, args)
         try:
             line = self.replies.get(timeout=remaining)
         except queue.Empty:
             raise Failure("timeout", f"{op} #{self.seq} exceeded deadline") from None
+        return self.decode(op, line)["rows"]
+
+    def decode(self, op, line):
         if not line:
             raise Failure("crash", f"{op} #{self.seq} ended without reply")
         require(len(line) <= MAX_LINE and line.endswith(b"\n"), "invalid frame size")
@@ -116,7 +126,7 @@ class Runner:
         require(reply.get("ok") is True and isinstance(reply.get("rows"), list)
                 and isinstance(reply.get("columns"), list)
                 and reply.get("more") is False, "invalid or paginated reply")
-        return reply["rows"]
+        return reply
 
     def query(self, query, **params):
         return self.call("execute", query=query, params=params)
@@ -130,15 +140,15 @@ class Rejected(Failure):
 
 
 @contextmanager
-def connect(args, path):
+def connect(args, path, **options):
     db = Runner([args.runner], path.parent, args.deadline, args.timeout)
     graceful = False
     try:
-        db.call("open", path=str(path))
+        db.call("open", path=str(path), **options)
         yield db
         graceful = db.child.returncode is None
     except Rejected:
-        graceful = True
+        graceful = db.child.returncode is None
         raise
     finally:
         db.cleanup(graceful)
