@@ -1,0 +1,19 @@
+# PavoDB 文档中心
+
+> **维护提示** — 新增主题、实现状态或决策变更时调整导航
+> **最后验证** — 2026-12-19
+
+## 一、从任务进入
+
+新加入项目可先看[项目现状](01-overview/01-introduction.md)，再按下表选择入口。正式页记录已落实的行为，规格和实施计划带有独立状态。
+
+| 任务 | 入口 |
+|---|---|
+| 了解现有项目 | [开发起步](02-getting-started/01-development.md) · [配置](03-config/01-workspace.md) · [模块现状](04-modules/01-overview.md) |
+| 维护与验证 | [文档规范](00-doc-rules.md) · [变更检查](05-maintenance/01-change-review.md) · [构建](06-build/01-local-checks.md) |
+| 阅读研究 | [借鉴台账](07-inspired/00-overview.md) · [规格与实施计划](09-archive/00-overview.md) |
+| 查看落地 | [里程碑与证据](08-progress/01-status.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
+
+## 二、规划阶段的阅读顺序
+
+先看[内核设计](09-archive/specs/2026-12-19-engine-design.md)和[兼容规则](09-archive/specs/2026-12-19-compatibility-design.md)，再读[里程碑](09-archive/plans/2026-12-19-roadmap.md)与[职责分工](09-archive/plans/2026-12-19-agent-work-packages.md)。具体任务以实施台账记录的前置条件为准。
