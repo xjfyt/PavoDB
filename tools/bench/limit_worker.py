@@ -61,7 +61,7 @@ def install(amount):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mib", type=int)
-    parser.add_argument("driver", choices=("workload", "property_indexes"))
+    parser.add_argument("driver", choices=("workload", "property_indexes", "knowledge"))
     parser.add_argument("options", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if any(o.split("=")[0] in ("--external-limit-bytes", "--limit-context") for o in args.options):
@@ -71,7 +71,7 @@ def main():
     print(f"{source}: {amount} bytes per process", file=sys.stderr, flush=True)
     script = Path(__file__).with_name(args.driver + ".py")
     sys.argv = [str(script), *args.options]
-    if args.driver == "workload":
+    if args.driver in ("workload", "knowledge"):
         sys.argv.extend(["--external-limit-bytes", str(amount), "--limit-context", source])
     runpy.run_path(str(script), run_name="__main__")
 

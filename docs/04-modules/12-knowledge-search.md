@@ -29,3 +29,18 @@
 `save_new` 仅在全新私有目录写入 `search.index`，最后写 `coverage.json`。这两个文件含来源信息或向量和明文内容，与原库一样限制访问。历史版本不自动销毁，撤权后须按应用保留策略处理。只从可信目录调用 `open_index`，重新检查版本、当前可见输入与索引结构，并从原始账本重算证明和社区。缺件、失配或超限时从当前源重新建到新目录。该目录不能替代账本备份。不得直接向不可信请求暴露文件系统、复制和管理接口。
 
 [命令入口](../../crates/pavodb-knowledge/README.md)接受相同字段。复验使用 `cargo test --locked -p pavodb-knowledge --test retrieval`。测试包括旧授权、空库、撤回、时间失效、异维输入、半写文件、重开和副本追平。
+
+## 四、恢复与合成负载复验
+
+`cargo test --locked -p pavodb-knowledge --test replica_crash` 在独立进程完成第二次提交、尚未向调用方回执时强制结束它。重开后验证持久游标，拒绝旧缓存，重复投递，再追平到第三次提交。该测试模拟进程退出。文件系统掉电试验另见[换机清单](../06-build/02-platform-validation.md)。
+
+以下命令在临时目录生成合成账本。报告需使用新路径，Windows 路径补 `.exe`。限额值以 MiB 为单位，Windows 计进程提交量，Linux 计虚拟地址空间。
+
+```bash
+cargo build --locked --release -p pavodb-knowledge --example knowledge_search
+python tools/bench/limit_worker.py 1024 knowledge --worker target/release/examples/knowledge_search --report search.json
+```
+
+[驱动](../../tools/bench/knowledge.py)记录当前源码提交、工作进程摘要、峰值驻留内存和进程读写量。使用同一提交构建[工作进程](../../crates/pavodb-knowledge/examples/knowledge_search.rs)。默认生成 1,024 份 16 维文档，每八份隐藏一份。在同一视图上对交替顺序的精确余弦扫描和 HNSW 进行 5 次预热，再对 1,000 条合成查询各取 10 项，`ef=64`。召回分母为 10,000，命中按来源与修订去重，还要求同一命中的分数完全一致。失败和样本缺失使本次运行失败。时延包括视图核验和排序，排除生成查询向量的时间。保留每次时延、每次命中数和最近秩分位值。
+
+撤回一份、撤权一份后测旧查询被拒绝、精确查询及刷新，过期窗口从提交返回至同步刷新结束。再从一致备份追平并重建。用四份相同关闭副本，分别只打开、追加、追加、只打开，均以可写模式打开并在关闭后重新校验。将两次追加的平均进程写字节减去两次对照的平均写字节，再除以同一更新批次序列化长度。该比值衡量单个合成批次的逻辑 I/O，不能外推成设备物理写放大。文件增量、索引文件字节和进程写入量分别记录。
