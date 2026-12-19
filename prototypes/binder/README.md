@@ -1,13 +1,13 @@
 # PavoDB 语义绑定原型
 
 > **维护提示** — 目录、语法树、参数和表达式规则变化时复核
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、接口与责任
 
 调用方解析语句后，在执行使用的同一事务视图上调用 `pavodb_binder::bind(&stmt, &graph, &params)`。成功返回 `Ok(())`。执行时须将 `pavodb_binder::plan` 的结果交给执行器。绑定器不扫描实体、不提交事务、也不保存跨快照的计划。预编译语句再次执行时需要用实际参数重新绑定。
 
-- [入口与模式](src/lib.rs) 按子句检查变量、表、属性、方向与端点对。建表复用 `Graph::check_schema`。内省仅接受 `show_tables`、`table_info` 和 `show_connection`。
+- [入口与模式](src/lib.rs) 按子句检查变量、表、属性、方向与端点对。建表复用 `Graph::check_schema`。内省接受 `show_tables`、`table_info`、`show_constraints` 和 `show_connection`。
 - [表达式](src/expr.rs) 区分未知变量、未提供参数和显式空值。聚合仅允许出现在投影顶层。排序可引用投影名，分页表达式不能引用行变量。
 - [集成用例](tests/catalog.rs) 从 Cypher 建立两张节点表和一张多端点关系表，覆盖反向匹配、写入约束、列作用域、空值与聚合错误。
 

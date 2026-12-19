@@ -71,6 +71,23 @@ pub(super) fn read_stamp(tx: &ReadTransaction, options: StoreOptions) -> Result<
     )
 }
 
+// Older readers must fail closed when opening a constrained table. Plain
+// catalog entries retain the exact v2 encoding so old databases stay readable.
+fn decode_schema(raw: &[u8]) -> Result<Schema> {
+    if let Ok(plain) = serde_json::from_slice::<Schema>(raw) {
+        return if plain.constraints.is_empty() {
+            Ok(plain)
+        } else {
+            Err(inconsistent())
+        };
+    }
+    let (version, schema): (String, Schema) = serde_json::from_slice(raw).map_err(storage)?;
+    if version != "constraints-v1" || schema.constraints.is_empty() {
+        return Err(inconsistent());
+    }
+    Ok(schema)
+}
+
 pub(super) fn read_catalog(
     tx: &ReadTransaction,
     total: &mut u64,
@@ -84,7 +101,7 @@ pub(super) fn read_catalog(
         if key.value().len() > val.value().len() {
             return Err(inconsistent());
         }
-        let schema: Schema = serde_json::from_slice(val.value()).map_err(storage)?;
+        let schema = decode_schema(val.value())?;
         if key.value() != schema.name {
             return Err(inconsistent());
         }
@@ -235,7 +252,12 @@ pub(super) fn stage(
             PartialEq::eq,
             |key, existed, value| {
                 let prev = if let Some(schema) = value {
-                    serde_json::to_writer(&mut delta, schema).map_err(storage)?;
+                    if schema.constraints.is_empty() {
+                        serde_json::to_writer(&mut delta, schema)
+                    } else {
+                        serde_json::to_writer(&mut delta, &("constraints-v1", schema))
+                    }
+                    .map_err(storage)?;
                     catalog
                         .insert(key.as_str(), delta.buf.as_slice())
                         .map_err(storage)?

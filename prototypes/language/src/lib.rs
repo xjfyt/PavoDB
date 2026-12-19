@@ -210,11 +210,21 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         let mut endpoints = Vec::new();
         let mut primary_key = None;
+        let mut constraints = Constraints::default();
         loop {
             if !node && self.take("FROM") {
                 let src = self.ident()?;
                 self.expect("TO")?;
                 endpoints.push((src, self.ident()?));
+            } else if self.raw().eq_ignore_ascii_case("UNIQUE")
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| &self.source[t.start..t.end] == "(")
+            {
+                self.pos += 2;
+                constraints.unique.push(self.comma(Self::ident)?);
+                self.expect(")")?;
             } else if node && self.take("PRIMARY") {
                 self.expect("KEY")?;
                 self.expect("(")?;
@@ -230,6 +240,10 @@ impl<'a> Parser<'a> {
                     "FLOAT" => "DOUBLE".to_owned(),
                     other => other.to_owned(),
                 };
+                if self.take("NOT") {
+                    self.expect("NULL")?;
+                    constraints.required.insert(name.clone());
+                }
                 if node && self.take("PRIMARY") {
                     self.expect("KEY")?;
                     if primary_key.replace(name.clone()).is_some() {
@@ -248,6 +262,7 @@ impl<'a> Parser<'a> {
         self.expect(")")?;
         Ok(Statement::CreateTable {
             schema: Schema {
+                constraints,
                 name,
                 fields,
                 primary_key,

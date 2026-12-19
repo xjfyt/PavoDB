@@ -5,6 +5,7 @@ fn graph(n: u64, edges: &[(u64, u64, f64)]) -> Graph {
     let mut g = Graph::default();
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "V".into(),
             fields: vec![Field {
                 name: "key".into(),
@@ -18,6 +19,7 @@ fn graph(n: u64, edges: &[(u64, u64, f64)]) -> Graph {
     .unwrap();
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "E".into(),
             fields: vec![Field {
                 name: "cost".into(),

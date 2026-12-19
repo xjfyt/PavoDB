@@ -4,6 +4,7 @@ fn fixture() -> Result<Graph> {
     let mut g = Graph::default();
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "N".into(),
             fields: vec![
                 Field {
@@ -23,6 +24,7 @@ fn fixture() -> Result<Graph> {
     for label in ["ISA", "PARENT", "LINK", "WORKS", "BACK"] {
         g.create_table(
             Schema {
+                constraints: Default::default(),
                 name: label.into(),
                 fields: vec![],
                 primary_key: None,
@@ -284,6 +286,7 @@ fn properties_validate_inherited_classes_and_distinct_edges() -> Result<()> {
     let mut g = fixture()?;
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "SCORES".into(),
             fields: vec![
                 Field {

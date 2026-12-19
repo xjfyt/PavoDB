@@ -350,7 +350,11 @@ fn metadata(graph: &Graph, name: &str, args: &[Expr], params: &Params) -> Result
                         json!(i),
                         json!(s.name),
                         json!(if s.is_node() { "NODE" } else { "REL" }),
-                        json!(""),
+                        json!(if s.constraints.is_empty() {
+                            ""
+                        } else {
+                            "pavodb:constraints-v1"
+                        }),
                     ]
                 })
                 .collect(),
@@ -361,6 +365,19 @@ fn metadata(graph: &Graph, name: &str, args: &[Expr], params: &Params) -> Result
         .as_str()
         .and_then(|s| graph.tables.get(s))
         .ok_or_else(|| Error::new("bind", "unknown table"))?;
+    if name.eq_ignore_ascii_case("show_constraints") {
+        let mut rows = Vec::new();
+        if let Some(key) = &schema.primary_key {
+            rows.push(vec![json!("PRIMARY KEY"), json!([key])]);
+        }
+        for field in &schema.constraints.required {
+            rows.push(vec![json!("NOT NULL"), json!([field])]);
+        }
+        for key in &schema.constraints.unique {
+            rows.push(vec![json!("UNIQUE"), json!(key)]);
+        }
+        return Ok(table(&["constraint", "fields"], rows));
+    }
     if name.eq_ignore_ascii_case("show_connection") {
         return Ok(table(
             &["source table name", "destination table name"],

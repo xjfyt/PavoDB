@@ -15,6 +15,7 @@ fn fixture(reverse: bool) -> Result<Fixture> {
     for (name, ty) in [("A", "STRING"), ("B", "STRING"), ("I", "INT64")] {
         graph.create_table(
             Schema {
+                constraints: Default::default(),
                 name: name.into(),
                 primary_key: Some("k".into()),
                 fields: vec![Field {
@@ -28,6 +29,7 @@ fn fixture(reverse: bool) -> Result<Fixture> {
     }
     graph.create_table(
         Schema {
+            constraints: Default::default(),
             name: "E".into(),
             primary_key: None,
             fields: vec![],
@@ -204,6 +206,7 @@ fn checked_neighbors_preserve_direction_and_reuse_validated_records() -> Result<
     let mut tx = Store::open_existing(&file.0)?.begin()?;
     tx.graph().create_table(
         Schema {
+            constraints: Default::default(),
             name: "AB".into(),
             primary_key: None,
             fields: vec![],

@@ -35,9 +35,21 @@ fn main() -> Result<()> {
 
 ## 三、方言
 
-参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持顶层 count、sum、avg、min、max、collect。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
+参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *`、`CALL show_constraints('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持顶层 count、sum、avg、min、max、collect。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
 
 缺参数默认在绑定时报错。仅为验证或适配旧查询，事务外调用 `session.set_missing_parameters_as_null(true)?`。此选项在执行时生效，含已准备语句和写入。在查询、过滤、赋值等每个独立表达式中，只要含未提供的参数，整个表达式在绑定前替换成 NULL。显式传入 NULL 则按普通表达式求值。示例 `RETURN $x IS NULL` 在缺少 x 时得到 NULL，传入 `{"x":null}` 时得到 true。过程仍检查自身必需参数。此行为可能掩盖表达式内其他错误，也可能清空可空属性。勿在未知写入脚本上开启。验证边界见[对照报告](../08-progress/04-m2-integration.md)。
+
+### 1、必填与复合唯一键
+
+```cypher
+CREATE NODE TABLE Item(id INT64 PRIMARY KEY, source STRING NOT NULL,
+                       code STRING NOT NULL, UNIQUE(source,code));
+CALL show_constraints('Item') RETURN *;
+```
+
+节点与关系都支持字段级 `NOT NULL` 和表级 `UNIQUE`。每表最多 8 个唯一键，每个键含 1 至 8 个不同字段，支持 `INT64`、`BOOLEAN`、`STRING`。任一字段为空时，该行不参加对应的唯一性比较。主键及必填项在逐行写入时检查，唯一键按提交时的最终状态检查。显式事务内可以交换两行的业务键，提交冲突将整批放弃并释放写者。表内检查包含所有端点的关系。每次提交按键扫描相应表，临时集合随表的行数增长。
+
+内省返回 `constraint` 与 `fields` 两列。表新增约束时 `show_tables` 的注释为 `pavodb:constraints-v1`。目录编码、回退与全检见[持久化说明](../../prototypes/storage/README.md)。[逻辑迁移包 v1](../../tools/migration/README.md)拒绝无法保留约束的导出。
 
 ## 四、当前开发版的分析过程
 

@@ -163,7 +163,7 @@ impl Binder<'_> {
         let connections = match name.to_ascii_lowercase().as_str() {
             "show_tables" if args.is_empty() => return Ok(()),
             "show_tables" => return Err(invalid("show_tables expects no arguments")),
-            "table_info" => false,
+            "table_info" | "show_constraints" => false,
             "show_connection" => true,
             _ => return Err(invalid(format!("unknown procedure {name}"))),
         };

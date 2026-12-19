@@ -26,6 +26,7 @@ impl Drop for Fixture {
 fn seed(graph: &mut Graph) -> Result<(u64, u64)> {
     graph.create_table(
         Schema {
+            constraints: Default::default(),
             name: "V".into(),
             fields: vec![Field {
                 name: "id".into(),
@@ -38,6 +39,7 @@ fn seed(graph: &mut Graph) -> Result<(u64, u64)> {
     )?;
     graph.create_table(
         Schema {
+            constraints: Default::default(),
             name: "E".into(),
             fields: vec![],
             primary_key: None,
@@ -264,6 +266,7 @@ fn legacy_is_read_only_and_never_promoted_in_place() -> Result<()> {
 fn properties_table(graph: &mut Graph) -> Result<()> {
     graph.create_table(
         Schema {
+            constraints: Default::default(),
             name: "P".into(),
             fields: vec![
                 Field {

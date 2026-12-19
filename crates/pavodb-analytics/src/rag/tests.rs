@@ -18,6 +18,7 @@ fn corpus() -> Result<Graph> {
     for name in ["Doc", "Topic"] {
         g.create_table(
             Schema {
+                constraints: Default::default(),
                 name: name.into(),
                 fields: fields(&["id", "name", "content", "embedding", "source"]),
                 primary_key: Some("id".into()),
@@ -28,6 +29,7 @@ fn corpus() -> Result<Graph> {
     }
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "Mentions".into(),
             fields: fields(&["evidence"]),
             primary_key: None,
@@ -278,6 +280,7 @@ fn global_obeys_projection_time_and_zero_weight_edges() -> Result<()> {
     let mut graph = corpus()?;
     graph.create_table(
         Schema {
+            constraints: Default::default(),
             name: "Links".into(),
             fields: ["cost", "validTo"]
                 .map(|name| Field {

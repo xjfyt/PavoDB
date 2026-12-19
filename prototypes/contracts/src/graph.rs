@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod adjacency;
+mod constraints;
 mod delta;
 mod indexes;
 mod records;
@@ -113,7 +114,7 @@ impl Graph {
                 }
             }
         }
-        Ok(())
+        s.validate_constraints()
     }
     pub fn create_table(&mut self, schema: Schema, if_not_exists: bool) -> Result<()> {
         self.check_schema(&schema, if_not_exists)?;
@@ -135,6 +136,11 @@ impl Graph {
         if v.is_null() {
             return if s.primary_key.as_ref() == Some(&f.name) {
                 Err(constraint("NULL primary key"))
+            } else if s.constraints.required.contains(&f.name) {
+                Err(constraint(format!(
+                    "{}.{} must not be NULL",
+                    s.name, f.name
+                )))
             } else {
                 Ok(None)
             };
@@ -288,7 +294,7 @@ impl Graph {
                 self.inspect_entity(is_node, id, v, build.as_deref_mut())?;
             }
         }
-        Ok(())
+        self.check_unique_keys()
     }
     /// Check a single stored entity against a validated catalogue. Adjacency
     /// and uniqueness require separate checks against the surrounding data.
@@ -363,6 +369,7 @@ mod tests {
         let mut graph = Graph::default();
         graph.create_table(
             Schema {
+                constraints: Default::default(),
                 name: "N".into(),
                 fields: vec![Field {
                     name: "key".into(),

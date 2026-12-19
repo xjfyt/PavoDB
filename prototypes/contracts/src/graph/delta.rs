@@ -131,6 +131,7 @@ impl Graph {
                 }
             }
         }
+        self.check_unique_keys()?;
         Ok(true)
     }
 }

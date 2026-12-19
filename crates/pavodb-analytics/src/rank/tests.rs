@@ -4,6 +4,7 @@ fn fixture(n: u64, links: &[(u64, u64, f64)]) -> Result<Graph> {
     let mut g = Graph::default();
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "V".into(),
             fields: vec![Field {
                 name: "key".into(),
@@ -16,6 +17,7 @@ fn fixture(n: u64, links: &[(u64, u64, f64)]) -> Result<Graph> {
     )?;
     g.create_table(
         Schema {
+            constraints: Default::default(),
             name: "E".into(),
             fields: vec![Field {
                 name: "cost".into(),

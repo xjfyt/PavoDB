@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from bundle import Bundle, catalog, check_row, part_path, write_bundle
-from migrate import insert, restore, verified_prefix
+from migrate import describe, insert, restore, verified_prefix
 
 
 SCHEMA = [
@@ -39,6 +39,14 @@ class MigrationTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.out = self.root / "export"
         self.sha = write_bundle(self.out, {"version": "test"}, SCHEMA, reader(DATA), 2)
+
+    def test_constrained_table_cannot_be_silently_downgraded(self):
+        class Source:
+            def scan(self, _stmt):
+                return [[0, "Protected", "NODE", "pavodb:constraints-v1"]]
+
+        with self.assertRaisesRegex(ValueError, "cannot preserve property constraints"):
+            describe(Source())
 
     def test_order_and_parallel_rows(self):
         bundle = Bundle(self.out, self.sha)

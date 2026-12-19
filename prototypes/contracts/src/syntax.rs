@@ -1,13 +1,17 @@
 use super::Value;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Schema {
+    #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+    pub constraints: Constraints,
     pub name: String,
     pub fields: Vec<Field>,
     pub primary_key: Option<String>,
     pub endpoints: Vec<(String, String)>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub name: String,
     pub ty: String,
@@ -133,6 +137,20 @@ pub struct CaseExpr {
     pub subject: Option<Expr>,
     pub branches: Vec<(Expr, Expr)>,
     pub fallback: Option<Expr>,
+}
+
+/// Local property constraints. Unique tuples containing NULL are not indexed.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Constraints {
+    pub required: std::collections::BTreeSet<String>,
+    pub unique: Vec<Vec<String>>,
+}
+
+impl Constraints {
+    pub fn is_empty(&self) -> bool {
+        self.required.is_empty() && self.unique.is_empty()
+    }
 }
 
 impl Schema {
