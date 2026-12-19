@@ -272,3 +272,106 @@ fn small_key_lists_visit_unique_nodes_in_snapshot_order() {
         vec![vec![json!(101)], vec![json!(999)]]
     );
 }
+
+#[test]
+fn long_walk_uses_linear_predecessors_and_no_unbounded_reservation() {
+    let mut g = graph(1);
+    connect(&mut g, 101, 101, 7);
+    let q = "MATCH (a:V {id:101})-[:E*8192]->(b) RETURN b.id";
+    assert_eq!(
+        query(&g, q, Params::new(), Budget::new(20_000, 1024 * 1024)).unwrap(),
+        vec![vec![json!(101)]]
+    );
+    // Rejected terminal bindings must not reconstruct every relationship list.
+    let q = "MATCH (a:V {id:101})-[r:E*1..8192]->(b:V {id:102}) RETURN r";
+    assert!(
+        query(&g, q, Params::new(), Budget::new(20_000, 1024 * 1024))
+            .unwrap()
+            .is_empty()
+    );
+    let q = "MATCH p = (a:V {id:101})-[:E*8192]->(b) RETURN p";
+    assert_eq!(
+        query(&g, q, Params::new(), Budget::new(100_000, 1024 * 1024))
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    // A much larger bound than the number of reachable nodes costs no
+    // depth-dependent allocation when the starting node is isolated.
+    let q = "MATCH (a:V {id:101})-[:E*1000000000]->(b) RETURN b";
+    assert!(
+        query(&graph(1), q, Params::new(), Budget::new(50, 4096))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sibling_segments_do_not_leak_across_paths_or_relationship_arrays() {
+    let g = cycles();
+    let q = "MATCH p=(a:V {id:101})-[r:E*0..1]->(b)-[s:E*1..2]->(c:V {id:103}) RETURN p,r,s";
+    let out = rows(&g, q);
+    assert_eq!(out.len(), 6);
+    for row in &out {
+        let mut joined = row[1].as_array().unwrap().clone();
+        joined.extend_from_slice(row[2].as_array().unwrap());
+        assert_eq!(row[0]["_rels"], Value::Array(joined.clone()));
+        let vertices = row[0]["_nodes"].as_array().unwrap();
+        assert_eq!(vertices.len(), joined.len() + 1);
+        for (step, edge) in joined.iter().enumerate() {
+            assert_eq!(vertices[step]["_id"], edge["_src"]);
+            assert_eq!(vertices[step + 1]["_id"], edge["_dst"]);
+        }
+    }
+    // Zero-hop first, then the loop followed by both parallel choices, then
+    // both parallel first hops. Arrival order must follow segment BFS order.
+    assert_eq!(
+        out.iter()
+            .map(|r| r[1].as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        [0, 0, 1, 1, 1, 1]
+    );
+}
+
+#[test]
+fn trail_and_acyclic_checks_are_scoped_to_the_current_range() {
+    let g = cycles();
+    for mode in ["TRAIL", "ACYCLIC"] {
+        let query = format!(
+            "MATCH p=(a:V {{id:101}})-[:E*{mode} 1]->(b:V {{id:102}})-[:E*{mode} 1]->(a) RETURN p"
+        );
+        let out = rows(&g, &query);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|row| row[0]["_rels"][1]["w"] == 3));
+    }
+    assert!(rows(&g, "MATCH (a:V {id:101})-[:E*ACYCLIC 2]->(a) RETURN a").is_empty());
+    assert_eq!(
+        rows(&g, "MATCH (a:V {id:101})-[r:E*TRAIL 2]->(a) RETURN r").len(),
+        2
+    );
+}
+
+#[test]
+fn optional_join_retains_each_outer_pair_once_on_miss_and_all_parallel_matches() {
+    let g = cycles();
+    let q = "MATCH (a:V {id:101}), (b:V) WITH a,b
+        OPTIONAL MATCH (a)-[r:E]->(:V {id:102}), (b)-[s:E]->(:V {id:103})
+        RETURN a.id, b.id, r.w, s.w ORDER BY b.id, r.w";
+    assert_eq!(
+        json!(rows(&g, q)),
+        json!([
+            [101, 101, null, null],
+            [101, 102, 1, 4],
+            [101, 102, 2, 4],
+            [101, 103, null, null]
+        ])
+    );
+    let bare = "MATCH (a:V) WITH a MATCH (a), (b:V) RETURN count(*)";
+    assert_eq!(rows(&g, bare), vec![vec![json!(9)]]);
+    let no_outer = "MATCH (a:V) OPTIONAL MATCH (a)-[:E]->(b) WHERE b.id=999
+        OPTIONAL MATCH (a), (b)-[:E]->(c) RETURN a.id,b,c ORDER BY a.id";
+    assert_eq!(
+        json!(rows(&g, no_outer)),
+        json!([[101, null, null], [102, null, null], [103, null, null]])
+    );
+}

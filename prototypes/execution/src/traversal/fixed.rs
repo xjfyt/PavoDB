@@ -19,7 +19,7 @@ fn reserve<T>(budget: &Budget, capacity: usize) -> Result<Vec<T>> {
 
 // Variable-dependent expressions must still run at their original point in
 // the generic executor, including when a preceding expansion produces no rows.
-fn static_value<'a>(expr: &'a Expr, params: &'a Params) -> Option<&'a Value> {
+pub(super) fn static_value<'a>(expr: &'a Expr, params: &'a Params) -> Option<&'a Value> {
     match expr {
         Expr::Literal(value) => Some(value),
         Expr::Param(name) => params.get(name),
@@ -27,7 +27,7 @@ fn static_value<'a>(expr: &'a Expr, params: &'a Params) -> Option<&'a Value> {
     }
 }
 
-fn accepts(
+pub(super) fn accepts(
     entity: &Value,
     label: &Option<String>,
     props: &[(String, Expr)],
