@@ -9,6 +9,14 @@ fn missing(expr: &Expr, params: &Params) -> bool {
         Expr::List(items) | Expr::Call(_, items) => items.iter().any(|item| missing(item, params)),
         Expr::Binary(left, _, right) => missing(left, params) || missing(right, params),
         Expr::Unary(_, child) => missing(child, params),
+        Expr::Case(case) => {
+            case.subject.as_ref().is_some_and(|e| missing(e, params))
+                || case
+                    .branches
+                    .iter()
+                    .any(|(when, then)| missing(when, params) || missing(then, params))
+                || case.fallback.as_ref().is_some_and(|e| missing(e, params))
+        }
         Expr::Literal(_) | Expr::Var(_) | Expr::Property(..) | Expr::Star => false,
     }
 }
@@ -93,4 +101,33 @@ pub(super) fn substitute(stmt: &Prepared, params: &Params, budget: &Budget) -> R
         }
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_case_parameters_follow_the_enclosing_expression_profile() -> Result<()> {
+        let mut session = Database::memory().session();
+        let stmt = session.prepare(
+            "RETURN CASE $a WHEN null THEN 1 ELSE 2 END,
+                    CASE 1 WHEN 1 THEN 3 WHEN $b THEN 4 END,
+                    CASE WHEN false THEN $c ELSE 5 END,
+                    CASE WHEN true THEN 6 ELSE $d END",
+        )?;
+        assert_eq!(session.run(&stmt, Params::new()).unwrap_err().stage, "bind");
+        session.set_missing_parameters_as_null(true)?;
+        assert_eq!(
+            json!(session.run(&stmt, Params::new())?.rows),
+            json!([[null, null, null, null]])
+        );
+        let params =
+            Params::from_iter(["a", "b", "c", "d"].map(|name| (name.to_string(), Value::Null)));
+        assert_eq!(
+            json!(session.run(&stmt, params)?.rows),
+            json!([[2, 3, 5, 6]])
+        );
+        Ok(())
+    }
 }

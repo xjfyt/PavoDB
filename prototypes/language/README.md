@@ -37,6 +37,23 @@ RETURN 1 AS key UNION ALL RETURN 1 AS other;
 - 绑定阶段先检查全部分支，再执行。按投影顺序核对列数和已知类型，列名采用首支的名称。即使零行也会展开通配列。可跨标签合并同类节点或关系；INT64 与 DOUBLE 分开，NULL 可与其他类型合并。动态列在执行时按非空值的顶层类型校验，不递归比较列表元素类型或映射结构。去重比较完整值，含列表、对象和 NULL。
 - 每支都应为以 `RETURN` 结束的只读查询。暂不支持与 `CALL`、DDL 或更新分支组合。混用两种联合操作返回 `bind` 错误。任一分支失败均不返回部分结果，显式事务执行失败后须回滚。
 
-## 四、集中回归
+## 四、条件表达式
+
+简单式 `CASE x WHEN v THEN ... END` 只计算一次 `x`，按 `=` 逐项比较。通用式 `CASE WHEN 条件 THEN ... END` 只接受布尔条件或空值。两种形式均按顺序选取首个为真的分支。选中结果即使为 NULL 也不再尝试后续分支。无匹配且未指定 `ELSE` 时返回 NULL。判断空值应使用 `IS NULL`，`CASE x WHEN NULL` 不会命中。
+
+```cypher
+UNWIND [0, 2, null] AS x
+RETURN CASE WHEN x IS NULL THEN 'unknown'
+            ELSE CASE x WHEN 0 THEN 'zero' ELSE 'other' END END AS category,
+       CASE WHEN x <> 0 THEN 10 / x END AS ratio;
+```
+
+- 条件与结果可嵌套，每个 `CASE` 最多 256 个 `WHEN`，各分支共用外层表达式的解析深度和运算符上限。支持 `sum(CASE WHEN ... END)`，分支内部不能直接使用聚合函数。
+- 绑定时检查全部分支中的变量、参数和类型。运行时仅求值所需条件和选中的结果。缺参置空模式沿用整个表达式置空的规则。用作变量名的 `CASE` 需加反引号。
+- `false AND ...` 和 `true OR ...` 跳过右操作数。`NULL AND false` 为 false，`NULL OR true` 为 true。`IN` 对空列表返回 false，含 NULL 的比较在没有明确命中时可能返回 NULL。列表相等逐项比较，长度或任意元素确定不等时返回 false，否则有未决比较则为 NULL。
+
+## 五、集中回归
 
 在仓库根目录执行 `cargo test --locked -p pavodb-language` 和 `cargo test --locked -p pavodb --test union`。联合查询的[执行用例](../../crates/pavodb/tests/union.rs)覆盖列类型、作用域、事务和预算。见 `tests/grammar.rs` 中的表声明、Unicode、数值边界、路径模式、优先级、错误位置和资源上限用例。
+
+条件表达式的[执行用例](../execution/tests/case.rs)覆盖空值、短路、绑定失败、聚合、参数列表与预算。运行 `cargo test --locked -p pavodb-execution --test case` 和 `cargo test --locked -p pavodb --lib parameters::tests`。

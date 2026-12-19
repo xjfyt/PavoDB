@@ -1,4 +1,4 @@
-use super::{Expr, Kind, Parser, Result, Value, syntax};
+use super::{CaseExpr, Expr, Kind, Parser, Result, Value, syntax};
 
 fn operator(s: &str) -> Option<(u8, &'static str)> {
     const OPS: &[(u8, &str)] = &[
@@ -83,7 +83,44 @@ impl Parser<'_> {
         Ok(args)
     }
 
+    fn case_expr(&mut self, depth: u8) -> Result<Expr> {
+        // All arms share the outer expression's operator and recursion limits.
+        let subject = if self.raw().eq_ignore_ascii_case("WHEN") {
+            None
+        } else {
+            Some(self.binary(1, depth)?)
+        };
+        self.expect("WHEN")?;
+        let mut branches = Vec::new();
+        loop {
+            if branches.len() == 256 {
+                return Err(self.err("too many CASE branches"));
+            }
+            let when = self.binary(1, depth)?;
+            self.expect("THEN")?;
+            let then = self.binary(1, depth)?;
+            branches.push((when, then));
+            if !self.take("WHEN") {
+                break;
+            }
+        }
+        let fallback = if self.take("ELSE") {
+            Some(self.binary(1, depth)?)
+        } else {
+            None
+        };
+        self.expect("END")?;
+        Ok(Expr::Case(Box::new(CaseExpr {
+            subject,
+            branches,
+            fallback,
+        })))
+    }
+
     fn atom(&mut self, depth: u8) -> Result<Expr> {
+        if self.take("CASE") {
+            return self.case_expr(depth);
+        }
         if self.take("(") {
             let expr = self.binary(1, depth)?;
             self.expect(")")?;

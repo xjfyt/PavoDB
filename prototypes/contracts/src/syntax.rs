@@ -116,7 +116,17 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     Binary(Box<Expr>, String, Box<Expr>),
     Unary(String, Box<Expr>),
+    Case(Box<CaseExpr>),
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaseExpr {
+    /// Simple CASE compares this value to each WHEN. Searched CASE omits it.
+    pub subject: Option<Expr>,
+    pub branches: Vec<(Expr, Expr)>,
+    pub fallback: Option<Expr>,
+}
+
 impl Schema {
     pub fn is_node(&self) -> bool {
         self.endpoints.is_empty()

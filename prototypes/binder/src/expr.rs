@@ -127,6 +127,37 @@ impl Binder<'_> {
                 }
                 Ok(Kind::List)
             }
+            Expr::Case(case) => {
+                if case.branches.is_empty() {
+                    return Err(invalid("CASE requires at least one WHEN"));
+                }
+                if let Some(subject) = &case.subject {
+                    self.infer(scope, subject, false)?;
+                }
+                for (when, _) in &case.branches {
+                    let condition = self.infer(scope, when, false)?;
+                    if case.subject.is_none() {
+                        condition.expect(&Kind::Bool, "CASE WHEN")?;
+                    }
+                }
+                // Bind every result, including unreachable branches. Mixed types
+                // need runtime checks because CASE does not coerce its result.
+                let mut output = Kind::Null;
+                for result in case
+                    .branches
+                    .iter()
+                    .map(|(_, then)| then)
+                    .chain(&case.fallback)
+                {
+                    let kind = self.infer(scope, result, false)?;
+                    if output == Kind::Null {
+                        output = kind;
+                    } else if kind != Kind::Null && kind != output {
+                        output = Kind::Dynamic;
+                    }
+                }
+                Ok(output)
+            }
             Expr::Binary(a, op, b) => self
                 .infer(scope, a, false)?
                 .binary(op, &self.infer(scope, b, false)?),

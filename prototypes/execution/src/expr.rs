@@ -1,5 +1,6 @@
 //! Scalar expressions and materialized projection. All ASTs must be bound first.
 use pavodb_contracts::*;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,6 +58,48 @@ fn boolean(v: &Value) -> Result<Option<bool>> {
         v.as_bool().map(Some).ok_or_else(invalid)
     }
 }
+// Ordering puts NULL last. Equality instead propagates unknowns, including
+// inside lists, unless a definite difference has already ruled out equality.
+fn equal(a: &Value, b: &Value, budget: &Budget) -> Result<Option<bool>> {
+    if a.is_null() || b.is_null() {
+        return Ok(None);
+    }
+    let (Value::Array(left), Value::Array(right)) = (a, b) else {
+        return Ok(Some(compare(a, b).is_eq()));
+    };
+    if left.len() != right.len() {
+        return Ok(Some(false));
+    }
+    let mut result = Some(true);
+    for (x, y) in left.iter().zip(right) {
+        budget.tick(1)?;
+        match equal(x, y, budget)? {
+            Some(false) => return Ok(Some(false)),
+            None => result = None,
+            Some(true) => {}
+        }
+    }
+    Ok(result)
+}
+
+fn membership(a: &Value, b: &Value, budget: &Budget) -> Result<Value> {
+    if b.is_null() {
+        return Ok(Value::Null);
+    }
+    let list = b.as_array().ok_or_else(invalid)?;
+    // An empty list has no unknown comparisons, even for a NULL needle.
+    let mut result = Value::Bool(false);
+    for item in list {
+        budget.tick(1)?;
+        match equal(a, item, budget)? {
+            Some(true) => return Ok(Value::Bool(true)),
+            None => result = Value::Null,
+            Some(false) => {}
+        }
+    }
+    Ok(result)
+}
+
 fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
     if matches!(op, "AND" | "OR" | "XOR") {
         let (x, y) = (boolean(&a)?, boolean(&b)?);
@@ -72,22 +115,10 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     Ok(match op {
-        "=" => json!(compare(&a, &b).is_eq()),
-        "<>" => json!(!compare(&a, &b).is_eq()),
         ">" => json!(compare(&a, &b).is_gt()),
         "<" => json!(compare(&a, &b).is_lt()),
         ">=" => json!(compare(&a, &b).is_ge()),
         "<=" => json!(compare(&a, &b).is_le()),
-        "IN" => {
-            let list = b.as_array().ok_or_else(invalid)?;
-            if list.iter().any(|v| compare(&a, v).is_eq()) {
-                json!(true)
-            } else if list.iter().any(Value::is_null) {
-                Value::Null
-            } else {
-                json!(false)
-            }
-        }
         "CONTAINS" | "STARTS WITH" | "ENDS WITH" => {
             let (x, y) = (
                 a.as_str().ok_or_else(invalid)?,
@@ -135,40 +166,92 @@ pub fn eval(expr: &Expr, row: &Row, params: &Params) -> Result<Value> {
 }
 
 pub fn eval_with_budget(expr: &Expr, row: &Row, params: &Params, budget: &Budget) -> Result<Value> {
-    Ok(match expr {
-        Expr::Literal(v) => v.clone(),
-        Expr::Param(k) => params
-            .get(k)
-            .cloned()
-            .ok_or_else(|| Error::new("bind", format!("missing parameter {k}")))?,
-        Expr::Var(k) => row.get(k).cloned().ok_or_else(invalid)?,
-        Expr::Property(var, key) => row.get(var).ok_or_else(invalid)?[key].clone(),
-        Expr::List(x) => Value::Array(
-            x.iter()
-                .map(|e| eval_with_budget(e, row, params, budget))
-                .collect::<Result<_>>()?,
-        ),
+    Ok(operand(expr, row, params, budget)?.into_owned())
+}
+
+// Predicates can inspect a bound list or property directly. In particular,
+// matching a single item in $ids must not clone the entire list per input row.
+pub(crate) fn operand<'a>(
+    expr: &'a Expr,
+    row: &'a Row,
+    params: &'a Params,
+    budget: &Budget,
+) -> Result<Cow<'a, Value>> {
+    Ok(Cow::Owned(match expr {
+        Expr::Literal(v) => return Ok(Cow::Borrowed(v)),
+        Expr::Param(k) => {
+            let value = params
+                .get(k)
+                .ok_or_else(|| Error::new("bind", format!("missing parameter {k}")))?;
+            return Ok(Cow::Borrowed(value));
+        }
+        Expr::Var(k) => return Ok(Cow::Borrowed(row.get(k).ok_or_else(invalid)?)),
+        Expr::Property(var, key) => {
+            return Ok(Cow::Borrowed(&row.get(var).ok_or_else(invalid)?[key]));
+        }
+        Expr::List(x) => {
+            budget.tick(x.len())?;
+            budget.charge(x.len().saturating_mul(size_of::<Value>()))?;
+            Value::Array(
+                x.iter()
+                    .map(|e| eval_with_budget(e, row, params, budget))
+                    .collect::<Result<_>>()?,
+            )
+        }
         Expr::Star => return Err(invalid()),
         Expr::Unary(op, e) => {
-            let v = eval_with_budget(e, row, params, budget)?;
+            let v = operand(e, row, params, budget)?;
             match op.as_str() {
                 "IS NULL" => json!(v.is_null()),
                 "IS NOT NULL" => json!(!v.is_null()),
-                _ if v.is_null() => v,
+                _ if v.is_null() => Value::Null,
                 "NOT" => json!(!v.as_bool().ok_or_else(invalid)?),
-                "+" if v.is_number() => v,
-                "-" => binary(json!(0), "-", v)?,
+                "+" if v.is_number() => return Ok(v),
+                "-" => binary(json!(0), "-", v.into_owned())?,
                 _ => return Err(invalid()),
             }
         }
-        Expr::Binary(l, op, r) => binary(
-            eval_with_budget(l, row, params, budget)?,
-            op,
-            eval_with_budget(r, row, params, budget)?,
-        )?,
+        Expr::Binary(l, op, r) => {
+            let a = operand(l, row, params, budget)?;
+            match (op.as_str(), a.as_bool()) {
+                ("AND", Some(false)) | ("OR", Some(true)) => return Ok(a),
+                _ => {}
+            }
+            let b = operand(r, row, params, budget)?;
+            match op.as_str() {
+                "IN" => membership(&a, &b, budget)?,
+                "=" | "<>" => match equal(&a, &b, budget)? {
+                    Some(value) => Value::Bool(value == (op == "=")),
+                    None => Value::Null,
+                },
+                _ => binary(a.into_owned(), op, b.into_owned())?,
+            }
+        }
+        Expr::Case(case) => {
+            let subject = case
+                .subject
+                .as_ref()
+                .map(|e| operand(e, row, params, budget))
+                .transpose()?;
+            for (when, then) in &case.branches {
+                budget.tick(1)?;
+                let condition = operand(when, row, params, budget)?;
+                let matches = match &subject {
+                    Some(value) => equal(value, &condition, budget)?,
+                    None => boolean(&condition)?,
+                };
+                if matches == Some(true) {
+                    return operand(then, row, params, budget);
+                }
+            }
+            if let Some(fallback) = &case.fallback {
+                return operand(fallback, row, params, budget);
+            }
+            Value::Null
+        }
         Expr::Call(name, args) if name.eq_ignore_ascii_case("coalesce") => {
             for arg in args {
-                let v = eval_with_budget(arg, row, params, budget)?;
+                let v = operand(arg, row, params, budget)?;
                 if !v.is_null() {
                     return Ok(v);
                 }
@@ -183,7 +266,7 @@ pub fn eval_with_budget(expr: &Expr, row: &Row, params: &Params, budget: &Budget
             }
             scalars::call(&name.to_ascii_lowercase(), values, budget)?
         }
-    })
+    }))
 }
 pub fn props(items: &[(String, Expr)], row: &Row, params: &Params) -> Result<Props> {
     props_with_budget(items, row, params, &Budget::default())
@@ -369,8 +452,15 @@ mod tests {
 
     #[test]
     fn null_membership_and_boolean_logic() -> Result<()> {
-        assert_eq!(binary(json!(1), "IN", json!([2, null]))?, Value::Null);
-        assert_eq!(binary(json!(1), "IN", json!([null, 1]))?, json!(true));
+        let budget = Budget::default();
+        assert_eq!(
+            membership(&json!(1), &json!([2, null]), &budget)?,
+            Value::Null
+        );
+        assert_eq!(
+            membership(&json!(1), &json!([null, 1]), &budget)?,
+            json!(true)
+        );
         assert_eq!(binary(json!(false), "AND", Value::Null)?, json!(false));
         assert_eq!(binary(Value::Null, "XOR", json!(true))?, Value::Null);
         Ok(())

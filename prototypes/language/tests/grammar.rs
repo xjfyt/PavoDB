@@ -295,3 +295,56 @@ fn parameter_discovery_uses_the_original_lexer() {
         assert_eq!(parameter_names(bad).unwrap_err().stage, "parse");
     }
 }
+
+#[test]
+fn case_is_an_expression_with_ordered_arms() {
+    let q = clauses(
+        "RETURN 2 * CaSe $x WHEN 'END' THEN CASE WHEN $ok THEN 1 END \
+         WHEN 'WHEN' THEN 2 ELSE 3 eNd + 4 AS n",
+    );
+    let Clause::Return(p) = &q[0] else { panic!() };
+    let Expr::Binary(lhs, plus, _) = &p.items[0].0 else {
+        panic!()
+    };
+    let Expr::Binary(_, times, rhs) = lhs.as_ref() else {
+        panic!()
+    };
+    assert_eq!(plus, "+");
+    assert_eq!(times, "*");
+    let Expr::Case(case) = rhs.as_ref() else {
+        panic!()
+    };
+    assert_eq!(case.subject, Some(Expr::Param("x".into())));
+    assert_eq!(case.branches.len(), 2);
+    assert_eq!(case.fallback, Some(Expr::Literal(json!(3))));
+    let Expr::Case(inner) = &case.branches[0].1 else {
+        panic!()
+    };
+    assert_eq!(inner.subject, None);
+    assert_eq!(inner.fallback, None);
+}
+
+#[test]
+fn case_requires_complete_arms_and_respects_expression_limits() {
+    for bad in [
+        "RETURN CASE END",
+        "RETURN CASE 1 ELSE 2 END",
+        "RETURN CASE WHEN true THEN END",
+        "RETURN CASE x WHEN 1 2 END",
+        "RETURN CASE WHEN true THEN 1 ELSE 2",
+        "RETURN CASE WHEN true THEN 1 ELSE 2 WHEN false THEN 3 END",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().stage, "parse", "{bad}");
+    }
+    let arms = |n| format!("RETURN CASE {} END", "WHEN true THEN 1 ".repeat(n));
+    assert!(parse(&arms(256)).is_ok());
+    assert!(parse(&arms(257)).is_err());
+    let nested = format!(
+        "RETURN {}1{}",
+        "CASE WHEN true THEN ".repeat(32),
+        " END".repeat(32)
+    );
+    assert!(parse(&nested).is_err());
+    let operators = format!("RETURN CASE {} END", "WHEN 1=1 THEN 1 ".repeat(65));
+    assert!(parse(&operators).is_err());
+}
