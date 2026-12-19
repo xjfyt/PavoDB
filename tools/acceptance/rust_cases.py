@@ -14,6 +14,10 @@ def rust_source(spec):
     if (package, target) == ("pavodb-storage", "lib"):
         # 与 Rust 模块路径同步，如 tests::index::name。
         module = "/".join(spec["test"].split("::")[:-1])
+        if module == "index/tests":
+            module = "tests/index"
+        elif module.startswith("index/tests/"):
+            module = module.removeprefix("index/")
         return f"prototypes/storage/src/{module}.rs"
     if package == "pavodb":
         return f"crates/pavodb/tests/{target}.rs"

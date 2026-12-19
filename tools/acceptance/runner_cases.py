@@ -13,6 +13,10 @@ class Difference(Exception):
     """候选已运行，实际断言与清单不同。"""
 
 
+class Inconclusive(Exception):
+    """已运行但缺少预定观测。"""
+
+
 def require(condition, message):
     if not condition:
         raise Difference(message)
