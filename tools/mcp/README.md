@@ -67,6 +67,8 @@ python3 -m unittest discover -s tools/mcp
 
 可选用官方 TypeScript 客户端验证真实协议。以下命令在临时目录安装开发工具，工作目录保持在 PavoDB 根目录，脚本自行创建并删除测试副本，验证工具发现、五个调用、两条证据、写入拒绝和文件内容未变。
 
+验证脚本默认从仓库的 `target/debug` 读取 `pavo` 和 `pavo-runner`，Windows 自动加 `.exe`。可用 `PAVO_BIN_DIR` 同时指定两个可信可执行文件所在的目录，例如外置构建目录下的 `release`，用 `PYTHON` 指定解释器。指定目录缺少任一程序时本次验证失败。
+
 ```bash
 sdk=$(mktemp -d)
 npm install --prefix "$sdk" --ignore-scripts --no-audit --no-fund @modelcontextprotocol/sdk@1.30.0

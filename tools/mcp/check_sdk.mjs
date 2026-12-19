@@ -11,7 +11,8 @@ const dir = await mkdtemp(join(tmpdir(), "pavo-mcp-"));
 const file = join(dir, "offline.pavo");
 const client = new Client({ name: "pavodb-check", version: "0.0.0" });
 const windows = process.platform === "win32";
-const binary = name => resolve("target/debug", windows ? `${name}.exe` : name);
+const binDir = resolve(process.env.PAVO_BIN_DIR || "target/debug");
+const binary = name => join(binDir, windows ? `${name}.exe` : name);
 try {
   execFileSync(binary("pavo"), [file], {
     input: await readFile("examples/knowledge.cypher"), timeout: 30000,
