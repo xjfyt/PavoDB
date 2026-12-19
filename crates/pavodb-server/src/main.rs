@@ -1,7 +1,7 @@
-//! Dedicated HTTP/1.1 server. No listener or async runtime is linked by the embedded crate.
+//! Dedicated HTTP/1.1 or Bolt service. No listener in the embedded crate.
 #![forbid(unsafe_code)]
-#[cfg(test)]
 mod bolt;
+mod catalog;
 mod config;
 mod request;
 mod transaction;
@@ -255,6 +255,7 @@ async fn serve(config: Config) -> Result<(), String> {
     if config.write.is_some() && db.is_read_only() {
         return Err("file is read-only".into());
     }
+    catalog::ordinary(&mut db.session()).map_err(|e| e.to_string())?;
     let state = Arc::new(Server {
         workers: Arc::new(Semaphore::new(config.workers)),
         db,
@@ -309,5 +310,8 @@ async fn serve(config: Config) -> Result<(), String> {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), String> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "bolt") {
+        return bolt::serve().await;
+    }
     serve(Config::parse()?).await
 }

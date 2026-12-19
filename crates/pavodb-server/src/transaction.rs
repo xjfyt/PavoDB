@@ -95,7 +95,11 @@ pub fn execute(
                 if batch.read_only && query.is_write() {
                     return Err(denied());
                 }
-                s.run_with_budget(&query, q.params, budget)?
+                let result = s.run_with_budget(&query, q.params, budget)?;
+                if query.is_write() {
+                    crate::catalog::ordinary(&mut s)?;
+                }
+                result
             };
             checkpoint(budget, deadline)?;
             if i != 0 {

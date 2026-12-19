@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 
 @contextmanager
-def listening(args):
+def listening(args, scheme="http"):
     # Windows terminate() hard-kills and skips database shutdown. A console
     # process group lets us target only the child with CTRL_BREAK_EVENT.
     windows = sys.platform == "win32"
@@ -29,7 +29,7 @@ def listening(args):
                 line = ready.get(timeout=30)
             except Empty:
                 raise TimeoutError("server startup timed out") from None
-            if not line.startswith("listening http://127.0.0.1:"):
+            if not line.startswith(f"listening {scheme}://127.0.0.1:"):
                 raise RuntimeError("server exited before ready" if not line else line[:256])
             address = urlsplit(line.split()[1])
             yield address.hostname, address.port
@@ -157,6 +157,11 @@ def check(binary, root):
         plan = request(addr, "/v1/explain", read, count)
         assert plan["results"][0]["rows"][0][1] == "NodeCount"
         second = dict(insert, params={"id": 2})
+        for name in ("PavoKnowledgeCommit", "PavoKnowledgeMeta"):
+            reserved = {"query": f"CREATE NODE TABLE {name}(id INT64 PRIMARY KEY)"}
+            denied = request(addr, tx, write, {"readOnly": False, "statements": [second, reserved]}, 403)
+            assert denied["stage"] == "forbidden" and denied["statementIndex"] == 1
+            assert request(addr, query, read, count)["results"][0]["rows"] == [[1]]
         for bad, status, stage in [(insert, 409, "constraint"), ({"query": "!"}, 422, "parse"),
                                    (too_long, 413, "budget")]:
             failure = request(addr, tx, write, {"readOnly": False, "statements": [second, bad]}, status)

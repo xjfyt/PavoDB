@@ -145,6 +145,9 @@ impl Tx {
         let mut output = self
             .session
             .run_with_budget(plan, params, &self.limit.budget)?;
+        if plan.is_write() {
+            crate::catalog::ordinary(&mut self.session)?;
+        }
         if plan
             .procedures()
             .any(|name| name.eq_ignore_ascii_case("pavo.procedures"))
@@ -379,6 +382,15 @@ impl Connection {
             self.expired = false;
             return success(json!({}));
         }
+        // Never let a pipelined RESET skip LOGOFF and carry credentials
+        // into the next user's part of a pooled connection.
+        if matches!(request, Ok(Logoff)) {
+            if self.tx.is_some() || self.failed || self.expired {
+                return Err(Protocol);
+            }
+            self.grant = None;
+            return success(json!({}));
+        }
         if interrupted || self.failed {
             self.tx = None;
             self.failed = true;
@@ -392,10 +404,6 @@ impl Connection {
             tx.check(&self.host)?;
         }
         match request? {
-            Logoff if self.tx.is_none() => {
-                self.grant = None;
-                success(json!({}))
-            }
             Begin(opts) if self.tx.is_none() => {
                 self.tx = Some(Tx::begin(&self.host, grant, &opts, limit, true, false)?);
                 success(json!({}))

@@ -6,7 +6,7 @@
 
 ## 一、协议边界
 
-编码和策略模块可用 `cargo test --locked -p pavodb-server bolt::` 单独复验。驱动实测和服务入口需另外核对。[官方握手](https://neo4j.com/docs/bolt/current/bolt/handshake/)固定为直接协商 Bolt 5.4，接受精确版本或涵盖它的合法区间。无匹配返回四个零字节。无效魔数直接断开。
+[回环监听](../../crates/pavodb-server/src/bolt/mod.rs)与[分帧收发](../../crates/pavodb-server/src/bolt/wire.rs)仅供本机可信环境开发验证。[官方握手](https://neo4j.com/docs/bolt/current/bolt/handshake/)固定为直接协商 Bolt 5.4，接受精确版本或涵盖它的合法区间。无匹配返回四个零字节。无效魔数直接断开。
 
 [PackStream v1](https://neo4j.com/docs/bolt/current/packstream/) 映射 NULL、布尔、有符号 64 位整数、有限双精度、UTF-8、列表和字符串键映射。节点、关系和路径保持 PavoDB 的[对象结构](../10-developer-api/00-overview.md)。超界整数、非有限浮点、字节数组、时空结构等不能无损表示的类型拒绝转换。输入最多 2 MiB、32 层、65,536 个值（含键名），不按未验证的长度预分配。拒绝重复键、非法 UTF-8 和多余尾部。
 
@@ -26,3 +26,32 @@
 - `RUN` 自动事务在最后一页 `PULL` 或 `DISCARD` 时提交。显式 `BEGIN` 一次最多 128 条语句，允许多个结果同时打开；先拉完或丢弃所有结果再 `COMMIT`，可用 `ROLLBACK` 放弃全部。客户端 `mode=r` 只能进一步收窄权限。每个显式结果的 `qid` 在连接内不复用。省略或用 -1 表示最近的结果。分页行数 `n` 为正整数或 -1（全部）。
 - `RUN` 物化并预编码结果，事务共享工作、物化和输出预算。`maxOutput` 累计限制结果的列元数据与记录帧，不计控制消息及分页摘要。执行、编码、超限或协议错误丢弃整个事务。可恢复错误后仅 `RESET` 恢复，后续常规请求先返回 `IGNORED`。认证失败、协议错误、策略失效、`GOODBYE` 关闭连接。
 - 过程在已解析计划上逐个核权，`pavo.procedures` 只列出当前主体允许的可用过程。投影读在任一写入提交时作废，含仅变动行条件字段的写入。此行为保守地作废无关写入前的旧视图。全图只读事务继续使用固定快照。
+
+## 四、本机使用与撤权
+
+仅限受信本机。服务没有 TLS，不接受非回环监听或 HTTP 的 `--allow-network` 参数。用独立数据目录执行，目录和策略文件只授权当前账户。以下示例用 Python 在新目录中生成开发凭据，认证时读取对应值，不打印密钥。
+
+```bash
+cargo build --locked -p pavodb-server
+umask 077
+dir=$(mktemp -d)
+python3 - "$dir/policy.json" <<'PY'
+import json, secrets, sys
+users = [
+    dict(principal="owner", token=secrets.token_hex(32), access="write", procedures=[]),
+    dict(principal="reader", token=secrets.token_hex(32), access="projected",
+         procedures=["pavo.stats"], scope=[dict(table="Doc", fields=["id","title"],
+             equals=[dict(field="team", value="A")])]),
+]
+with open(sys.argv[1], "x", encoding="utf-8") as f:
+    json.dump(dict(version=1, revision=1, database="pavotest", users=users), f)
+PY
+target/debug/pavodb-server bolt --create --database "$dir/demo.pavo" --policy "$dir/policy.json"
+```
+
+示例中 `reader` 在 `owner` 创建匹配的 `Doc` 表之前不能读取。默认 `--listen 127.0.0.1:7669`，端口 0 可自动分配。去掉 `--create` 重开，初始无写者时只读打开。逻辑图限额 `--max-graph-bytes` 与[HTTP 模式](01-http.md)相同，启动和写入均拒绝专用知识账本表。
+
+- `--workers` 取 1 至 16，默认 8 个并发连接槽。连接排队最多 8 条消息，每条最多 1,024 个非空分块。握手和单次收发各限 5 秒，认证后两条消息间允许空闲 300 秒。超出容量或传输时间上限直接断开。
+- 从事务首条请求起按授权的 `timeoutMs` 限时，含消费结果和等待后续请求；客户端 `tx_timeout` 正数只可缩短期限。空闲事务到期释放写者，后续请求须重置。执行中收到 `RESET`、断连、进程正常退出或超时时协作取消。进入磁盘提交后不再打断，响应丢失时按业务主键核验，禁止盲目重放。
+- 运维以递增的 `revision` 原子替换策略文件。每条消息、写提交和分段发送前复核，空闲连接约每 100 毫秒检查。任何文件内容变化都会作废旧连接。文件缺失、不可解析、修订未递增、变更库名或向只读进程新增写者都拒绝服务。使用相同库名和更高的有效修订恢复，或关闭进程后按需重开。已经发给操作系统的字节无法撤回。
+- `cargo test --locked -p pavodb-server` 覆盖状态机、值类型和专用库拒绝。运行 `python3 crates/pavodb-server/tests/bolt_smoke.py target/debug/pavodb-server` 做[真实消息回放](../../crates/pavodb-server/tests/bolt_smoke.py)。Windows 指定 `.exe` 并保留真实控制台。单独的驱动验证不计入原始消息测试。
