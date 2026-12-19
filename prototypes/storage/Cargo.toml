@@ -1,0 +1,13 @@
+[package]
+name = "pavodb-storage"
+description = "PavoDB M1 single-writer snapshots and redb persistence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pavodb-contracts = { path = "../contracts" }
+redb = "=5.0.1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
