@@ -110,6 +110,82 @@ fn invalid_syntax_and_unbound_names_never_wait_for_input() {
 }
 
 #[test]
+fn comprehensions_filter_before_projection_and_keep_outer_names() -> Result<()> {
+    assert_eq!(
+        run("WITH [[2,0,null],[3],[]] AS items, 1 AS x
+             RETURN [x IN items | [y IN x WHERE y > 0 | y * y]],
+                    [x IN [1,null,2] WHERE x>1],
+                    [x IN [1,0] WHERE x<>0 | 2/x],
+                    [x IN null | x], [x IN [] | x], x, [x IN [1,2]]")?,
+        json!([[[[4], [9], []], [2], [2], null, [], 1, [true]]])
+    );
+    assert_eq!(
+        run(
+            "WITH 8 AS x RETURN [x IN [x,9] | x], [x IN [0,1]+[2] WHERE x<2 | x=1],
+             [x IN [null, false, true] WHERE x], [y IN [{n:2},{n:4}] | y.n]"
+        )?,
+        json!([[[8, 9], [false, true], [true], [2, 4]]])
+    );
+    Ok(())
+}
+
+#[test]
+fn list_addition_concatenates_one_level_and_accepts_scalar_items() -> Result<()> {
+    assert_eq!(
+        run("UNWIND [[10],[2,0],[2],[1],[2,-1],[2,null],[]] AS x
+             WITH x ORDER BY x RETURN collect(x)")?,
+        json!([[[[], [1], [2], [2, -1], [2, 0], [2, null], [10]]]])
+    );
+    assert_eq!(
+        run("UNWIND [[[10]],[[2]],[[2,0]]] AS x RETURN x ORDER BY x DESC LIMIT 2")?,
+        json!([[[[10]]], [[[2, 0]]]])
+    );
+    assert_eq!(
+        run("RETURN 0 + [1,2] + 3, [1]+[[2]]+[3], []+[], [1]+null, null+[1], 'q'+[1]")?,
+        json!([[[0, 1, 2, 3], [1, [2], 3], [], null, null, ["q", 1]]])
+    );
+    Ok(())
+}
+
+#[test]
+fn comprehension_names_and_types_are_checked_even_on_empty_inputs() {
+    for q in [
+        "RETURN [x IN [] WHERE ]",
+        "RETURN [x IN [] | ]",
+        "RETURN [x IN [] WHERE true | x,1]",
+    ] {
+        assert_eq!(run(q).unwrap_err().stage, "parse", "{q}");
+    }
+    for q in [
+        "RETURN [x IN x | x]",
+        "RETURN [x IN [] WHERE y]",
+        "RETURN [x IN [] | $missing]",
+        "RETURN [x IN [] WHERE 0 | x]",
+        "RETURN [x IN [] | count(*)]",
+        "RETURN [x IN [] | x],x",
+        "RETURN [x IN 1 WHERE true]",
+        "RETURN rand(1)",
+    ] {
+        assert_eq!(run(q).unwrap_err().stage, "bind", "{q}");
+    }
+}
+
+#[test]
+fn sampling_stays_in_range_and_is_evaluated_per_row() -> Result<()> {
+    let rows = run("UNWIND range(1,32) AS n RETURN rand() AS sample")?;
+    let samples: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_f64().unwrap())
+        .collect();
+    assert_eq!(samples.len(), 32);
+    assert!(samples.iter().all(|v| (0.0..1.0).contains(v)));
+    assert!(samples.iter().any(|v| *v != samples[0]));
+    Ok(())
+}
+
+#[test]
 fn each_visited_predicate_consumes_work_without_copying_a_parameter_list() -> Result<()> {
     let params = Params::from_iter([("xs".to_owned(), json!([1, 2, 3]))]);
     let eval = |query: &str, budget: &Budget| -> Result<Value> {
@@ -130,7 +206,18 @@ fn each_visited_predicate_consumes_work_without_copying_a_parameter_list() -> Re
     assert_eq!(eval(slow, &Budget::new(3, 0))?, json!(true));
     let cancelled = Budget::default();
     cancelled.cancel();
-    for query in [fast, "RETURN none(x IN null WHERE x)"] {
+    for query in ["RETURN [x IN $xs | x]", "RETURN $xs+$xs"] {
+        assert_eq!(eval(query, &Budget::new(8, 1)).unwrap_err().stage, "budget");
+        assert_eq!(
+            eval(query, &Budget::new(1, 1024)).unwrap_err().stage,
+            "budget"
+        );
+    }
+    for query in [
+        fast,
+        "RETURN none(x IN null WHERE x)",
+        "RETURN [x IN $xs | x]",
+    ] {
         assert_eq!(eval(query, &cancelled).unwrap_err().stage, "cancelled");
     }
     Ok(())

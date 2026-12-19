@@ -20,6 +20,19 @@ SCALARS = [
 ]
 
 
+LISTS = [
+    ("list-select", "[x IN [0,1,2] WHERE x > 0 | 4 / x]", [4, 2]),
+    ("list-null-input", "[x IN null | x]", None),
+    ("list-filter", "[x IN [null,true,false] WHERE x]", [True]),
+    ("list-nested", "[x IN [[0,1],[2]] | [x IN x WHERE x>0 | x*x]]", [[1], [4]]),
+    ("list-prepend", "4 + [1,2]", [4, 1, 2]),
+    ("list-append", "[1,2] + 3", [1, 2, 3]),
+    ("list-concat", "[[1]] + [[2],[3]]", [[1], [2], [3]]),
+    ("list-concat-null", "[1] + null", None),
+    ("sample-range", "all(x IN [y IN range(1,32) | rand()] WHERE x >= 0 AND x < 1)", True),
+]
+
+
 TEMPORAL = [
     ("civil-date", "toString(date('2024-02-29'))", "2024-02-29"),
     ("ordinal-date", "date({year:2024,ordinalDay:60})=date('2024-02-29')", True),
@@ -49,4 +62,15 @@ def scalar_probes(entries=SCALARS):
 
 
 def cases(entries=SCALARS):
-    return {name: [sql(query, ["k"], rows)] for name, query, rows in scalar_probes(entries)}
+    return from_probes(scalar_probes(entries))
+
+
+def list_probes():
+    return scalar_probes(LISTS) + [
+        ("list-order", "UNWIND [[10],[2,0],[2],[1]] AS x WITH x ORDER BY x "
+                       "RETURN collect(x) AS k", [[[[1], [2], [2, 0], [10]]]]),
+    ]
+
+
+def from_probes(probes):
+    return {name: [sql(query, ["k"], rows)] for name, query, rows in probes}

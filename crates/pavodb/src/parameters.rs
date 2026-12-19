@@ -21,6 +21,13 @@ fn missing(expr: &Expr, params: &Params) -> bool {
         }
         Expr::Unary(_, child) => missing(child, params),
         Expr::Quantified(q) => missing(&q.input, params) || missing(&q.predicate, params),
+        Expr::Comprehension(c) => {
+            missing(&c.input, params)
+                || c.filter
+                    .iter()
+                    .chain(&c.projection)
+                    .any(|expr| missing(expr, params))
+        }
         Expr::Case(case) => {
             case.subject.as_ref().is_some_and(|e| missing(e, params))
                 || case
@@ -144,6 +151,24 @@ mod tests {
         assert_eq!(
             json!(session.run(&stmt, params)?.rows),
             json!([[true, true]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_parameters_in_comprehensions_cover_each_position() -> Result<()> {
+        let mut session = Database::memory().session();
+        let stmt = session.prepare("RETURN [x IN $a | x], [x IN [] WHERE $b], [x IN [] | $c]")?;
+        assert_eq!(session.run(&stmt, Params::new()).unwrap_err().stage, "bind");
+        session.set_missing_parameters_as_null(true)?;
+        assert_eq!(
+            json!(session.run(&stmt, Params::new())?.rows),
+            json!([[null, null, null]])
+        );
+        let params = Params::from_iter(["a", "b", "c"].map(|name| (name.to_owned(), Value::Null)));
+        assert_eq!(
+            json!(session.run(&stmt, params)?.rows),
+            json!([[null, [], []]])
         );
         Ok(())
     }

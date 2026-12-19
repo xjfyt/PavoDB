@@ -41,6 +41,12 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         },
         (String(x), String(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
+        (Array(x), Array(y)) => x
+            .iter()
+            .zip(y)
+            .map(|(l, r)| compare(l, r))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
         (Null, Null) => Ordering::Equal,
         _ => rank(a)
             .cmp(&rank(b))
@@ -365,6 +371,7 @@ fn scoped<'a>(
         }
         Expr::Slice(slice) => containers::slice(slice, row, params, budget)?,
         Expr::Quantified(q) => quantified(q, row, params, budget)?,
+        Expr::Comprehension(c) => containers::comprehension(c, row, params, budget)?,
         Expr::Star => return Err(invalid()),
         Expr::Unary(op, e) => {
             let v = scoped(e, row, params, budget)?;
@@ -387,6 +394,7 @@ fn scoped<'a>(
             let b = scoped(r, row, params, budget)?;
             match op.as_str() {
                 "IN" => membership(&a, &b, budget)?,
+                "+" if a.is_array() || b.is_array() => containers::concat(a, b, budget)?,
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => {
                     Value::from(comparison(&a, op, &b, budget)?)
                 }

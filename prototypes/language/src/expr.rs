@@ -1,5 +1,6 @@
 use super::{
-    CaseExpr, Expr, Kind, Parser, Quantifier, QuantifierExpr, Result, SliceExpr, Value, syntax,
+    CaseExpr, ComprehensionExpr, Expr, Kind, Parser, Quantifier, QuantifierExpr, Result, SliceExpr,
+    Value, syntax,
 };
 
 fn operator(s: &str) -> Option<(u8, &'static str)> {
@@ -167,6 +168,23 @@ impl Parser<'_> {
             return Ok(expr);
         }
         if self.take("[") {
+            if self.starts_comprehension() {
+                let var = self.ident()?;
+                self.expect("IN")?;
+                let input = self.binary(1, depth)?;
+                let filter = self
+                    .take("WHERE")
+                    .then(|| self.binary(1, depth))
+                    .transpose()?;
+                let projection = self.take("|").then(|| self.binary(1, depth)).transpose()?;
+                self.expect("]")?;
+                return Ok(Expr::Comprehension(Box::new(ComprehensionExpr {
+                    var,
+                    input,
+                    filter,
+                    projection,
+                })));
+            }
             return Ok(Expr::List(self.arguments("]", depth)?));
         }
         if self.take("{") {
@@ -275,5 +293,34 @@ impl Parser<'_> {
         } else {
             Ok(Expr::Var(name))
         }
+    }
+
+    // `[item IN values]` is a list containing a membership expression.
+    // Look ahead for a top-level filter or projection, without recursively
+    // reparsing the input for each ambiguous nested list.
+    fn starts_comprehension(&self) -> bool {
+        if !matches!(self.token().kind, Kind::Word | Kind::Quoted)
+            || !self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| self.source[t.start..t.end].eq_ignore_ascii_case("IN"))
+        {
+            return false;
+        }
+        let mut depth = 0usize;
+        for t in &self.tokens[self.pos + 2..] {
+            let raw = &self.source[t.start..t.end];
+            match raw {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" if depth == 0 => return false,
+                ")" | "]" | "}" => depth -= 1,
+                "," if depth == 0 => return false,
+                _ if depth == 0 && (raw == "|" || raw.eq_ignore_ascii_case("WHERE")) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 }

@@ -168,6 +168,15 @@ pub enum Expr {
     Unary(String, Box<Expr>),
     Case(Box<CaseExpr>),
     Quantified(Box<QuantifierExpr>),
+    Comprehension(Box<ComprehensionExpr>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComprehensionExpr {
+    pub var: String,
+    pub input: Expr,
+    pub filter: Option<Expr>,
+    pub projection: Option<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

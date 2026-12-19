@@ -55,6 +55,8 @@ MATCH (p:Paper {id:1}) REMOVE p.title RETURN p.id, p.title;
 
 [列表量词](tests/quantifiers.rs)逐元素检查谓词，共享查询的取消和工作预算。空列表上 `all` 与 `none` 返回真，`any` 与 `single` 返回假。输入为 NULL 时四者均返回 NULL。遇到足以决定结果的值就停止，例如 `single` 在第二个真值处返回假。无法确定结果且有未知项时返回 NULL。输入表达式本身仍须先求值。
 
+列表推导式先过滤再投影，例如 `[x IN [0,1,2] WHERE x > 0 | 4/x]` 得到 `[4,2]`。列表相加只拼接一层，标量和列表相加时把标量作为单个元素放到对应一侧。任一侧为 NULL 时结果为 NULL。输出元素计入物化预算。`rand()` 每次求值返回位于 [0, 1) 的伪随机双精度数，适用于采样，结果不保证重放一致。
+
 ```cypher
 RETURN all(x IN [1,2] WHERE x > 0), single(x IN [null,1,1] WHERE x = 1);
 ```

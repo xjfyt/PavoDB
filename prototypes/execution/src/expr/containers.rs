@@ -2,6 +2,52 @@
 //! list_extract() dialect function intentionally has different bounds.
 use super::*;
 
+pub(super) fn comprehension(
+    expr: &ComprehensionExpr,
+    row: Scope,
+    params: &Params,
+    budget: &Budget,
+) -> Result<Value> {
+    let input = scoped(&expr.input, row, params, budget)?;
+    budget.check()?;
+    if input.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut out = Vec::new();
+    for item in input.as_array().ok_or_else(invalid)? {
+        budget.tick(1)?;
+        let local = Scope::Local(&expr.var, item, &row);
+        if let Some(filter) = &expr.filter
+            && boolean(scoped(filter, local, params, budget)?.as_ref())? != Some(true)
+        {
+            continue;
+        }
+        let result = match &expr.projection {
+            Some(projection) => scoped(projection, local, params, budget)?,
+            None => Cow::Borrowed(item),
+        };
+        budget.charge(crate::value_cost(&result))?;
+        out.push(result.into_owned());
+    }
+    Ok(Value::Array(out))
+}
+
+pub(super) fn concat(a: Cow<Value>, b: Cow<Value>, budget: &Budget) -> Result<Value> {
+    if a.is_null() || b.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut out = Vec::new();
+    for v in [a, b] {
+        budget.tick(v.as_array().map_or(1, Vec::len))?;
+        budget.charge(crate::value_cost(&v))?;
+        match v.into_owned() {
+            Value::Array(list) => out.extend(list),
+            scalar => out.push(scalar),
+        }
+    }
+    Ok(Value::Array(out))
+}
+
 fn offset(value: &Value, len: usize) -> Result<i128> {
     let i = value.as_i64().ok_or_else(invalid)?;
     Ok(if i < 0 {

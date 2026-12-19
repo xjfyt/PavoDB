@@ -7,6 +7,8 @@
 
 列表量词在外层作用域解析输入，只在谓词内部绑定元素变量。内层可遮蔽同名变量。谓词必须为布尔值或 NULL，动态值在执行时核验。即使输入为空，也会检查变量、参数及嵌套聚合。见[量词回归](../execution/tests/quantifiers.rs)。
 
+列表推导式 `[x IN xs WHERE x > 0 | x * x]` 采用同样的作用域规则。过滤和投影可各自省略，至少保留一项。仅保留谓词为真的元素，再对其求值。输入为 NULL 时输出 NULL。投影或拼接列表含外部动态值时，不将其推断为已知实体列表。
+
 调用方解析语句后，在执行使用的同一事务视图上调用 `pavodb_binder::bind(&stmt, &graph, &params)`。成功返回 `Ok(())`。执行时须将 `pavodb_binder::plan` 的结果交给执行器。绑定器不扫描实体、不提交事务、也不保存跨快照的计划。预编译语句再次执行时需要用实际参数重新绑定。
 
 - [入口与模式](src/lib.rs) 按子句检查变量、表、属性、方向与端点对。建表复用 `Graph::check_schema`。内省接受 `show_tables`、`table_info`、`show_constraints` 和 `show_connection`。

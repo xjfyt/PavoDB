@@ -145,6 +145,21 @@ fn numeric(name: &str, v: &Value) -> Result<Value> {
     })
 }
 
+// Sample 53 bits for an exactly representable f64 in [0,1). The counter
+// changes on each evaluation, even within the same projected row.
+fn sample() -> f64 {
+    use std::cell::Cell;
+    use std::hash::{BuildHasher, RandomState};
+    thread_local! {
+        static STREAM: (RandomState, Cell<u64>) = (RandomState::new(), Cell::new(0));
+    }
+    STREAM.with(|(state, counter)| {
+        let n = counter.get();
+        counter.set(n.wrapping_add(1));
+        (state.hash_one(n) >> 11) as f64 / ((1u64 << 53) as f64)
+    })
+}
+
 pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<Value> {
     if args.iter().any(Value::is_null) {
         return Ok(Value::Null);
@@ -178,6 +193,7 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
         }
     }
     match (name, args.as_slice()) {
+        ("rand", []) => return float(sample()),
         ("range", [a, b]) => return range(int(a)?, int(b)?, 1, budget),
         ("range", [a, b, step]) => return range(int(a)?, int(b)?, int(step)?, budget),
         ("replace", [x, y, z]) => return replace(text(x)?, text(y)?, text(z)?, budget),

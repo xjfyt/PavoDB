@@ -119,6 +119,13 @@ impl Kind {
                 right.expect(&Self::String, op)?;
                 Ok(Self::Bool)
             }
+            "+" if matches!(self, Self::List(_)) || matches!(right, Self::List(_)) => {
+                let item = |v: &Self| match v {
+                    Self::List(_) => v.clone().element(),
+                    _ => v.clone(),
+                };
+                Ok(item(self).common(item(right)).entity_list())
+            }
             "+" if *self == Self::String || *right == Self::String => {
                 self.expect(&Self::String, op)?;
                 right.expect(&Self::String, op)?;
@@ -151,6 +158,19 @@ impl Binder<'_> {
             element = element.common(self.infer(scope, x, false)?);
         }
         Ok(element)
+    }
+
+    fn iteration_scope(&self, scope: &Scope, input: &Expr, var: &str) -> Result<(Scope, Kind)> {
+        let item = if let Expr::List(values) = input {
+            self.list_item(scope, values)?
+        } else {
+            let items = self.infer(scope, input, false)?;
+            items.expect(&Kind::List(None), "iteration input")?;
+            items.element()
+        };
+        let mut local = scope.clone();
+        local.insert(var.to_owned(), item.clone());
+        Ok((local, item))
     }
 
     pub(super) fn infer(&self, scope: &Scope, expr: &Expr, allow_aggregate: bool) -> Result<Kind> {
@@ -222,18 +242,22 @@ impl Binder<'_> {
                 Ok(input)
             }
             Expr::Quantified(q) => {
-                let item = if let Expr::List(values) = &q.input {
-                    self.list_item(scope, values)?
-                } else {
-                    let items = self.infer(scope, &q.input, false)?;
-                    items.expect(&Kind::List(None), "quantifier input")?;
-                    items.element()
-                };
-                let mut local = scope.clone();
-                local.insert(q.var.clone(), item);
+                let (local, _) = self.iteration_scope(scope, &q.input, &q.var)?;
                 self.infer(&local, &q.predicate, false)?
                     .expect(&Kind::Bool, "quantifier predicate")?;
                 Ok(Kind::Bool)
+            }
+            Expr::Comprehension(c) => {
+                let (local, item) = self.iteration_scope(scope, &c.input, &c.var)?;
+                if let Some(filter) = &c.filter {
+                    self.infer(&local, filter, false)?
+                        .expect(&Kind::Bool, "list filter")?;
+                }
+                Ok(match &c.projection {
+                    Some(expr) => self.infer(&local, expr, false)?,
+                    None => item,
+                }
+                .entity_list())
             }
             Expr::Case(case) => {
                 if case.branches.is_empty() {
@@ -332,6 +356,7 @@ impl Binder<'_> {
             return Ok(Temporal(kind));
         }
         let signature: Option<(&[Kind], Kind)> = match name {
+            "rand" => Some((&[], Double)),
             #[cfg(feature = "temporal")]
             "datetime.fromepoch" => Some((&[Int, Int], Temporal(TemporalKind::DateTime))),
             #[cfg(feature = "temporal")]

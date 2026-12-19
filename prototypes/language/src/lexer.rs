@@ -134,7 +134,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token>> {
             {
                 (Kind::Symbol, 2)
             }
-            c if "()[]{}.,;:$*+-/%=<>".contains(c) => (Kind::Symbol, 1),
+            c if "()[]{}.,;:$*+-/%=<>|".contains(c) => (Kind::Symbol, 1),
             _ => return Err(syntax(start, "unexpected character")),
         };
         if tokens.len() >= 65_536 {
