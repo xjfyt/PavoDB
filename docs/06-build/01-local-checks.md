@@ -45,6 +45,8 @@ git diff --check
 git diff --cached --check
 ```
 
+另按[升级与回退手册](../05-maintenance/02-recovery.md)执行双路径恢复演练。`python3 tools/bench/recovery_drill.py --bin-dir target/debug --report recovery.json` 要求报告文件尚不存在。
+
 [C 入口验证](../../crates/pavodb-ffi/README.md)需要 C11 编译器与 Python。服务验证使用临时令牌、文件与回环随机端口。另见[内核对照方法](../../tools/bench/README.md)和[实测边界](../08-progress/05-engine.md)。
 
 ## 二、原版与候选
