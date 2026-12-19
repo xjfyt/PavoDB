@@ -1,0 +1,233 @@
+use super::*;
+use crate::{Store, StoreOptions, disk, index, storage, tests::Fixture};
+use pavodb_contracts::{Props, json};
+use redb::ReadableTable;
+
+fn fixture() -> Result<Fixture> {
+    let f = Fixture::new();
+    let mut tx = Store::create_new(&f.0)?.begin()?;
+    let g = tx.graph();
+    for name in ["源", "终"] {
+        let schema = json!({
+            "name":name, "primary_key":"id", "endpoints":[],
+            "fields":[{"name":"id","ty":"INT64"},{"name":"v","ty":"STRING"}]
+        });
+        g.create_table(serde_json::from_value(schema).unwrap(), false)?;
+    }
+    g.create_table(
+        serde_json::from_value(json!({
+            "name":"E", "primary_key":null, "fields":[],
+            "endpoints":[["源","终"],["源","源"]]
+        }))
+        .unwrap(),
+        false,
+    )?;
+    for (id, name, value) in [
+        (1, "源", "a"),
+        (2, "终", "deleted"),
+        (3, "终", "长于起点\0"),
+        (4, "源", "a"),
+    ] {
+        g.insert_node_id(
+            name,
+            Props::from_iter([("id".into(), json!(id)), ("v".into(), json!(value))]),
+        )?;
+    }
+    g.delete(2, false)?;
+    for (a, b) in [(1, 3), (1, 3), (1, 1), (4, 3)] {
+        g.insert_edge_id("E", a, b, Props::new())?;
+    }
+    tx.commit()?;
+    RecordReader::replace_property_indexes(
+        &f.0,
+        StoreOptions::default(),
+        &[("源", "v"), ("终", "v")],
+        &Budget::default(),
+    )?;
+    Ok(f)
+}
+
+// scan() deliberately materializes the endpoints independently on each row.
+fn uncached(r: &RecordReader, b: &Budget) -> Result<()> {
+    let mut audit = index::Audit::new(r.indexes.as_ref().unwrap(), r.catalogue(), b);
+    for kind in [RecordKind::Node, RecordKind::Edge] {
+        for result in r.scan(kind, 0, b)? {
+            let row = result?;
+            audit.check(kind == RecordKind::Node, row["_id"].as_u64().unwrap(), &row)?;
+        }
+    }
+    audit.finish()
+}
+
+fn bill(
+    r: &RecordReader,
+    verify: fn(&RecordReader, &Budget) -> Result<()>,
+    steps: usize,
+    bytes: usize,
+) -> (Result<()>, usize, usize) {
+    let b = Budget::new(steps, bytes);
+    let result = verify(r, &b);
+    // Failed charges are atomic. Drain each remaining counter by powers of two.
+    let used = |limit: usize, charge: fn(&Budget, usize) -> Result<()>| {
+        let mut n = limit;
+        let mut bit = limit.next_power_of_two();
+        while bit != 0 {
+            if charge(&b, bit).is_ok() {
+                n -= bit;
+            }
+            bit >>= 1;
+        }
+        n
+    };
+    (
+        result,
+        used(steps, Budget::tick),
+        used(bytes, Budget::charge),
+    )
+}
+
+#[test]
+fn index_audit_matches_every_uncached_work_and_byte_boundary() -> Result<()> {
+    let f = fixture()?;
+    let r = RecordReader::open(&f.0)?;
+    let (result, steps, bytes) = bill(&r, uncached, 128, 4096);
+    result?;
+    for (work, materialized) in (0..=steps + 1)
+        .map(|s| (s, bytes))
+        .chain((0..=bytes + 1).map(|n| (steps, n)))
+    {
+        let want = bill(&r, uncached, work, materialized);
+        assert_eq!(want.0.is_ok(), work >= steps && materialized >= bytes);
+        assert_eq!(
+            bill(&r, RecordReader::verify_indexes, work, materialized),
+            want,
+            "work={work}, bytes={materialized}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn index_audit_reads_real_high_ids_and_falls_back_on_large_catalogues() -> Result<()> {
+    use pavodb_contracts::Graph;
+    use std::collections::BTreeMap;
+    let f = Fixture::new();
+    let mut schema = Graph::default();
+    crate::tests::seed(&mut schema)?;
+    let max = u64::MAX;
+    let nodes = BTreeMap::from([
+        (1, json!({"_id":1, "_label":"V", "id":1})),
+        (max, json!({"_id":max, "_label":"V", "id":2})),
+    ]);
+    let edges = BTreeMap::from(
+        [(2, 1, max), (3, max, 1), (4, max, max)]
+            .map(|(id, src, dst)| (id, json!({"_id":id, "_label":"E", "_src":src, "_dst":dst}))),
+    );
+    let mut tx = Store::create_new(&f.0)?.begin()?;
+    *tx.graph() = Graph::from_records(schema.epoch, max, schema.tables, nodes, edges)?;
+    tx.commit()?;
+    for large_catalogue in [false, true] {
+        if large_catalogue {
+            let mut tx = Store::open_existing(&f.0)?.begin()?;
+            let g = tx.graph();
+            for i in g.tables.len()..=LABELS {
+                let mut copy = g.tables["V"].clone();
+                copy.name = format!("Other{i}");
+                g.create_table(copy, false)?;
+            }
+            tx.commit()?;
+        }
+        RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &Budget::default())?;
+        let r = RecordReader::open(&f.0)?;
+        assert_eq!(CheckedNodes::new(&r).pages.is_empty(), large_catalogue);
+        let want = bill(&r, uncached, 128, 4096);
+        assert_eq!(bill(&r, RecordReader::verify_indexes, 128, 4096), want);
+        want.0?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_pages_have_exact_ids_and_fall_back_to_the_same_snapshot() -> Result<()> {
+    let f = fixture()?;
+    let r = RecordReader::open(&f.0)?;
+    let source = &r.catalogue().tables["源"];
+    let target = &r.catalogue().tables["终"];
+    let mut c = CheckedNodes::new(&r);
+    let end = (PAGE_LEN * PAGES) as u64;
+    let bytes = r.nodes.get(1).map_err(storage)?.unwrap().value().len();
+    c.remember(1, source, bytes);
+    c.remember(end, target, records::MAX_RECORD);
+    c.remember(end + 1, source, 9);
+    c.remember(u64::MAX, source, 10);
+    assert_eq!(c.lookup(1), Some(("源", bytes)));
+    assert_eq!(c.lookup(end), Some(("终", records::MAX_RECORD)));
+    for hole in [0, 2, 3, PAGE_LEN as u64 + 1, end + 1, u64::MAX] {
+        assert_eq!(c.lookup(hole), None);
+    }
+    assert_eq!(c.pages.iter().filter(|p| !p.is_empty()).count(), 2);
+    let b = Budget::default();
+    assert!(matches!(c.label(1, &b)?, Cow::Borrowed("源")));
+    assert!(matches!(c.label(3, &b)?, Cow::Owned(name) if name == "终"));
+    assert_eq!(c.label(2, &b).unwrap_err(), inconsistent());
+    b.cancel();
+    for id in [1, 2, 3] {
+        assert_eq!(c.label(id, &b).unwrap_err().stage, "cancelled");
+    }
+    let mut high = CheckedNodes::new(&r);
+    high.remember(u64::MAX - 2, source, bytes);
+    high.remember(u64::MAX, target, 7);
+    assert_eq!(high.lookup(u64::MAX), Some(("终", 7)));
+    assert_eq!(high.lookup(1), None);
+    Ok(())
+}
+
+fn edit(f: &Fixture, kind: RecordKind, id: u64, change: impl FnOnce(&mut Value)) -> Result<()> {
+    let db = disk::open_maintenance(&f.0)?;
+    let tx = db.begin_write().map_err(storage)?;
+    {
+        let table = if kind == RecordKind::Node {
+            records::NODES
+        } else {
+            records::EDGES
+        };
+        let mut t = tx.open_table(table).map_err(storage)?;
+        let raw = t.get(id).map_err(storage)?.unwrap().value().to_vec();
+        let mut row = serde_json::from_slice(&raw).unwrap();
+        change(&mut row);
+        let updated = serde_json::to_vec(&row).unwrap();
+        assert_eq!(updated.len(), raw.len());
+        t.insert(id, updated.as_slice()).map_err(storage)?;
+    }
+    tx.commit().map_err(storage)
+}
+
+#[test]
+fn index_audit_and_rebuild_reject_same_length_invalid_entities_before_index_lookup() -> Result<()> {
+    let f = fixture()?;
+    let check = || -> Result<()> {
+        let r = RecordReader::open(&f.0)?;
+        let want = bill(&r, uncached, 128, 4096);
+        assert_eq!(want.0.as_ref().unwrap_err().stage, "storage");
+        assert_eq!(bill(&r, RecordReader::verify_indexes, 128, 4096), want);
+        drop(r);
+        // Rebuild ignores all old adjacency keys; the records alone must be rejected.
+        assert_eq!(
+            RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &Budget::default()),
+            want.0
+        );
+        Ok(())
+    };
+    // Deleted ID, relationship as endpoint, reversed pair and wrong self-loop type.
+    for (src, dst) in [(1, 2), (1, 5), (3, 1), (3, 3)] {
+        edit(&f, RecordKind::Edge, 5, |row| {
+            row["_src"] = json!(src);
+            row["_dst"] = json!(dst);
+        })?;
+        check()?;
+    }
+    edit(&f, RecordKind::Edge, 5, |row| row["_src"] = json!(1))?;
+    RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
+    edit(&f, RecordKind::Node, 1, |row| row["_id"] = json!(9))?;
+    check()
+}

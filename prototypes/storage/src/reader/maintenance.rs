@@ -3,6 +3,8 @@
 use super::*;
 use redb::Durability;
 
+mod endpoints;
+
 impl RecordReader {
     fn walk(
         &self,
@@ -11,14 +13,22 @@ impl RecordReader {
     ) -> Result<()> {
         budget.check()?;
         let mut bytes = 0;
+        let mut endpoints = endpoints::CheckedNodes::new(self);
         for kind in [RecordKind::Node, RecordKind::Edge] {
             for pair in self.tables(kind).0.iter().map_err(storage)? {
                 budget.tick(1)?;
                 let (key, raw) = pair.map_err(storage)?;
                 let id = key.value();
                 records::account(&mut bytes, raw.value().len(), self.entity_bytes)?;
-                let (row, _) = self.decode(kind, id, raw.value(), budget, None)?;
+                let (row, schema) = self.checked_row(kind, id, raw.value(), budget)?;
+                if kind == RecordKind::Edge {
+                    endpoints.check_edge(schema, &row, budget)?;
+                }
+                budget.check()?;
                 visit(kind, id, &row)?;
+                if kind == RecordKind::Node {
+                    endpoints.remember(id, schema, raw.value().len());
+                }
             }
         }
         if bytes != self.entity_bytes {

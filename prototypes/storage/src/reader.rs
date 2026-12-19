@@ -177,14 +177,15 @@ impl RecordReader {
             .transpose()
     }
 
-    fn decode(
+    // Always validate the authoritative record, including cross-kind identity,
+    // before deciding whether the caller needs a materialized neighbor.
+    fn checked_row(
         &self,
         kind: RecordKind,
         id: u64,
         raw: &[u8],
         budget: &Budget,
-        anchor: Option<&mut Anchor>,
-    ) -> Result<Decoded> {
+    ) -> Result<(Value, &Schema)> {
         if raw.len() > records::MAX_RECORD
             || raw.len() as u64 > self.entity_bytes
             || self.tables(kind).1.get(id).map_err(storage)?.is_some()
@@ -201,6 +202,25 @@ impl RecordReader {
             .catalogue
             .check_record(kind == RecordKind::Node, id, &row)
             .map_err(storage)?;
+        Ok((row, schema))
+    }
+
+    fn check_endpoints(schema: &Schema, from: &str, to: &str) -> Result<()> {
+        if !schema.endpoints.iter().any(|(a, b)| a == from && b == to) {
+            return Err(inconsistent());
+        }
+        Ok(())
+    }
+
+    fn decode(
+        &self,
+        kind: RecordKind,
+        id: u64,
+        raw: &[u8],
+        budget: &Budget,
+        anchor: Option<&mut Anchor>,
+    ) -> Result<Decoded> {
+        let (row, schema) = self.checked_row(kind, id, raw, budget)?;
         let neighbor = if kind == RecordKind::Edge {
             let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
             let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
@@ -235,9 +255,7 @@ impl RecordReader {
             } else {
                 (start_label, other_label)
             };
-            if !schema.endpoints.iter().any(|(a, b)| a == from && b == to) {
-                return Err(inconsistent());
-            }
+            Self::check_endpoints(schema, from, to)?;
             Some(other)
         } else {
             None
