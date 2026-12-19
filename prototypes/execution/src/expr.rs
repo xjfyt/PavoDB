@@ -334,6 +334,8 @@ fn reduce(name: &str, arg: &Expr, rows: &[Row], params: &Params, budget: &Budget
     })
 }
 
+pub(crate) mod order;
+
 pub fn project(
     proj: &Projection,
     rows: Vec<Row>,
@@ -355,94 +357,85 @@ pub fn project(
         }
     }
     let columns: Vec<_> = items.iter().map(|(_, k)| k.clone()).collect();
-    let has_agg = items.iter().any(|(e, _)| aggregate(e).is_some());
+    // Classify once, avoiding per-row function name allocation and case folding.
+    let reductions: Vec<_> = items.iter().map(|(e, _)| aggregate(e)).collect();
+    let has_agg = reductions.iter().any(Option::is_some);
     let mut seen = BTreeSet::new();
-    let mut result = Vec::new();
+    let mut window = order::Window::new(proj, &columns, params);
+    let needs_scope = proj.filter.is_some() || window.needs_scope();
+    let consume_var = !needs_scope && items.len() == 1;
     let mut emit = |mut scope: Row, group: &[Row]| -> Result<()> {
         budget.tick(1)?;
-        let mut vals = Vec::new();
-        for (expr, _) in &items {
-            let v = if let Some((name, arg)) = aggregate(expr) {
-                reduce(&name, arg, group, params, budget)?
+        let mut vals = Vec::with_capacity(items.len());
+        for ((expr, _), reduction) in items.iter().zip(&reductions) {
+            let v = if let Some((name, arg)) = reduction {
+                reduce(name, arg, group, params, budget)?
+            } else if consume_var && let Expr::Var(k) = expr {
+                scope.remove(k).ok_or_else(invalid)?
             } else {
                 eval_with_budget(expr, &scope, params, budget)?
             };
             budget.charge(super::value_cost(&v).saturating_add(32))?;
             vals.push(v);
         }
-        scope.extend(columns.iter().cloned().zip(vals.iter().cloned()));
+        if needs_scope {
+            scope.extend(columns.iter().cloned().zip(vals.iter().cloned()));
+        }
         if let Some(f) = &proj.filter
             && boolean(&eval_with_budget(f, &scope, params, budget)?)? != Some(true)
         {
             return Ok(());
         }
-        if proj.distinct && !seen.insert(json!(vals).to_string()) {
-            return Ok(());
+        if proj.distinct {
+            // Keep the same serialized key, without cloning nested values.
+            let key = Value::Array(vals);
+            if !seen.insert(key.to_string()) {
+                return Ok(());
+            }
+            let Value::Array(unique) = key else {
+                unreachable!("constructed an array");
+            };
+            vals = unique;
         }
-        let order = proj
-            .order
-            .iter()
-            .map(|(e, _)| eval_with_budget(e, &scope, params, budget))
-            .collect::<Result<Vec<_>>>()?;
-        result.push((vals, order));
-        Ok(())
+        window.push(vals, &scope, params, budget)
     };
     if has_agg {
-        let keys = items
+        let keys: Vec<_> = items
             .iter()
-            .filter(|(e, _)| aggregate(e).is_none())
-            .collect::<Vec<_>>();
-        let mut groups = BTreeMap::<String, Vec<Row>>::new();
+            .zip(&reductions)
+            .filter_map(|((expr, _), op)| op.is_none().then_some(expr))
+            .collect();
         if keys.is_empty() {
-            groups.insert(String::new(), rows);
+            // Empty input still produces one aggregate row.
+            let scope = if needs_scope {
+                rows.first().cloned().unwrap_or_default()
+            } else {
+                Row::new()
+            };
+            emit(scope, &rows)?;
         } else {
+            let mut groups = BTreeMap::<String, Vec<Row>>::new();
             for row in rows {
                 budget.tick(1)?;
                 let key = keys
                     .iter()
-                    .map(|(e, _)| eval_with_budget(e, &row, params, budget))
+                    .map(|e| eval_with_budget(e, &row, params, budget))
                     .collect::<Result<Vec<_>>>()?;
                 groups
                     .entry(Value::Array(key).to_string())
                     .or_default()
-                    .push(row)
+                    .push(row);
             }
-        }
-        for group in groups.into_values() {
-            emit(group.first().cloned().unwrap_or_default(), &group)?;
+            for group in groups.into_values() {
+                emit(group.first().cloned().unwrap_or_default(), &group)?;
+            }
         }
     } else {
         for row in rows {
             emit(row, &[])?;
         }
     }
-    if !proj.order.is_empty() {
-        result.sort_by(|(_, left), (_, right)| {
-            for ((x, y), (_, desc)) in left.iter().zip(right).zip(&proj.order) {
-                let cmp = compare(x, y);
-                if !cmp.is_eq() {
-                    return if *desc { cmp.reverse() } else { cmp };
-                }
-            }
-            Ordering::Equal
-        });
-    }
-    let bound = |expr: &Option<Expr>, default| -> Result<usize> {
-        if let Some(e) = expr {
-            eval_with_budget(e, &Row::new(), params, budget)?
-                .as_u64()
-                .and_then(|x| usize::try_from(x).ok())
-                .ok_or_else(invalid)
-        } else {
-            Ok(default)
-        }
-    };
-    let rows = result
-        .into_iter()
-        .skip(bound(&proj.skip, 0)?)
-        .take(bound(&proj.limit, usize::MAX)?)
-        .map(|(v, _)| v)
-        .collect();
+    let rows = window.finish(proj, params, budget)?;
     Ok(Output { columns, rows })
 }
 
