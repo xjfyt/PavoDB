@@ -1,0 +1,176 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+
+export type Value = null | boolean | number | bigint | string | Value[] | Params;
+export interface Params { [key: string]: Value }
+export interface Result { columns: string[]; rows: Value[][] }
+interface Page extends Result { more: boolean; handle?: number }
+
+export class PavoError extends Error {
+  readonly stage: string;
+  readonly commitUnknown: boolean;
+
+  constructor(stage: string, message: string, commitUnknown = false) {
+    super(`${stage}: ${message}`);
+    this.name = "PavoError";
+    this.stage = stage;
+    this.commitUnknown = commitUnknown;
+  }
+}
+
+// Node 24 can emit a JSON number without routing its digits through a double.
+function encode(value: Value, depth = 0): unknown {
+  if (depth > 64) throw new RangeError("parameter nesting exceeds 64");
+  if (typeof value === "bigint") {
+    if (BigInt.asIntN(64, value) !== value) throw new RangeError("integer outside INT64");
+    return (JSON as JSON & { rawJSON(text: string): unknown }).rawJSON(String(value));
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new RangeError("expected a finite number");
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new RangeError("pass large integers as bigint");
+    }
+    return value;
+  }
+  if (typeof value === "string") {
+    if (!value.isWellFormed()) throw new TypeError("unpaired surrogate in string");
+    return value;
+  }
+  if (value === null || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return Array.from(value, v => encode(v, depth + 1));
+  if (typeof value !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) {
+    throw new TypeError("expected plain JSON values or bigint");
+  }
+  const out = Object.create(null);
+  for (const [key, item] of Object.entries(value)) {
+    if (!key.isWellFormed()) throw new TypeError("unpaired surrogate in key");
+    out[key] = encode(item, depth + 1);
+  }
+  return out;
+}
+
+export function parameters(value: Params): unknown {
+  if (!value || Array.isArray(value) || typeof value !== "object") {
+    throw new TypeError("expected a parameter object");
+  }
+  return encode(value);
+}
+
+function decode(bytes: Buffer, id: number, inTransaction: boolean): Page {
+  const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    (_: string, value: unknown, context?: { source?: string }) => {
+      if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+        const token = context?.source;
+        if (!token) throw new Error("missing JSON source");
+        if (/^-?\d+$/.test(token)) return BigInt(token);
+      }
+      return value;
+    });
+  if (data?.id !== id || typeof data.ok !== "boolean") throw new Error("invalid response");
+  if (!data.ok) {
+    if (typeof data.stage !== "string" || typeof data.error !== "string") throw new Error("invalid error");
+    throw new PavoError(data.stage, data.error);
+  }
+  const { columns, rows, more } = data;
+  if (data.inTransaction !== inTransaction ||
+      !Array.isArray(columns) || columns.some(c => typeof c !== "string") ||
+      !Array.isArray(rows) || rows.some(r => !Array.isArray(r) || r.length !== columns.length) ||
+      typeof more !== "boolean" || (more && rows.length === 0)) throw new Error("inconsistent response");
+  return data;
+}
+
+const MiB = 1024 * 1024;
+
+/** One trusted, serial JSONL endpoint. A lost reply permanently retires this child. */
+export class Wire {
+  #proc: ChildProcessByStdio<Writable, Readable, null>;
+  #timeout: number;
+  #id = 0;
+  #reject?: (error: Error) => void;
+  #receive?: (chunk: Buffer) => void;
+  #exited: Promise<void>;
+  #closed = false;
+
+  constructor(runner: string, timeout: number) {
+    this.#timeout = timeout;
+    const proc = this.#proc = spawn(runner, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    this.#exited = new Promise(resolve => proc.once("close", () => {
+      this.#closed = true;
+      this.#reject?.(new Error("runner exited"));
+      resolve();
+    }));
+    const broken = (error: Error) => {
+      this.#reject?.(error);
+      this.abort();
+    };
+    proc.on("error", broken);
+    proc.stdin.on("error", broken);
+    proc.stdout.on("error", broken);
+    proc.stdout.on("data", (chunk: Buffer) => {
+      if (this.#receive) this.#receive(chunk);
+      else this.abort();
+    });
+  }
+
+  get closed(): boolean { return this.#closed; }
+
+  abort(): Promise<void> {
+    if (!this.#closed) {
+      this.#closed = true;
+      this.#proc.kill("SIGKILL");
+    }
+    return this.#exited;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return this.#exited;
+    await this.rpc("close");
+    this.#proc.stdin.end();
+    const timer = setTimeout(() => this.abort(), 2000);
+    try { await this.#exited; } finally { clearTimeout(timer); }
+  }
+
+  async rpc(op: string, fields: Record<string, unknown> = {}, inTransaction = false): Promise<Page> {
+    if (this.closed) throw new PavoError("transport", "session closed");
+    if (this.#receive) throw new PavoError("transaction", "request in progress");
+    const id = ++this.#id;
+    const line = JSON.stringify({ ...fields, id, op }) + "\n";
+    if (Buffer.byteLength(line) > 4 * MiB) throw new RangeError("request exceeds 4 MiB");
+
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      this.#reject?.(new Error("request timed out"));
+    }, this.#timeout);
+    try {
+      const bytes = await new Promise<Buffer>((accept, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        this.#reject = reject;
+        this.#receive = chunk => {
+          total += chunk.length;
+          const lf = chunk.indexOf(10);
+          if (total > 16 * MiB + 1024 || (lf >= 0 && lf !== chunk.length - 1)) {
+            reject(new Error("invalid JSONL frame"));
+            return;
+          }
+          chunks.push(chunk);
+          if (lf !== -1) {
+            this.#receive = undefined;
+            accept(Buffer.concat(chunks, total));
+          }
+        };
+        this.#proc.stdin.write(line);
+      });
+      return decode(bytes, id, inTransaction);
+    } catch (error) {
+      if (error instanceof PavoError) throw error;
+      await this.abort();
+      const hint = op === "commit" ? " Check persisted data before retrying." : "";
+      throw new PavoError(expired ? "timeout" : "transport", op + " failed." + hint, op === "commit");
+    } finally {
+      clearTimeout(timer);
+      this.#reject = this.#receive = undefined;
+    }
+  }
+}

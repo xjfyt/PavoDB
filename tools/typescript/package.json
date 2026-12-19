@@ -1,0 +1,7 @@
+{
+  "name": "pavodb-client",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "node --test pavodb.test.ts" }
+}

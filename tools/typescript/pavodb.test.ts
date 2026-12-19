@@ -1,0 +1,158 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Session, type Transaction } from "./pavodb.ts";
+
+const runner = process.env.PAVO_RUNNER ?? fileURLToPath(
+  new URL("../../target/debug/pavo-runner", import.meta.url),
+);
+const ddl = "CREATE NODE TABLE Paper(id INT64 PRIMARY KEY, name STRING)";
+const insert = "CREATE (:Paper {id:$id, name:$name})";
+const all = "MATCH (p:Paper) RETURN p.id, p.name ORDER BY p.id";
+
+async function temp(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "pavodb-ts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function memory(t: TestContext) {
+  const db = await Session.open({ runner });
+  t.after(() => db.close());
+  return db;
+}
+
+test("explicit writes, high INT64 keys, unchanged read-only file and foreign plans", async t => {
+  const path = join(await temp(t), "sample.pavo");
+  await assert.rejects(Session.open({ path, runner }), { code: "ENOENT" });
+  const db = await Session.open({ runner, path, create: true });
+  t.after(() => db.close());
+  const max = 9223372036854775807n;
+  const min = -9223372036854775808n;
+  const name = "文档 'a'\n:commit\n 🦚";
+  const plan = await db.prepare(insert);
+  await assert.rejects(db.query(ddl), { stage: "transaction" });
+  await db.write(async tx => {
+    await tx.query(ddl);
+    await tx.query(plan, { id: max, name });
+    await tx.query(plan, { id: min, name });
+  });
+  await db.close();
+  await db.close();
+  await assert.rejects(db.query(all), { stage: "transport" });
+  await assert.rejects(Session.open({ runner, path, create: true }), /new path/);
+  const bytes = await readFile(path);
+  const ro = await Session.open({ runner, path });
+  t.after(() => ro.close());
+  await assert.rejects(ro.write(() => assert.fail()), { stage: "transaction" });
+  await assert.rejects(ro.query(plan), TypeError);
+  assert.deepEqual((await ro.query(all, {}, 1)).rows, [[min, name], [max, name]]);
+  await ro.close();
+  assert.deepEqual(await readFile(path), bytes);
+});
+
+test("prepared fetch retains duplicate rows, NULL, columns and UTF-8 across frames", async t => {
+  const db = await memory(t);
+  const stmt = await db.prepare("UNWIND $ids AS x RETURN x");
+  const ids = [1, 1, null, 2, 9223372036854775807n];
+  for (const size of [1, 3, 20]) {
+    assert.deepEqual(await db.query(stmt, { ids }, size), { columns: ["x"], rows: ids.map(x => [x]) });
+  }
+  assert.deepEqual(await db.query(stmt, { ids: [] }), { columns: ["x"], rows: [] });
+  const text = "图谱🦚".repeat(50_000);
+  assert.deepEqual((await db.query("RETURN $text AS t", { text })).rows, [[text]]);
+});
+
+test("client errors fail closed; pending statements and callback errors roll back", async t => {
+  const db = await memory(t);
+  await db.write(tx => tx.query(ddl));
+  const item = { id: 1, name: "paper" };
+  await assert.rejects(db.write(async tx => {
+    await tx.query(insert, item);
+    await assert.rejects(tx.query(insert, item), { stage: "constraint" });
+  }), { stage: "transaction" });
+  await assert.rejects(db.write(async tx => {
+    await tx.query(insert, item);
+    throw new Error("abort");
+  }), /abort/);
+  await assert.rejects(db.write(tx => { void tx.query(insert, item); }), /unfinished/);
+  await assert.rejects(db.write(async tx => {
+    await tx.query(insert, item);
+    await assert.rejects(tx.query("RETURN $x", { x: Infinity }), RangeError);
+  }), { stage: "transaction" });
+  assert.deepEqual((await db.query(all)).rows, []);
+});
+
+test("transaction handles cannot escape or overlap", async t => {
+  const db = await memory(t);
+  let saved!: Transaction;
+  await db.read(async tx => {
+    saved = tx;
+    await assert.rejects(db.query("RETURN 1"), { stage: "transaction" });
+    await assert.rejects(db.close(), /busy/);
+    assert.deepEqual((await tx.query("RETURN 1")).rows, [[1]]);
+  });
+  await assert.rejects(saved.query("RETURN 2"), /inactive/);
+  await assert.rejects(db.write(async tx => {
+    const first = tx.query(ddl);
+    await assert.rejects(tx.query(ddl), /busy/);
+    await first;
+  }), /rollback/);
+  await db.write(tx => tx.query(ddl));
+});
+
+test("invalid parameters and oversized requests leave the connection usable", async t => {
+  const db = await memory(t);
+  for (const n of [NaN, Infinity, 2 ** 53, 2n ** 63n, -(2n ** 63n) - 1n]) {
+    await assert.rejects(db.query("RETURN $n", { n }), RangeError);
+  }
+  await assert.rejects(db.query("RETURN 1", {}, 0), RangeError);
+  await assert.rejects(db.query("RETURN $x", { x: "a".repeat(4194304) }), RangeError);
+  await assert.rejects(db.call("foo.bar() RETURN *; DELETE x"), TypeError);
+  assert.deepEqual((await db.query("RETURN 1")).rows, [[1]]);
+});
+
+test("analysis reads the current transaction snapshot and accepts parameters", async t => {
+  const db = await memory(t);
+  await db.write(async tx => {
+    await tx.query(ddl);
+    await tx.query(insert, { id: 1, name: "树冠覆盖" });
+    const hits = await tx.call("rag.search", { query: "树冠" });
+    assert.equal(hits.rows.length, 1);
+    assert.equal(hits.rows[0][hits.columns.indexOf("snippet")], "树冠覆盖");
+  });
+  const list = await db.call("pavo.procedures", undefined, 2);
+  assert.ok(list.rows.some(row => row[0] === "algo.pagerank"));
+  assert.equal((await db.call("algo.pagerank", { topK: 1 })).rows.length, 1);
+  await assert.rejects(db.call("algo.nonexistent"), { stage: "bind" });
+});
+
+test("missing executable is a transport error", async t => {
+  await assert.rejects(Session.open({ runner: join(await temp(t), "missing") }), { stage: "transport" });
+});
+
+test("a stalled child is terminated", { skip: process.platform === "win32" }, async t => {
+  const path = join(await temp(t), "stalled");
+  await writeFile(path, "#!/usr/bin/env node\nprocess.stdin.resume();\n", { mode: 0o700 });
+  await assert.rejects(Session.open({ runner: path, timeoutMs: 150 }), { stage: "timeout" });
+});
+
+test("lost commit acknowledgements retire the session", { skip: process.platform === "win32" }, async t => {
+  const path = join(await temp(t), "mock.cjs");
+  await writeFile(path, `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, op } = JSON.parse(line);
+  if (op === "commit") process.exit(1);
+  console.log(JSON.stringify({
+    id, ok: true, columns: [], rows: [], more: false, inTransaction: op === "begin"
+  }));
+});
+`, { mode: 0o700 });
+  const db = await Session.open({ runner: path });
+  t.after(() => db.close());
+  await assert.rejects(db.write(() => 1), { stage: "transport", commitUnknown: true });
+  await assert.rejects(db.query("RETURN 1"), /closed/);
+});

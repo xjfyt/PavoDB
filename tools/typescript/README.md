@@ -1,0 +1,59 @@
+# Node.js 与 TypeScript 客户端
+
+> **对应代码** — [会话与事务](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts)
+> **维护提示** — 变更运行器版本、文件打开、整数、事务、分页或子进程语义时同步更新
+> **最后验证** — 2026-12-19
+
+## 一、运行示例
+
+本开发版使用 Node.js 24+ 的原生 TypeScript 支持和内置模块。客户端通过标准输入输出与同一检出的 [pavo-runner](../../prototypes/runner/README.md) 通信。直接从仓库根目录运行，无需安装 npm 依赖。
+
+```bash
+cargo build --locked -p pavodb-runner
+node tools/typescript/graphrag.ts
+node --test tools/typescript/pavodb.test.ts
+```
+
+示例构建内存图，以“树冠覆盖”为主题起点，返回两篇文章和“图 1”“第 6 页”。示例与测试默认使用本仓 `target/debug/pavo-runner`，可用 `PAVO_RUNNER` 覆盖。接入外部项目需显式传递可信的运行器路径或设置该环境变量。保留 `pavodb.ts` 与 `wire.ts` 的相对位置，使用 ESM 加载。本目录尚未发布到注册表。
+
+## 二、使用会话
+
+下例在仓库根目录的 ESM 文件中使用参数写入和查询。每个会话独占一个运行器进程，结束时等待 `close()` 释放进程与文件锁。
+
+```typescript
+import { Session } from "./tools/typescript/pavodb.ts";
+
+const db = await Session.open({ runner: "./target/debug/pavo-runner" });
+try {
+  const add = await db.prepare("CREATE (:Paper {id:$id, name:$name})");
+  await db.write(async tx => {
+    await tx.query("CREATE NODE TABLE Paper(id INT64 PRIMARY KEY, name STRING)");
+    await tx.query(add, { id: 9223372036854775807n, name: "城市树木调查" });
+  });
+  const result = await db.query("MATCH (p:Paper) RETURN p.id, p.name", {}, 100);
+  console.dir(result.rows);
+  console.dir(await db.call("rag.search", { query: "树木" }));
+} finally {
+  await db.close();
+}
+```
+
+| 打开选项 | 用途 |
+|---|---|
+| 省略 `path` 或使用 `:memory:` | 临时内存图 |
+| `path` 与 `create: true` | 新建可写文件，拒绝覆盖已有路径 |
+| 仅指定 `path` | 默认只读打开已关闭的现有文件，不创建或恢复 |
+| `path` 与 `readOnly: false` | 可写打开已有文件，仍须显式调用 `write` 才能写入 |
+
+使用可信本地目录和离线测试副本。普通路径检查与运行器打开是两个操作，不能替代目录隔离。不要让应用用户选择二进制文件。
+
+## 三、事务、分页与精度
+
+- `query(statement, params?, pageSize?)` 和 `call(name, options?, pageSize?)` 自动使用只读事务。`read(async tx => …)` 固定读快照。`write(async tx => …)` 成功结束才提交。回调抛错、返回时仍有查询执行或任一 `tx` 查询失败均回滚，即使回调自行捕获查询错误。
+- 同一会话串行调用。回调中只用 `tx.query` 和 `tx.call`，逐条 `await`。禁止并行共用、嵌套或在回调外复用 `tx`。在事务外调用 `prepare`，句柄仅在原会话有效，最多 64 个。分析过程传入内层选项对象，参见[分析模块](../../docs/04-modules/01-overview.md)。
+- 结果包含 `columns` 和 `rows`，保留列位置、重复行和空值。每次默认取 256 行，客户端汇总所有页。运行器会物化整份结果，单行请求含换行最多 4 MiB，整份结果最多 16 MiB。大批量导入可在同一写事务内分批传入 `UNWIND` 参数。
+- 传入对象、数组、字符串、布尔值、`null`、有限数值和有符号 INT64 范围内的 `bigint`。超出安全整数范围的 `number` 会被拒绝。响应中的整数超出安全范围时返回 `bigint`，其余数字返回 `number`。将结果再次输出为 JSON 时须显式约定大整数编码，例如将 `bigint` 转为十进制字符串。
+
+## 四、失败处理
+
+`PavoError.stage` 保留引擎错误阶段。参数类型、范围与文件预检失败也可能抛出 JavaScript 原生异常。`timeoutMs` 默认 30000，按单次通信往返计算，分页涉及多次往返。超时或协议失步时终止进程并报告 `timeout` 或 `transport`。若 `commitUnknown` 为真，关闭后重新打开数据库，按业务主键核查提交结果，避免直接重试。测试中的模拟挂起及提交应答丢失用例仅在类 Unix 平台运行。
