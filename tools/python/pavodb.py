@@ -111,10 +111,13 @@ class Session:
 
     Queries are read-only unless wrapped in transaction(read_only=False).
     Pass read_only=True to open an existing file with a read-only handle.
+    max_graph_bytes limits v2 record values at file open and commit. If omitted,
+    the runner applies its default limit.
     """
 
     def __init__(self, path: PathLike = ":memory:", *, runner: Optional[PathLike] = None,
-                 create: bool = False, read_only: bool = False, timeout: float = 30.0):
+                 create: bool = False, read_only: bool = False, timeout: float = 30.0,
+                 max_graph_bytes: Optional[int] = None):
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("expected a positive finite timeout in seconds")
         if type(create) is not bool or type(read_only) is not bool:
@@ -127,7 +130,16 @@ class Session:
         self._file_read_only = read_only
         if read_only and (create or db == ":memory:"):
             raise ValueError("read_only requires an existing database file")
-        flags = {}
+        flags: dict[str, Union[bool, int]] = {}
+        if max_graph_bytes is not None:
+            if type(max_graph_bytes) is not int:
+                raise TypeError("max_graph_bytes must be an integer")
+            # The runner (which may differ in bitness) enforces its own lower ceiling.
+            if not 1 <= max_graph_bytes <= 2**32:
+                raise ValueError("max_graph_bytes must be between 1 and 4294967296")
+            if db == ":memory:":
+                raise ValueError("max_graph_bytes requires a database file")
+            flags["maxGraphBytes"] = max_graph_bytes
         if db != ":memory:":
             file = Path(db).absolute()
             if file.is_symlink():

@@ -54,6 +54,53 @@ test("explicit writes, high INT64 keys, unchanged read-only file and foreign pla
   assert.deepEqual(await readFile(path), bytes);
 });
 
+test("maxGraphBytes requires a file and a positive bounded integer before spawning", async t => {
+  const dir = await temp(t);
+  const missing = join(dir, "absent-runner");
+  const opts = { runner: missing, path: join(dir, "absent.pavo"), create: true };
+  for (const n of [0, -1, 1.5, NaN, Infinity, 2 ** 32 + 1]) {
+    await assert.rejects(Session.open({ ...opts, maxGraphBytes: n }), RangeError);
+  }
+  for (const bad of [null, true, false, "1024", 1024n]) {
+    await assert.rejects(Session.open({ ...opts, maxGraphBytes: bad as unknown as number }), TypeError);
+  }
+  await assert.rejects(Session.open({ runner: missing, maxGraphBytes: 1024 }), /requires a database file/);
+});
+
+test("maxGraphBytes is enforced at open and commit without persisting the limit", async t => {
+  const path = join(await temp(t), "limits.pavo");
+  const db = await Session.open({ runner, path, create: true, maxGraphBytes: 1024 });
+  try {
+    await db.write(async tx => {
+      await tx.query(ddl);
+      await tx.query(insert, { id: 1, name: "kept" });
+    });
+    await assert.rejects(db.write(async tx => {
+      await tx.query(insert, { id: 2, name: "rolled back" });
+      await tx.query(insert, { id: 3, name: "x".repeat(2048) });
+    }), { stage: "storage" });
+  } finally {
+    await db.close();
+  }
+  // A runner killed on a known quota error could leave the file needing recovery.
+  const ro = await Session.open({ runner, path, maxGraphBytes: 1024 });
+  try {
+    assert.deepEqual((await ro.query(all)).rows, [[1, "kept"]]);
+  } finally {
+    await ro.close();
+  }
+  for (const readOnly of [true, false]) {
+    await assert.rejects(Session.open({ runner, path, readOnly, maxGraphBytes: 1 }), { stage: "storage" });
+  }
+  const reopened = await Session.open({ runner, path, readOnly: false });
+  try {
+    assert.deepEqual((await reopened.query(all)).rows, [[1, "kept"]]);
+    await reopened.write(tx => tx.query(insert, { id: 2, name: "x".repeat(2048) }));
+  } finally {
+    await reopened.close();
+  }
+});
+
 test("prepared fetch retains duplicate rows, NULL, columns and UTF-8 across frames", async t => {
   const db = await memory(t);
   const stmt = await db.prepare("UNWIND $ids AS x RETURN x");

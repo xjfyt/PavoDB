@@ -20,6 +20,8 @@
 
 成功响应包含 `id`、`ok`、`columns`、`rows`、`more` 和 `inTransaction`。第一个 `prepare` 成功时另返回 `handle: 1`，后续句柄由响应读取。失败响应包含 `id`、`ok: false`、`stage` 和 `error`。请求 ID 为整数或至多 128 字节的字符串。每行只接受一个对象，顶层键必须唯一，重复键、无法解析或缺少 ID 时返回空 ID 和 `protocol` 错误，不执行命令。
 
+`open` 可选整数 `maxGraphBytes` 限定 v2 文件的逻辑记录总字节，打开和提交都检查。默认 268435456，最小 1，64 位平台最大 4294967296，32 位最大 268435456。参数不会写入文件，每次打开大库都要传入。`:memory:` 不接受此选项。上调前需预留整图、索引与事务的内存，详见 [Rust 接口](../../docs/10-developer-api/00-overview.md)。
+
 `open` 可选布尔值 `missingParametersAsNull`，默认 `false`。设为 `true` 后按[缺参表达式合同](../../docs/10-developer-api/00-overview.md)处理，关闭连接即失效。显式空值和缺失键行为不同。命名空间过程仍要求有效的参数对象。
 
 ```jsonl

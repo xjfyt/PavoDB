@@ -77,6 +77,44 @@ class Client(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Session(path, runner=RUNNER, read_only=True, create=True)
 
+    def test_graph_limit_validation_before_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp) / "absent-runner"
+            path = Path(tmp) / "absent.pavo"
+            for bad in [True, False, 1.0, 1.5, "1024"]:
+                with self.subTest(bad=bad), self.assertRaisesRegex(TypeError, "max_graph_bytes"):
+                    Session(path, runner=runner, create=True, max_graph_bytes=bad)
+            for bad in [0, -1, 2**32 + 1]:
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "max_graph_bytes"):
+                    Session(path, runner=runner, create=True, max_graph_bytes=bad)
+            with self.assertRaisesRegex(ValueError, "max_graph_bytes"):
+                Session(runner=runner, max_graph_bytes=1024)
+            self.assertFalse(path.exists())
+
+    def test_graph_limit_at_open_and_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "limits.pavo"
+            with Session(path, runner=RUNNER, create=True, max_graph_bytes=1024) as db:
+                with db.transaction(read_only=False):
+                    db.query(DDL)
+                    db.query(INSERT, {"id": 1, "name": "kept"})
+                with self.assertRaises(PavoError) as overflow:
+                    with db.transaction(read_only=False):
+                        db.query(INSERT, {"id": 2, "name": "rolled back"})
+                        db.query(INSERT, {"id": 3, "name": "x" * 2048})
+                self.assertEqual(overflow.exception.stage, "storage")
+            with Session(path, runner=RUNNER, read_only=True, max_graph_bytes=1024) as ro:
+                self.assertEqual(ro.query("MATCH (p:Paper) RETURN p.id,p.name").rows, [[1, "kept"]])
+            for read_only in [True, False]:
+                with self.assertRaises(PavoError) as rejected:
+                    Session(path, runner=RUNNER, read_only=read_only, max_graph_bytes=1)
+                self.assertEqual(rejected.exception.stage, "storage")
+            # Limits apply to this open only. Omitting the option restores the default.
+            with Session(path, runner=RUNNER, max_graph_bytes=None) as db:
+                self.assertEqual(db.query("MATCH (p:Paper) RETURN p.id,p.name").rows, [[1, "kept"]])
+                with db.transaction(read_only=False):
+                    db.query(INSERT, {"id": 2, "name": "x" * 2048})
+
     def test_user_exception_and_caught_engine_failure_rollback(self):
         with self.db.transaction(read_only=False):
             self.db.query(DDL)

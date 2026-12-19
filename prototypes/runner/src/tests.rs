@@ -291,7 +291,7 @@ fn closing_handles_respects_pending_pages_and_is_independent_of_cache_clear() {
 
 #[test]
 fn closing_returns_capacity_and_prepare_errors_require_rollback() {
-    let mut conn = Connection::open(":memory:".into(), false, false, true).unwrap();
+    let mut conn = Connection::open(":memory:".into(), false, false, true, None).unwrap();
     let mut last = 0;
     let prepare = || Command::Prepare {
         query: "RETURN '树'".into(),
@@ -378,7 +378,7 @@ fn failed_explicit_statement_releases_writer_before_rollback_acknowledgement() {
     observer
         .execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())
         .unwrap();
-    let mut conn = Connection::open(":memory:".into(), false, false, true).unwrap();
+    let mut conn = Connection::open(":memory:".into(), false, false, true, None).unwrap();
     conn.session = db.session();
     let mut last = 0;
     let prepare = Command::Prepare {
@@ -469,10 +469,24 @@ fn close_releases_all_plans_while_a_prepared_page_is_still_pending() {
 #[test]
 fn memory_sentinel_never_opens_a_file() {
     for (existing, read_only) in [(true, false), (false, true), (true, true)] {
-        let error = Connection::open(":memory:".into(), existing, read_only, true)
+        let error = Connection::open(":memory:".into(), existing, read_only, true, None)
             .err()
             .unwrap();
         assert_eq!(error.stage, "storage");
         assert_eq!(error.message, "existing regular file required");
     }
+}
+
+#[test]
+fn file_size_policy_rejects_non_integer_and_memory_overrides() {
+    let replies = run(
+        r#"{"id":1,"op":"open","path":":memory:","maxGraphBytes":128}
+{"id":2,"op":"open","path":":memory:","maxGraphBytes":-1}
+{"id":3,"op":"open","path":":memory:","maxGraphBytes":"512"}
+{"id":4,"op":"open","path":":memory:"}"#,
+    );
+    for reply in &replies[..3] {
+        assert_eq!(reply["ok"], false);
+    }
+    assert_eq!(replies[3]["ok"], true);
 }

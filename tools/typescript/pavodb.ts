@@ -10,6 +10,8 @@ export interface OpenOptions {
   create?: boolean;
   readOnly?: boolean;
   timeoutMs?: number;
+  /** V2 file record-value limit at open and commit. Omit for the runner default. */
+  maxGraphBytes?: number;
 }
 
 declare const planBrand: unique symbol;
@@ -37,7 +39,7 @@ export class Session implements Transaction {
 
   static async open({
     runner = process.env.PAVO_RUNNER, path = ":memory:", create = false,
-    readOnly = !create && path !== ":memory:", timeoutMs = 30_000,
+    readOnly = !create && path !== ":memory:", timeoutMs = 30_000, maxGraphBytes,
   }: OpenOptions = {}): Promise<Session> {
     if (!runner || typeof runner !== "string") throw new TypeError("supply a trusted runner path");
     if (!path || typeof path !== "string" || !path.isWellFormed()) throw new TypeError("invalid path");
@@ -47,6 +49,14 @@ export class Session implements Transaction {
     if (typeof create !== "boolean" || typeof readOnly !== "boolean" ||
         (readOnly && create) || (path === ":memory:" && (create || readOnly))) {
       throw new TypeError("incompatible file options");
+    }
+    if (maxGraphBytes !== undefined) {
+      if (typeof maxGraphBytes !== "number") throw new TypeError("maxGraphBytes must be a number");
+      // The runner (which may differ in bitness) enforces its own lower ceiling.
+      if (!Number.isInteger(maxGraphBytes) || maxGraphBytes < 1 || maxGraphBytes > 2 ** 32) {
+        throw new RangeError("maxGraphBytes must be an integer between 1 and 4294967296");
+      }
+      if (path === ":memory:") throw new TypeError("maxGraphBytes requires a database file");
     }
     const existing = !create && path !== ":memory:";
     if (path !== ":memory:") {
@@ -58,7 +68,7 @@ export class Session implements Transaction {
     }
     const wire = new Wire(resolve(runner), timeoutMs);
     try {
-      await wire.rpc("open", { path, existing, readOnly });
+      await wire.rpc("open", { path, existing, readOnly, maxGraphBytes });
       return new Session(wire, readOnly);
     } catch (error) {
       await wire.abort();
@@ -164,7 +174,10 @@ export class Session implements Transaction {
       try {
         await this.#wire.rpc("commit");
       } catch (error) {
-        await this.#wire.abort();
+        // A rejected commit (e.g. exceeding maxGraphBytes) can still have a
+        // healthy runner. Release its file cleanly so read-only reopen works.
+        // A transport failure already retired the child inside rpc().
+        await this.#wire.close().catch(() => this.#wire.abort());
         if (error instanceof PavoError && !readOnly && !error.commitUnknown) {
           throw new PavoError(error.stage, error.message + " Check persisted data before retrying.", true);
         }

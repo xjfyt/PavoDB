@@ -4,7 +4,7 @@
 mod cache;
 
 use cache::Cache;
-use pavodb::{Database, Error, Output, Params, Prepared, Result, Session};
+use pavodb::{Database, Error, Output, Params, Prepared, Result, Session, StoreOptions};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +33,7 @@ enum Command {
     Open {
         path: String,
         cache_queries: Option<bool>,
+        max_graph_bytes: Option<u64>,
         #[serde(default)]
         existing: bool,
         #[serde(default)]
@@ -147,21 +148,31 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(path: String, existing: bool, read_only: bool, cache_queries: bool) -> Result<Self> {
+    fn open(
+        path: String,
+        existing: bool,
+        read_only: bool,
+        cache_queries: bool,
+        max_graph_bytes: Option<u64>,
+    ) -> Result<Self> {
         if path.is_empty() {
             return Err(protocol("empty database path"));
         }
-        if (existing || read_only) && path == ":memory:" {
+        if (existing || read_only || max_graph_bytes.is_some()) && path == ":memory:" {
             return Err(Error::new("storage", "existing regular file required"));
         }
+        let options = max_graph_bytes
+            .map(StoreOptions::new)
+            .transpose()?
+            .unwrap_or_default();
         let database = if read_only {
-            Database::open_read_only(&path)?
+            Database::open_read_only_with_options(&path, options)?
         } else if existing {
-            Database::open_existing(&path)?
+            Database::open_existing_with_options(&path, options)?
         } else if path == ":memory:" {
             Database::memory()
         } else {
-            Database::open(path)?
+            Database::open_with_options(path, options)?
         };
         Ok(Self {
             session: database.session(),
@@ -356,12 +367,18 @@ impl Runner {
             Command::Open {
                 path,
                 cache_queries,
+                max_graph_bytes,
                 existing,
                 missing_parameters_as_null,
                 read_only,
             } if self.connection.is_none() => {
-                let mut conn =
-                    Connection::open(path, existing, read_only, cache_queries.unwrap_or(true))?;
+                let mut conn = Connection::open(
+                    path,
+                    existing,
+                    read_only,
+                    cache_queries.unwrap_or(true),
+                    max_graph_bytes,
+                )?;
                 conn.session
                     .set_missing_parameters_as_null(missing_parameters_as_null)?;
                 self.connection = Some(conn);
