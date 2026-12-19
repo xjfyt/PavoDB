@@ -1,6 +1,7 @@
 //! Validate against the same catalog snapshot and parameter set used for execution.
 //! No data is read or written by this pass.
 
+mod aggregate;
 mod expr;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,8 +45,8 @@ pub fn bind(stmt: &Statement, graph: &Graph, params: &Params) -> Result<()> {
 }
 
 /// Expand wildcards from the bound scope even if no rows reach the projection.
-/// Annotate updates with in-scope entity and path names. Other statements
-/// reuse the parsed syntax without copying it.
+/// Annotate updates with in-scope entity and path names. Split compound
+/// aggregates before binding. Other statements reuse the parsed syntax.
 pub fn plan<'a>(
     stmt: &'a Statement,
     graph: &Graph,
@@ -229,6 +230,28 @@ impl Binder<'_> {
     }
 
     fn query(
+        &self,
+        clauses: &[Clause],
+        expanded: &mut std::borrow::Cow<Statement>,
+    ) -> Result<Scope> {
+        use std::borrow::Cow;
+        let Some(lowered) = aggregate::lower(clauses)? else {
+            return self.bind_query(clauses, expanded);
+        };
+        let statement = Statement::Query(lowered);
+        let Statement::Query(clauses) = &statement else {
+            unreachable!()
+        };
+        let mut bound = Cow::Borrowed(&statement);
+        let scope = self.bind_query(clauses, &mut bound)?;
+        *expanded = Cow::Owned(match bound {
+            Cow::Borrowed(_) => statement,
+            Cow::Owned(plan) => plan,
+        });
+        Ok(scope)
+    }
+
+    fn bind_query(
         &self,
         clauses: &[Clause],
         expanded: &mut std::borrow::Cow<Statement>,

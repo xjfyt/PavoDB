@@ -414,9 +414,9 @@ impl Binder<'_> {
         let [arg] = args else {
             return Err(invalid(format!("expected one argument for {name}")));
         };
-        let aggregate = matches!(name, "count" | "sum" | "min" | "max" | "avg" | "collect");
+        let aggregate = super::aggregate::function(name);
         if aggregate && !allow_aggregate {
-            return Err(invalid("aggregate must be a top-level projection"));
+            return Err(invalid("aggregate is not allowed in this expression"));
         }
         if name == "count" && matches!(arg, Expr::Star) {
             return Ok(Kind::Int);

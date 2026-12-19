@@ -40,6 +40,22 @@ SUBQUERIES = [
 ]
 
 
+AGGREGATES = [
+    ("empty-count", "UNWIND [] AS x RETURN count(x)>0 AS k", [[False]]),
+    ("null-average", "UNWIND [null,null] AS x RETURN avg(x)-1 AS k", [[None]]),
+    ("null-or-empty", "UNWIND [] AS x RETURN size(collect(DISTINCT x)) AS k", [[0]]),
+    ("ordinal-sum", "UNWIND [3,1,null,3] AS x RETURN sum(DISTINCT x)+count(x) AS k", [[7]]),
+    ("group-keys", "UNWIND [1,1,2] AS x WITH x AS key, x+count(*) AS n, x+sum(x) AS total "
+                   "RETURN [key,n,total] AS k", [[[1,3,3]], [[2,3,4]]]),
+    ("ordered-aggregate", "UNWIND [1,1,2] AS x WITH x, count(*) AS n "
+                          "ORDER BY count(*)+1 DESC LIMIT 1 RETURN x AS k", [[1]]),
+    ("iterated-collect", "UNWIND [1,1,2,null] AS x RETURN size([y IN collect(x) "
+                         "WHERE y>1]) AS k", [[1]]),
+    ("quantified-collect", "UNWIND [1,2] AS x RETURN all(ok IN collect(x>0) WHERE ok) AS k",
+                           [[True]]),
+]
+
+
 DISTINCT = [
     ("count-distinct", "UNWIND [3,null,1,3,null] AS n RETURN count(DISTINCT n) AS k", [[2]]),
     ("count-empty", "UNWIND [] AS n RETURN count(DISTINCT n) AS k", [[0]]),
