@@ -1,5 +1,8 @@
 # 独立语义验证
 
+> **维护提示** — 固定语料版本、引擎、断言或分母变更时同步检查原始报告
+> **最后验证** — 2026-12-20
+
 ## 一、RDF 1.1
 
 在仓库根目录构建 `cargo build --release --locked -p pavodb-knowledge`。单独准备 Python 3.11、`rdflib==7.2.1` 和 [W3C RDF Tests](https://github.com/w3c/rdf-tests/tree/ab6f47a1c81b1259d579233ec8be4afd35842e33) 的干净工作树，关闭换行转换并固定到该提交。套件只读本地文件，报告路径必须不存在。Windows 为程序加 `.exe`。

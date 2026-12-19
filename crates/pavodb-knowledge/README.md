@@ -1,5 +1,8 @@
 # 本地知识账本
 
+> **维护提示** — 变更请求和授权合同后复核示例、备份与负例
+> **最后验证** — 2026-12-20
+
 在仓库根目录运行 `cargo build -p pavodb-knowledge --locked --release`。将**一个** UTF-8 JSON 对象送入 `target/release/pavo-knowledge` 的标准输入，Windows 加 `.exe`。成功时退出 0 并返回 `{"ok":true,"result":...}`。错误退出非零，返回 `ok=false`、`stage`、`message`。命令行不接收其他参数。请求最多 8 MiB，每个进程共用一次默认计算预算。
 
 本工具面向可信的本机数据所有者，允许选择文件、身份、授权与变更流。禁止直接向其他用户转发请求。普通读者通过应用提供的已鉴权查询使用指定视图。详情见[账本](../../docs/04-modules/08-knowledge-journal.md)和[交换](../../docs/04-modules/09-rdf-skos.md)。
@@ -21,6 +24,7 @@
 
 | 操作 | 其他输入和结果 |
 |---|---|
+| `validate` | 独立 Turtle 字符串 `shapes` 和 `data`，可选 `shapeBase`、`dataBase`。查看[形状校验](../../docs/04-modules/11-validation.md)的 `conforms` 与逐项报告 |
 | `parse` | `format`、`text`、可选 `base`。离线校验并返回 N-Quads 和唯一陈述数 |
 | `create`、`head` | 新建指定 `stream`，或只读核对 `start` 与 `head` 游标 |
 | `import` | 如上。整份修订导入，不传授权时沿用已有策略，新源默认私有 |

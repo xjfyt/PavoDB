@@ -15,6 +15,12 @@ use std::process::ExitCode;
     deny_unknown_fields
 )]
 enum Request {
+    Validate {
+        shapes: String,
+        data: String,
+        shape_base: Option<String>,
+        data_base: Option<String>,
+    },
     Parse {
         format: Format,
         text: String,
@@ -82,6 +88,18 @@ fn execute(req: Request, b: &Budget) -> Result<Value> {
     let read = |p: PathBuf| Knowledge::open_read_only(p, b);
     let write = |p: PathBuf| Knowledge::open_existing(p, b);
     Ok(match req {
+        Request::Validate {
+            shapes,
+            data,
+            shape_base,
+            data_base,
+        } => {
+            let s =
+                Document::parse_rdf(Format::Turtle, shapes.as_bytes(), shape_base.as_deref(), b)?;
+            let d = Document::parse_rdf(Format::Turtle, data.as_bytes(), data_base.as_deref(), b)?;
+            let checks = Shapes::compile(s.assertions.iter().map(|a| &a.fact), b)?;
+            json!(checks.validate(d.assertions.iter().map(|a| &a.fact), b)?)
+        }
         Request::Parse { format, text, base } => {
             let doc = Document::parse_rdf(format, text.as_bytes(), base.as_deref(), b)?;
             let mut out = String::new();

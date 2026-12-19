@@ -8,12 +8,14 @@ mod ledger;
 mod model;
 mod rdf;
 mod skos;
+mod validation;
 pub use inference::{Cause, Conclusion, Inference, Proof, Rule, RuleSet};
 pub use ledger::{Checkpoint, Commit, Knowledge, Receipt};
 pub use model::*;
 pub use pavodb::{Budget, Error, Result};
 pub use rdf::{ExportReport, Format, RdfExport};
 pub use skos::{Concept, LabelConflict, Vocabulary};
+pub use validation::{PropertyPath, Shapes, ValidationReport, Violation};
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::new("knowledge", reason)
