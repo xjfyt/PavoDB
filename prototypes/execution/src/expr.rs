@@ -41,6 +41,12 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
         },
         (String(x), String(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
+        (Object(x), Object(y)) if rank(a) == rank(b) => x
+            .iter()
+            .zip(y)
+            .map(|((kx, vx), (ky, vy))| kx.cmp(ky).then_with(|| compare(vx, vy)))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
         (Array(x), Array(y)) => x
             .iter()
             .zip(y)
@@ -252,6 +258,7 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
     })
 }
 mod containers;
+mod grouping;
 mod scalars;
 mod subquery;
 pub(super) use scalars::range_prefix;
@@ -397,7 +404,7 @@ fn scoped<'a>(
         Expr::Quantified(q) => quantified(q, row, params, budget)?,
         Expr::Subquery(q) => subquery::evaluate(q, row, params, budget)?,
         Expr::Comprehension(c) => containers::comprehension(c, row, params, budget)?,
-        Expr::Star => return Err(invalid()),
+        Expr::Star | Expr::Distinct(_) => return Err(invalid()),
         Expr::Unary(op, e) => {
             let v = scoped(e, row, params, budget)?;
             match op.as_str() {
@@ -505,6 +512,10 @@ fn reduce(
     if name == "count" && matches!(arg, Expr::Star) {
         return Ok(json!(rows.len()));
     }
+    let (arg, mut seen) = match arg {
+        Expr::Distinct(inner) => (inner.as_ref(), Some(BTreeSet::new())),
+        _ => (arg, None),
+    };
     let mut n = 0usize;
     let mut items = Vec::new();
     let mut out = if matches!(name, "sum" | "avg") {
@@ -518,10 +529,18 @@ fn reduce(
         if v.is_null() {
             continue;
         }
+        let v = if let Some(seen) = &mut seen {
+            let Some(v) = grouping::unique(seen, v, budget)? else {
+                continue;
+            };
+            v
+        } else {
+            v
+        };
         n += 1;
         match name {
             "collect" => {
-                budget.charge(v.to_string().len())?;
+                budget.charge(super::value_cost(&v))?;
                 items.push(v)
             }
             "sum" | "avg" => out = binary(out, "+", v)?,
@@ -580,12 +599,15 @@ pub(super) fn project_on(
     let mut window = order::Window::new(proj, &columns, params);
     let needs_scope = proj.filter.is_some() || window.needs_scope();
     let consume_var = !needs_scope && items.len() == 1;
-    let mut emit = |mut scope: Row, group: &[Row]| -> Result<()> {
+    let mut emit = |mut scope: Row, group: &[Row], grouped: Vec<Value>| -> Result<()> {
         budget.tick(1)?;
+        let mut grouped = grouped.into_iter();
         let mut vals = Vec::with_capacity(items.len());
         for ((expr, _), reduction) in items.iter().zip(&reductions) {
             let v = if let Some((name, arg)) = reduction {
                 reduce(name, arg, group, params, budget, graph)?
+            } else if has_agg {
+                grouped.next().ok_or_else(invalid)?
             } else if consume_var && let Expr::Var(k) = expr {
                 scope.remove(k).ok_or_else(invalid)?
             } else {
@@ -606,11 +628,10 @@ pub(super) fn project_on(
             scope.extend(columns.iter().cloned().zip(vals.iter().cloned()));
         }
         if proj.distinct {
-            // Keep the same serialized key, without cloning nested values.
             let key = Value::Array(vals);
-            if !seen.insert(key.to_string()) {
+            let Some(key) = grouping::unique(&mut seen, key, budget)? else {
                 return Ok(());
-            }
+            };
             let Value::Array(unique) = key else {
                 unreachable!("constructed an array");
             };
@@ -631,27 +652,29 @@ pub(super) fn project_on(
             } else {
                 Row::new()
             };
-            emit(scope, &rows)?;
+            emit(scope, &rows, Vec::new())?;
         } else {
-            let mut groups = BTreeMap::<String, Vec<Row>>::new();
+            let mut groups = BTreeMap::new();
             for row in rows {
                 budget.tick(1)?;
                 let key = keys
                     .iter()
                     .map(|e| evaluate(e, &row, params, budget, graph))
                     .collect::<Result<Vec<_>>>()?;
-                groups
-                    .entry(Value::Array(key).to_string())
-                    .or_default()
-                    .push(row);
+                grouping::append(&mut groups, key, row, budget)?;
             }
-            for group in groups.into_values() {
-                emit(group.first().cloned().unwrap_or_default(), &group)?;
+            for (key, group) in groups {
+                let scope = if needs_scope {
+                    group.first().cloned().unwrap_or_default()
+                } else {
+                    Row::new()
+                };
+                emit(scope, &group, key.into_values()?)?;
             }
         }
     } else {
         for row in rows {
-            emit(row, &[])?;
+            emit(row, &[], Vec::new())?;
         }
     }
     let rows = window.finish(proj, params, budget)?;

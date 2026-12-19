@@ -173,6 +173,8 @@ pub enum Expr {
     Quantified(Box<QuantifierExpr>),
     Comprehension(Box<ComprehensionExpr>),
     Subquery(Box<ReadSubquery>),
+    /// Only valid as the single argument of an aggregate call.
+    Distinct(Box<Expr>),
 }
 
 /// A read-only pattern, with no representation for procedures or writes.

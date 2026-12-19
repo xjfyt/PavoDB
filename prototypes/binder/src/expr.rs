@@ -201,6 +201,7 @@ impl Binder<'_> {
             }
             Expr::Param(key) => Kind::value(self.parameter(key)?),
             Expr::Star => Err(invalid("* requires a projection or count(*)")),
+            Expr::Distinct(_) => Err(invalid("DISTINCT requires an aggregate argument")),
             Expr::List(values) => Ok(self.list_item(scope, values)?.entity_list()),
             Expr::Map(fields) => {
                 #[cfg(feature = "temporal")]
@@ -413,12 +414,17 @@ impl Binder<'_> {
         let [arg] = args else {
             return Err(invalid(format!("expected one argument for {name}")));
         };
-        if matches!(name, "count" | "sum" | "min" | "max" | "avg" | "collect") && !allow_aggregate {
+        let aggregate = matches!(name, "count" | "sum" | "min" | "max" | "avg" | "collect");
+        if aggregate && !allow_aggregate {
             return Err(invalid("aggregate must be a top-level projection"));
         }
         if name == "count" && matches!(arg, Expr::Star) {
             return Ok(Kind::Int);
         }
+        let arg = match arg {
+            Expr::Distinct(inner) if aggregate => inner.as_ref(),
+            _ => arg,
+        };
         let ty = self.infer(scope, arg, false)?;
         #[cfg(feature = "temporal")]
         if let Some(kind) = TemporalKind::from_name(name) {

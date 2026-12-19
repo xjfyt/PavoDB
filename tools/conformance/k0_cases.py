@@ -40,6 +40,17 @@ SUBQUERIES = [
 ]
 
 
+DISTINCT = [
+    ("count-distinct", "UNWIND [3,null,1,3,null] AS n RETURN count(DISTINCT n) AS k", [[2]]),
+    ("count-empty", "UNWIND [] AS n RETURN count(DISTINCT n) AS k", [[0]]),
+    ("sum-distinct", "UNWIND [2,null,2,4,3] AS n RETURN sum(DISTINCT n) AS k", [[9]]),
+    ("average-distinct", "UNWIND [2,2,4,3] AS n RETURN avg(DISTINCT n) AS k", [[3.0]]),
+    ("distinct-numbers", "UNWIND [1,1.0,2] AS n RETURN count(DISTINCT n) AS k", [[2]]),
+    ("distinct-lists", "UNWIND [[1,null],[1.0,null],[2]] AS n "
+                       "RETURN count(DISTINCT n) AS k", [[2]]),
+]
+
+
 RANGES = [
     ("range-page", "UNWIND range(1,5000) AS n WITH n LIMIT 5 RETURN sum(n) AS k", [[15]]),
     ("range-skip", "UNWIND range(20,0,-2) AS n RETURN n AS k SKIP 2 LIMIT 2", [[16], [14]]),

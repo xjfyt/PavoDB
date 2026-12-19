@@ -299,6 +299,15 @@ impl Parser<'_> {
             })));
         }
         if self.take("(") {
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "count" | "sum" | "avg" | "min" | "max" | "collect"
+            ) && self.take("DISTINCT")
+            {
+                let arg = self.binary(1, depth)?;
+                self.expect(")")?;
+                return Ok(Expr::Call(name, vec![Expr::Distinct(Box::new(arg))]));
+            }
             let kind = match name.to_ascii_lowercase().as_str() {
                 "all" => Some(Quantifier::All),
                 "any" => Some(Quantifier::Any),

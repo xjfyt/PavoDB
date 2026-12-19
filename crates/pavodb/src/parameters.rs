@@ -19,7 +19,7 @@ fn missing(expr: &Expr, params: &Params) -> bool {
                     .chain(&slice.end)
                     .any(|bound| missing(bound, params))
         }
-        Expr::Unary(_, child) => missing(child, params),
+        Expr::Unary(_, child) | Expr::Distinct(child) => missing(child, params),
         Expr::Quantified(q) => missing(&q.input, params) || missing(&q.predicate, params),
         Expr::Subquery(q) => {
             let absent = |(_, expr): &(String, Expr)| missing(expr, params);
