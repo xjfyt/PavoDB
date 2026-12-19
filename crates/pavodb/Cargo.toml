@@ -18,6 +18,7 @@ pavodb-analytics = { path = "../pavodb-analytics", optional = true }
 [features]
 default = ["analytics"]
 analytics = ["dep:pavodb-analytics"]
+temporal = ["pavodb-binder/temporal", "pavodb-execution/temporal"]
 
 [[example]]
 name = "indexed_search"

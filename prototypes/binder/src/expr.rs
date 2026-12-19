@@ -1,5 +1,7 @@
 use super::{Binder, Scope, invalid};
 use pavodb_contracts::{Expr, Result, Schema, Value};
+#[cfg(feature = "temporal")]
+use pavodb_contracts::{TEMPORAL_TAG, TemporalKind};
 
 /// Dynamic values are checked by the executor or the graph mutation boundary.
 /// Null represents a known null, not a missing parameter or identifier.
@@ -12,6 +14,8 @@ pub(super) enum Kind {
     Bool,
     String,
     Map,
+    #[cfg(feature = "temporal")]
+    Temporal(TemporalKind),
     // One level of entity provenance, never inferred from a JSON value.
     List(Option<Box<Kind>>),
     Node(Option<String>),
@@ -61,6 +65,13 @@ impl Kind {
             Value::Number(_) => return Err(invalid("integer outside INT64 range")),
             Value::String(_) => Self::String,
             Value::Array(_) => Self::List(None),
+            #[cfg(feature = "temporal")]
+            Value::Object(map) if map.contains_key(TEMPORAL_TAG) => Self::Temporal(
+                map[TEMPORAL_TAG]
+                    .as_str()
+                    .and_then(TemporalKind::from_name)
+                    .ok_or_else(|| invalid("invalid temporal kind"))?,
+            ),
             Value::Object(_) => Self::Map,
         })
     }
@@ -152,6 +163,8 @@ impl Binder<'_> {
         match expr {
             Expr::Var(name) => variable(name),
             Expr::Property(name, key) => match variable(name)? {
+                #[cfg(feature = "temporal")]
+                Kind::Temporal(_) => Ok(Kind::Dynamic),
                 Kind::Node(Some(label)) | Kind::Edge(Some(label)) => {
                     Kind::field(self.table(&label)?, key)
                 }
@@ -160,11 +173,19 @@ impl Binder<'_> {
                 }
                 _ => Err(invalid(format!("cannot read a property from {name}"))),
             },
-            Expr::Literal(value) => Kind::value(value),
+            Expr::Literal(value) => {
+                #[cfg(feature = "temporal")]
+                super::external(value, 0)?;
+                Kind::value(value)
+            }
             Expr::Param(key) => Kind::value(self.parameter(key)?),
             Expr::Star => Err(invalid("* requires a projection or count(*)")),
             Expr::List(values) => Ok(self.list_item(scope, values)?.entity_list()),
             Expr::Map(fields) => {
+                #[cfg(feature = "temporal")]
+                if fields.iter().any(|(key, _)| key == TEMPORAL_TAG) {
+                    return Err(invalid("reserved temporal marker in map"));
+                }
                 for (_, value) in fields {
                     self.infer(scope, value, false)?;
                 }
@@ -174,6 +195,11 @@ impl Binder<'_> {
                 let input = self.infer(scope, expr, false)?;
                 let key = self.infer(scope, key, false)?;
                 match input {
+                    #[cfg(feature = "temporal")]
+                    Kind::Temporal(_) => {
+                        key.expect(&Kind::String, "temporal component")?;
+                        Ok(Kind::Dynamic)
+                    }
                     Kind::List(_) => {
                         key.expect(&Kind::Int, "list index")?;
                         Ok(input.element())
@@ -320,6 +346,13 @@ impl Binder<'_> {
             return Ok(Kind::Int);
         }
         let ty = self.infer(scope, arg, false)?;
+        #[cfg(feature = "temporal")]
+        if let Some(kind) = TemporalKind::from_name(name) {
+            if !matches!(ty, String | Temporal(_) | Null | Dynamic) {
+                return Err(invalid("expected ISO text or a temporal value"));
+            }
+            return Ok(Temporal(kind));
+        }
         let entity = matches!(
             ty,
             Kind::Node(_) | Kind::Edge(_) | Kind::Null | Kind::Dynamic

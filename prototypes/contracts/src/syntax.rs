@@ -1,5 +1,40 @@
 use super::Value;
 use serde::{Deserialize, Serialize};
+/// Reserved object key in queries built with temporal scalar support.
+pub const TEMPORAL_TAG: &str = "_pavoTemporal";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TemporalKind {
+    Date,
+    LocalTime,
+    Time,
+    LocalDateTime,
+    DateTime,
+}
+
+impl TemporalKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "date" => Self::Date,
+            "localtime" => Self::LocalTime,
+            "time" => Self::Time,
+            "localdatetime" => Self::LocalDateTime,
+            "datetime" => Self::DateTime,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::LocalTime => "localtime",
+            Self::Time => "time",
+            Self::LocalDateTime => "localdatetime",
+            Self::DateTime => "datetime",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {

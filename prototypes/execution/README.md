@@ -51,6 +51,8 @@ MATCH (p:Paper {id:1}) REMOVE p.title RETURN p.id, p.title;
 
 ## 四、标量函数与数据清洗
 
+默认构建不启用时态类型。按需启用 `pavodb/temporal` 或 `pavodb-runner/temporal` 后，可使用[时态值与 JSON 回导](TEMPORAL.md)。
+
 [列表量词](tests/quantifiers.rs)逐元素检查谓词，共享查询的取消和工作预算。空列表上 `all` 与 `none` 返回真，`any` 与 `single` 返回假。输入为 NULL 时四者均返回 NULL。遇到足以决定结果的值就停止，例如 `single` 在第二个真值处返回假。无法确定结果且有未知项时返回 NULL。输入表达式本身仍须先求值。
 
 ```cypher

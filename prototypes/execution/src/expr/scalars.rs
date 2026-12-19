@@ -154,6 +154,18 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
             budget.tick(s.len().div_ceil(64))?;
         }
     }
+    #[cfg(feature = "temporal")]
+    if let [arg] = args.as_slice() {
+        if let Some(kind) = TemporalKind::from_name(name) {
+            return super::temporal::construct(kind, arg, budget);
+        }
+        if super::temporal::tag(arg).is_some() {
+            if name == "tostring" {
+                return Ok(arg["iso"].clone());
+            }
+            return Err(invalid());
+        }
+    }
     match (name, args.as_slice()) {
         ("range", [a, b]) => return range(int(a)?, int(b)?, 1, budget),
         ("range", [a, b, step]) => return range(int(a)?, int(b)?, int(step)?, budget),

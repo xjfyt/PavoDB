@@ -10,5 +10,8 @@ publish.workspace = true
 [dependencies]
 pavodb-contracts = { path = "../contracts" }
 
+[features]
+temporal = []
+
 [dev-dependencies]
 pavodb-language = { path = "../language" }

@@ -16,14 +16,20 @@ fn integer(x: Option<i64>) -> Result<Value> {
 pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
     use Value::*;
     let rank = |v: &Value| match v {
+        #[cfg(feature = "temporal")]
+        Object(_) if temporal::tag(v).is_some() => 1,
         Object(_) => 0,
-        Array(_) => 1,
-        String(_) => 2,
-        Bool(_) => 3,
-        Number(_) => 4,
-        Null => 5,
+        Array(_) => 2,
+        String(_) => 3,
+        Bool(_) => 4,
+        Number(_) => 5,
+        Null => 6,
     };
     match (a, b) {
+        #[cfg(feature = "temporal")]
+        (Object(_), Object(_)) if temporal::tag(a).is_some() && temporal::tag(b).is_some() => {
+            temporal::compare(a, b).unwrap_or_else(|_| a.to_string().cmp(&b.to_string()))
+        }
         (Number(x), Number(y)) => match (x.as_i64(), y.as_i64()) {
             (Some(i), Some(j)) => i.cmp(&j),
             (Some(i), None) => int_float(i, y.as_f64().unwrap()),
@@ -115,6 +121,12 @@ fn equal(a: &Value, b: &Value, budget: &Budget) -> Result<Option<bool>> {
 fn range_order(a: &Value, b: &Value, budget: &Budget) -> Result<Option<Ordering>> {
     use Value::*;
     match (a, b) {
+        #[cfg(feature = "temporal")]
+        (Object(_), Object(_))
+            if temporal::tag(a).is_some() && temporal::tag(a) == temporal::tag(b) =>
+        {
+            temporal::compare(a, b).map(Some)
+        }
         (Number(_), Number(_)) | (String(_), String(_)) | (Bool(_), Bool(_)) => {
             Ok(Some(compare(a, b)))
         }
@@ -223,6 +235,8 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
 }
 mod containers;
 mod scalars;
+#[cfg(feature = "temporal")]
+mod temporal;
 
 pub fn eval(expr: &Expr, row: &Row, params: &Params) -> Result<Value> {
     eval_with_budget(expr, row, params, &Budget::default())
@@ -312,6 +326,11 @@ fn scoped<'a>(
         Expr::Var(k) => return Ok(Cow::Borrowed(row.get(k).ok_or_else(invalid)?)),
         Expr::Property(var, key) => {
             let value = row.get(var).ok_or_else(invalid)?;
+            #[cfg(feature = "temporal")]
+            if temporal::tag(value).is_some() {
+                budget.tick(1)?;
+                return temporal::component(value, key).map(Cow::Owned);
+            }
             if !value.is_null() && !value.is_object() {
                 return Err(invalid());
             }

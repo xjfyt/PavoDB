@@ -19,6 +19,23 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new("bind", message)
 }
 
+// Inputs are ordinary JSON. Internal temporal tags must always be produced
+// by a checked constructor, even inside lists or nested maps.
+#[cfg(feature = "temporal")]
+fn external(value: &Value, depth: usize) -> Result<()> {
+    if depth > 128 {
+        return Err(invalid("input value exceeds maximum depth"));
+    }
+    match value {
+        Value::Object(map) if map.contains_key(TEMPORAL_TAG) => {
+            Err(invalid("reserved temporal marker in external value"))
+        }
+        Value::Object(map) => map.values().try_for_each(|v| external(v, depth + 1)),
+        Value::Array(items) => items.iter().try_for_each(|v| external(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
 /// Validate the entire statement even if a preceding operator may produce no rows.
 pub fn bind(stmt: &Statement, graph: &Graph, params: &Params) -> Result<()> {
     plan(stmt, graph, params).map(drop)
@@ -33,6 +50,8 @@ pub fn plan<'a>(
     params: &Params,
 ) -> Result<std::borrow::Cow<'a, Statement>> {
     use std::borrow::Cow;
+    #[cfg(feature = "temporal")]
+    params.values().try_for_each(|v| external(v, 0))?;
     let binder = Binder { graph, params };
     let mut expanded = Cow::Borrowed(stmt);
     match stmt {
@@ -82,6 +101,7 @@ impl UnionTypes {
         }
         if matches!(slot, Kind::Null | Kind::Dynamic) {
             *slot = ty;
+            return Ok(());
         } else if std::mem::discriminant(slot) != std::mem::discriminant(&ty) {
             return Err(Error::new(
                 stage,
@@ -90,6 +110,12 @@ impl UnionTypes {
                     index + 1
                 ),
             ));
+        }
+        #[cfg(feature = "temporal")]
+        if let (Kind::Temporal(a), Kind::Temporal(b)) = (&*slot, &ty)
+            && a != b
+        {
+            return Err(Error::new(stage, "incompatible temporal types in UNION"));
         }
         Ok(())
     }
@@ -103,6 +129,8 @@ pub fn union_plans<'a>(
     params: &Params,
     budget: &Budget,
 ) -> Result<(Vec<std::borrow::Cow<'a, Statement>>, UnionTypes)> {
+    #[cfg(feature = "temporal")]
+    params.values().try_for_each(|v| external(v, 0))?;
     let binder = Binder { graph, params };
     let mut types = Vec::new();
     let mut plans = Vec::new();

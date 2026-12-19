@@ -1,0 +1,43 @@
+# 时态查询值和跨语言回导
+
+> **对应代码** — [时态求值](src/expr/temporal.rs) · [输入与规范化](src/expr/temporal/iso.rs) · [会话回归](../../crates/pavodb/tests/temporal.rs)
+> **维护提示** — 更改时区数据、类型标记、精度、输入格式或存储能力时同步复核
+> **最后验证** — 2026-12-20
+
+## 一、显式启用
+
+本能力限查询值，不增加持久化字段类型。默认构建不含时态依赖。通过应用包或运行器启用同名 `temporal` 特性，绑定和执行一起生效。只启用底层内部 crate 不能作为应用接入方式。
+
+```bash
+cargo test --locked -p pavodb --test temporal
+cargo test --locked -p pavodb --no-default-features --features temporal --test temporal
+cargo build --locked -p pavodb-runner --features temporal
+```
+
+锁定 [Jiff 1.1.1](https://docs.rs/jiff/1.1.1/jiff/) 的 `std` 和 `tzdb-bundle-always`，显式使用内置时区库。当前 `jiff-core` 为 1.1.1，`jiff-tzdb` 为 1.0.0，内置 IANA 数据版本 2026f。三个包的最低 Rust 版本均为 1.85，许可证均允许选 MIT。更换时区数据后需重验历史偏移和未来夏令时。语法范围参照[时态函数](https://neo4j.com/docs/cypher-manual/current/functions/temporal/)及[固定 M23 语料](../../tools/conformance/TCK.md)，不承诺完整方言互通。
+
+## 二、类型和边界
+
+支持 `date`、`localtime`、`time`、`localdatetime`、`datetime` 的显式构造。NULL 输入返回 NULL。不读取当前时钟。日历为公历，年份 0000 至 9999，支持年月日、周历和年内序号。省略月、日时从对应时段首日开始。时刻精确到纳秒，超过九位小数或闰秒拒绝。日期与时刻用大写 `T` 分隔，省略时刻视作午夜。
+
+- `date`、`localtime` 和 `localdatetime` 不接受带时区的字符串。通过 `date(d)` 或 `localtime(d)` 从显式时态值抽取当地成分。
+- `time` 和 `datetime` 省略时区时取 UTC，显式偏移范围为 ±18 小时。仅 `datetime` 接受方括号内的 IANA 名称。夏令时缺口直接拒绝。重叠时间必须加偏移，偏移与时区规则冲突时也拒绝。
+- 同类型带偏移的值先按对应时刻比较，再按偏移和区域名区分。无偏移的值按当地时间比较。与普通字符串不等，跨类型范围比较为 NULL。
+
+```cypher
+WITH datetime('2024-11-03T01:30-04:00[America/New_York]') AS a,
+     datetime('2024-11-03T01:30-05:00[America/New_York]') AS b
+RETURN a < b, b.epochSeconds - a.epochSeconds, a.timezone;
+```
+
+此例返回真、3600 和 `America/New_York`。可读日期的 `year`、`quarter`、`month`、`day`、`weekYear`、`week`、`weekDay`、`ordinalDay`、`dayOfQuarter`，时刻的 `hour`、`minute`、`second`、`millisecond`、`microsecond`、`nanosecond`，带偏移的 `timezone`、`offset`、`offsetSeconds`、`offsetMinutes`，以及 `datetime` 的 `epochSeconds`、`epochMillis`。未知或不适用字段报错。
+
+## 三、JSON 传输
+
+输出保留类型和规范 ISO 文本。未指定区域名时不从宿主补充。秒及小数为零时只显示时分，亚秒去除结尾零，零偏移显示 `Z`。
+
+```json
+{"_pavoTemporal":"datetime","iso":"2024-07-01T12:00:00.000000001+02:00[Europe/Stockholm]"}
+```
+
+回导端按已知类型选择固定构造器，以参数传入 `iso` 文本。例如 `RETURN datetime($iso)`。不要将类型名拼进查询或让客户端时间库先降到毫秒。启用特性后，参数和映射字面量中的 `_pavoTemporal` 均保留给执行器使用，直接传入上述对象会在绑定时拒绝。写入普通文本列前须显式使用 `toString`，另行保存类型。

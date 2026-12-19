@@ -15,6 +15,10 @@ pub(super) fn index<'a>(input: Cow<'a, Value>, key: &Value) -> Result<Cow<'a, Va
     if input.is_null() || key.is_null() {
         return Ok(Cow::Owned(Value::Null));
     }
+    #[cfg(feature = "temporal")]
+    if temporal::tag(&input).is_some() {
+        return temporal::component(&input, key.as_str().ok_or_else(invalid)?).map(Cow::Owned);
+    }
     let item = match input {
         Cow::Borrowed(Value::Array(list)) => usize::try_from(offset(key, list.len())?)
             .ok()
