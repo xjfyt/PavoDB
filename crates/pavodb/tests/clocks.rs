@@ -148,13 +148,42 @@ mod enabled {
         let disk = DiskQuery::open(&path)?;
         let q = "MATCH (v:V {id:datetime.transaction().epochMillis-timestamp()}) RETURN v.id";
         let stale = Budget::default().for_statement(Some(UNIX_EPOCH));
+        let empty = "MATCH (v:V) RETURN v.id LIMIT datetime.transaction().epochMillis-timestamp()";
+        assert_eq!(
+            disk.explain(empty, Params::new(), &stale)?.rows[0][0],
+            "Empty"
+        );
         assert_eq!(
             json!(disk.execute(q, Params::new(), &stale)?.rows),
             json!([[0]])
         );
+        let mut rows = Vec::new();
+        disk.execute_batches(q, Params::new(), &stale, 1, |page| {
+            rows.extend(page.rows);
+            Ok(())
+        })?;
+        assert_eq!(json!(rows), json!([[0]]));
+        let exhausted = Budget::new(1, 4096).for_statement(Some(UNIX_EPOCH));
+        disk.explain("MATCH (v:V) RETURN v.id", Params::new(), &exhausted)?;
+        assert_eq!(
+            disk.execute(q, Params::new(), &exhausted)
+                .unwrap_err()
+                .stage,
+            "budget"
+        );
         stale.cancel();
         assert_eq!(
             disk.execute(q, Params::new(), &stale).unwrap_err().stage,
+            "cancelled"
+        );
+        assert_eq!(
+            disk.explain(q, Params::new(), &stale).unwrap_err().stage,
+            "cancelled"
+        );
+        assert_eq!(
+            disk.execute_batches(q, Params::new(), &stale, 1, |_| unreachable!())
+                .unwrap_err()
+                .stage,
             "cancelled"
         );
         Ok(())

@@ -1,5 +1,5 @@
 use crate::{Budget, Error, Output, Params, RecordKind, RecordReader, Result, StoreOptions, Value};
-use pavodb_contracts::{Direction, Statement};
+use pavodb_contracts::Direction;
 use pavodb_execution::{StreamAccess, StreamMatch};
 use pavodb_language::Parsed;
 use std::borrow::Cow;
@@ -19,7 +19,15 @@ impl DiskQuery {
         Ok(Self(RecordReader::open_with_options(path, options)?))
     }
 
-    fn bind(&self, query: &str, params: &Params, budget: &Budget) -> Result<Statement> {
+    // Bind, compile and consume the plan within one statement. A reused
+    // caller budget shares counters and cancellation, never a stale clock.
+    fn with_plan<T>(
+        &self,
+        query: &str,
+        params: &Params,
+        budget: &Budget,
+        run: impl FnOnce(&StreamMatch<'_>, &Budget) -> Result<T>,
+    ) -> Result<T> {
         budget.check()?;
         #[cfg(feature = "temporal")]
         let budget = &budget.for_statement(None);
@@ -37,28 +45,29 @@ impl DiskQuery {
         if let Cow::Owned(expanded) = pavodb_binder::plan(&stmt, graph, params)? {
             stmt = expanded;
         }
-        Ok(stmt)
+        let plan = StreamMatch::compile(&mut stmt, graph, params, budget)?;
+        run(&plan, budget)
     }
 
     /// Show the physical disk plan for this snapshot without visiting entities.
     /// Estimates describe candidate reads, never an exact result cardinality.
     pub fn explain(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
-        let mut stmt = self.bind(query, &params, budget)?;
-        let plan = StreamMatch::compile(&mut stmt, self.0.catalogue(), &params, budget)?;
-        let access = plan.access(self.0.property_indexes());
-        let info = self.0.info();
-        plan.explain(access, self.0.has_indexes(), info.nodes, info.edges, budget)
+        self.with_plan(query, &params, budget, |plan, budget| {
+            let access = plan.access(self.0.property_indexes());
+            let info = self.0.info();
+            plan.explain(access, self.0.has_indexes(), info.nodes, info.edges, budget)
+        })
     }
 
     /// Run a single-node or rooted one/two-hop MATCH with projection or count. ORDER BY
     /// requires LIMIT. The budget charges all decoded records, including
     /// filtered and skipped inputs, as well as projected values.
     pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
-        let mut stmt = self.bind(query, &params, budget)?;
-        let plan = StreamMatch::compile(&mut stmt, self.0.catalogue(), &params, budget)?;
-        let output = plan.project(budget, || self.candidates(&plan, budget))?;
-        budget.check()?;
-        Ok(output)
+        self.with_plan(query, &params, budget, |plan, budget| {
+            let output = plan.project(budget, || self.candidates(plan, budget))?;
+            budget.check()?;
+            Ok(output)
+        })
     }
 
     /// Execute once against a fixed snapshot. Each callback receives at most
@@ -73,14 +82,14 @@ impl DiskQuery {
         batch_rows: usize,
         consume: impl FnMut(Output) -> Result<()>,
     ) -> Result<()> {
-        let mut stmt = self.bind(query, &params, budget)?;
-        let plan = StreamMatch::compile(&mut stmt, self.0.catalogue(), &params, budget)?;
-        plan.project_batches(
-            budget,
-            || self.candidates(&plan, budget),
-            batch_rows,
-            consume,
-        )
+        self.with_plan(query, &params, budget, |plan, budget| {
+            plan.project_batches(
+                budget,
+                || self.candidates(plan, budget),
+                batch_rows,
+                consume,
+            )
+        })
     }
 
     fn candidates<'a>(

@@ -8,6 +8,8 @@
 
 开发预览版 `pavodb::DiskQuery` 显式打开已关闭的 v2 文件。它持有只读句柄，复用同一快照的目录、绑定规则和记录校验。语句使用参数绑定，缺失参数报错。完成后释放句柄才能重新打开写者。
 
+启用 [`temporal`](../../prototypes/execution/TEMPORAL.md) 后，`explain`、`execute` 和 `execute_batches` 每次调用各自开始一条语句。该次调用的事务时刻与语句时刻一致，编译计划、分页求值和执行共用同一次采样。重复传入同一个预算会保留累计用量和取消状态，不继承上次调用的时刻。
+
 ```rust
 use pavodb::{Budget, Database, DiskQuery, Params, Result, json};
 use std::path::Path;
