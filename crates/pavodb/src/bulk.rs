@@ -75,14 +75,15 @@ impl Session {
         if self.failed {
             return Err(transaction("rollback required"));
         }
-        if let Some(tx) = &mut self.txn {
+        if let Some(tx) = self.txn.take() {
             // Keep the transaction uncommittable even if a decoder unwinds.
             self.failed = true;
             budget.check()?;
-            let Transaction::Write(writer) = tx else {
+            let Transaction::Write(mut writer) = tx else {
                 return Err(transaction("read-only transaction"));
             };
-            let ids = ingest(writer, nodes, edges, budget)?;
+            let ids = ingest(&mut writer, nodes, edges, budget)?;
+            self.txn = Some(Transaction::Write(writer));
             self.failed = false;
             Ok(ids)
         } else {

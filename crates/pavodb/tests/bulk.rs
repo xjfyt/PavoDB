@@ -212,7 +212,8 @@ fn work_and_materialization_limits_and_late_cancel_discard_writes() -> Result<()
 
 #[test]
 fn caught_decoder_panic_cannot_publish_partial_writes() -> Result<()> {
-    let mut s = Database::memory().session();
+    let db = Database::memory();
+    let mut s = db.session();
     schema(&mut s)?;
     s.begin(false)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -222,6 +223,7 @@ fn caught_decoder_panic_cannot_publish_partial_writes() -> Result<()> {
         s.bulk_insert(nodes, [], &Budget::default())
     }));
     assert!(result.is_err());
+    db.session().begin(false)?;
     assert!(s.commit().is_err());
     s.rollback()?;
     assert_eq!(rows(&mut s, NODES)?, json!([]));

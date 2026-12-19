@@ -151,7 +151,15 @@ impl Session {
         Ok(())
     }
     pub fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.failed || self.txn.is_some()
+    }
+    /// Discard an active transaction's resources immediately, leaving the session
+    /// unusable for execution until rollback. Useful when a host cannot encode
+    /// a result before commit. Idempotent, and a no-op outside transactions.
+    pub fn mark_rollback_only(&mut self) {
+        if self.txn.take().is_some() {
+            self.failed = true;
+        }
     }
     /// A read transaction pins a snapshot. A second writer fails immediately.
     pub fn begin(&mut self, read_only: bool) -> Result<()> {
@@ -179,16 +187,20 @@ impl Session {
         }
     }
     pub fn rollback(&mut self) -> Result<()> {
-        self.txn
-            .take()
-            .ok_or_else(|| transaction("no active transaction"))?;
+        if !self.in_transaction() {
+            return Err(transaction("no active transaction"));
+        }
+        self.txn = None;
         self.failed = false;
         Ok(())
     }
     pub fn execute(&mut self, query: &str, params: Params) -> Result<Output> {
+        if self.failed {
+            return Err(transaction("rollback required"));
+        }
         let stmt = self
             .prepare(query)
-            .inspect_err(|_| self.failed = self.in_transaction())?;
+            .inspect_err(|_| self.mark_rollback_only())?;
         self.run(&stmt, params)
     }
     pub fn run(&mut self, stmt: &Prepared, params: Params) -> Result<Output> {
@@ -211,8 +223,8 @@ impl Session {
             } else {
                 self.dispatch(&stmt.parsed, &params, budget)
             };
-        if result.is_err() && self.in_transaction() {
-            self.failed = true;
+        if result.is_err() {
+            self.mark_rollback_only();
         }
         result
     }

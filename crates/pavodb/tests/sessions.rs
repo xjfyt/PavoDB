@@ -96,3 +96,40 @@ fn wildcard_preserves_empty_columns_and_statement_can_be_reused() -> Result<()> 
     assert_eq!(json!(s.run(&plan, Params::new())?.rows), json!([[7]]));
     Ok(())
 }
+
+#[test]
+fn rollback_only_discards_writes_and_releases_the_writer_immediately() -> Result<()> {
+    let db = Database::memory();
+    let mut s = db.session();
+    let mut other = db.session();
+    run(&mut s, V)?;
+    s.mark_rollback_only();
+    assert!(!s.in_transaction());
+    for failure in [
+        "CREATE (:V {id:1})",
+        "RETURN (",
+        "MATCH (n:Missing) RETURN n",
+        "RETURN 1/0",
+    ] {
+        s.begin(false)?;
+        run(&mut s, "CREATE (:V {id:1})")?;
+        assert!(run(&mut s, failure).is_err());
+        s.mark_rollback_only();
+        assert!(s.in_transaction());
+        assert!(s.begin(false).is_err());
+        assert!(s.commit().is_err());
+        assert_eq!(run(&mut s, "RETURN (").unwrap_err().stage, "transaction");
+        other.begin(false)?;
+        assert!(run(&mut other, READ)?.rows.is_empty());
+        s.rollback()?;
+        assert!(s.begin(false).is_err());
+        other.commit()?;
+    }
+    s.begin(false)?;
+    run(&mut s, "CREATE (:V {id:2})")?;
+    s.mark_rollback_only();
+    run(&mut other, "CREATE (:V {id:3})")?;
+    s.rollback()?;
+    assert_eq!(json!(run(&mut s, READ)?.rows), json!([[3]]));
+    Ok(())
+}
