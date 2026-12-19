@@ -6,6 +6,8 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 mod compile;
 mod graph;
+mod incremental;
+pub use incremental::{CheckScope, ValidatedGraph};
 mod types;
 use graph::Graph;
 const SH: &str = "<http://www.w3.org/ns/shacl#";

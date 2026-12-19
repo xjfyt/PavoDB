@@ -104,3 +104,46 @@ fn unsupported_or_ambiguous_shapes_fail_closed() -> Result<()> {
     assert!(shape.validate([&f], &Budget::default()).is_err());
     Ok(())
 }
+
+#[test]
+fn unique_language_requires_the_true_lexical_term() -> Result<()> {
+    let invalid = r#":i :message "HI"@en, "Hi"@en ."#;
+    let shape = r#":s sh:targetNode :i ; sh:path :message ; sh:uniqueLang "1"^^xsd:boolean ."#;
+    assert!(run(shape, invalid)?.conforms);
+    assert!(!run(&shape.replace("\"1\"", "\"true\""), invalid)?.conforms);
+    Ok(())
+}
+
+#[test]
+fn every_insert_and_inverse_deletion_matches_the_complete_report() -> Result<()> {
+    let shapes = graph(
+        ":S sh:targetClass :P ; sh:property [ sh:path [ sh:inversePath :owner ] ; sh:minCount 1 ] . :T sh:targetSubjectsOf :owner ; sh:property [ sh:path :owner ; sh:class :P ; sh:maxCount 1 ] .",
+    )?;
+    let b = Budget::default();
+    let program = Shapes::compile(&shapes, &b)?;
+    let mut checked = program
+        .clone()
+        .baseline(graph(":a a :P . :b a :P .")?, &b)?;
+    assert_eq!(checked.report().results.len(), 2);
+    for (text, full) in [
+        (":a a :P . :b a :P . :t :owner :a .", false),
+        (":a a :P . :b a :P . :t :owner :a, :b .", false),
+        (":a a :P . :b a :P . :t :owner :b .", false),
+        (":a a :P . :b a :Child . :t :owner :b .", true),
+        (
+            ":a a :P . :b a :Child . :Child r:subClassOf :P . :t :owner :b .",
+            true,
+        ),
+        (":a a :P . :b a :Child . :Child r:subClassOf :P .", false),
+    ] {
+        let next = graph(text)?;
+        let complete = program.validate(&next, &b)?;
+        let old = checked.report().clone();
+        assert!(checked.refresh(next.clone(), &Budget::new(1, 1)).is_err());
+        assert_eq!(checked.report(), &old);
+        checked = checked.refresh(next, &b)?;
+        assert_eq!(checked.report(), &complete);
+        assert_eq!(checked.scope() == CheckScope::Full, full);
+    }
+    Ok(())
+}

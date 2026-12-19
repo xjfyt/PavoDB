@@ -131,7 +131,9 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     Test::Kind(kind.into())
                 }
                 "hasValue" => Test::Contains(external(v)?),
-                "uniqueLang" => Test::UniqueLang(types::boolean(v)?),
+                // W3C uniqueLang-002 requires the literal true, not its
+                // value-equivalent lexical variant "1"^^xsd:boolean.
+                "uniqueLang" => Test::UniqueLang(types::boolean(v)? && v.starts_with("\"true\"")),
                 "in" => Test::In(g.list(v, b)?),
                 "languageIn" => {
                     let mut tags = BTreeSet::new();

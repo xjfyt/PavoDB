@@ -15,7 +15,9 @@ pub use model::*;
 pub use pavodb::{Budget, Error, Result};
 pub use rdf::{ExportReport, Format, RdfExport};
 pub use skos::{Concept, LabelConflict, Vocabulary};
-pub use validation::{PropertyPath, Shapes, ValidationReport, Violation};
+pub use validation::{
+    CheckScope, PropertyPath, Shapes, ValidatedGraph, ValidationReport, Violation,
+};
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::new("knowledge", reason)
