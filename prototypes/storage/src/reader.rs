@@ -63,7 +63,7 @@ impl RecordReader {
         let db = disk::open_reader(path.as_ref())?;
         let tx = db.begin_read().map_err(storage)?;
         let mut reader = Self::from_records(&tx, options)?;
-        reader.indexes = index::open(&tx, reader.stamp())?;
+        reader.indexes = index::open(&tx, reader.stamp(), &reader.catalogue)?;
         reader._db = Some(db);
         Ok(reader)
     }

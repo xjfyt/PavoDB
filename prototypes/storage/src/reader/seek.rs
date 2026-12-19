@@ -8,6 +8,51 @@ use redb::{ReadOnlyTable, ReadableTable};
 type Neighbors<'a> = Box<dyn Iterator<Item = Result<(Value, Value)>> + 'a>;
 
 impl RecordReader {
+    /// (Node label, property, non-null row count, distinct value count).
+    /// Only active optional equality indexes are listed.
+    pub fn property_indexes(&self) -> impl Iterator<Item = (&str, &str, u64, u64)> {
+        self.indexes
+            .as_ref()
+            .and_then(|t| t.properties.as_ref())
+            .into_iter()
+            .flat_map(|p| p.statistics())
+    }
+
+    /// Exact, typed, non-null equality lookup on a configured property.
+    /// Yields validated nodes in identity order, excluding `after`. A missing
+    /// index is an error. Stop and discard partial results on the first error.
+    pub fn seek_property<'a>(
+        &'a self,
+        label: &'a str,
+        field: &'a str,
+        value: &'a Value,
+        after: u64,
+        budget: &'a Budget,
+    ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
+        budget.check()?;
+        let properties = self
+            .indexes
+            .as_ref()
+            .and_then(|t| t.properties.as_ref())
+            .ok_or_else(|| storage("no active property indexes"))?;
+        let mut ids = properties.seek(label, field, value, after, budget)?;
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let id = ids.next()?;
+            let row = (|| {
+                self.get(RecordKind::Node, id?, budget)?
+                    .filter(|n| n["_label"] == label && n[field] == *value)
+                    .ok_or_else(inconsistent)
+            })();
+            done = row.is_err();
+            Some(row)
+        })
+        .fuse())
+    }
+
     /// Match a node's typed primary key, as in Graph::lookup. A missing table
     /// or mismatched key type returns None. Older snapshots scan node records.
     pub fn get_by_primary_key(

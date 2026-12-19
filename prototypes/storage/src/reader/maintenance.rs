@@ -37,6 +37,11 @@ impl RecordReader {
             .ok_or_else(|| storage("v2 indexes unavailable"))?;
         // Counts were verified on open. One distinct key per authoritative
         // record, mapping to the exact ID, also excludes extra entries.
+        let mut counts = tables
+            .properties
+            .as_ref()
+            .map(|p| p.counters())
+            .unwrap_or_default();
         self.walk(budget, |kind, id, row| {
             match kind {
                 RecordKind::Node => {
@@ -55,6 +60,9 @@ impl RecordReader {
                     {
                         return Err(storage(format!("primary index disagrees with node {id}")));
                     }
+                    if let Some(properties) = &tables.properties {
+                        properties.check(&mut counts, row, id, budget)?;
+                    }
                 }
                 RecordKind::Edge => {
                     for (name, table) in [("_src", &tables.outgoing), ("_dst", &tables.incoming)] {
@@ -68,7 +76,11 @@ impl RecordReader {
                 }
             }
             Ok(())
-        })
+        })?;
+        if let Some(properties) = &tables.properties {
+            properties.check_counts(&counts)?;
+        }
+        Ok(())
     }
 
     /// Exclusively rebuild derived tables on a closed v2 file. Entity records
@@ -79,13 +91,34 @@ impl RecordReader {
         options: StoreOptions,
         budget: &Budget,
     ) -> Result<()> {
+        Self::rebuild(path.as_ref(), options, None, budget)
+    }
+
+    /// Atomically replace the complete set of optional property indexes.
+    /// Supply an empty slice to remove them. The primary and both adjacency
+    /// indexes are always rebuilt and validated in the same transaction.
+    pub fn replace_property_indexes(
+        path: impl AsRef<Path>,
+        options: StoreOptions,
+        fields: &[(&str, &str)],
+        budget: &Budget,
+    ) -> Result<()> {
+        Self::rebuild(path.as_ref(), options, Some(fields), budget)
+    }
+
+    fn rebuild(
+        path: &Path,
+        options: StoreOptions,
+        fields: Option<&[(&str, &str)]>,
+        budget: &Budget,
+    ) -> Result<()> {
         budget.check()?;
-        let db = disk::open_maintenance(path.as_ref())?;
+        let db = disk::open_maintenance(path)?;
         let read = db.begin_read().map_err(storage)?;
         let reader = Self::from_records(&read, options)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(Durability::Immediate).map_err(storage)?;
-        reader.stage_rebuild(&tx, budget)?;
+        reader.stage_rebuild(&tx, fields, budget)?;
         drop(reader);
         drop(read);
         budget.check()?;
@@ -96,22 +129,23 @@ impl RecordReader {
         })
     }
 
-    fn stage_rebuild(&self, tx: &redb::WriteTransaction, budget: &Budget) -> Result<()> {
-        let stamp = index::encode(self.stamp())?;
+    fn stage_rebuild(
+        &self,
+        tx: &redb::WriteTransaction,
+        fields: Option<&[(&str, &str)]>,
+        budget: &Budget,
+    ) -> Result<()> {
         let mut meta = tx.open_table(records::META).map_err(storage)?;
         let raw = meta
             .get(records::KEY)
             .map_err(storage)?
             .ok_or_else(inconsistent)?;
-        if raw.value() != stamp && raw.value() != &stamp[..stamp.len() - 1] {
-            return Err(storage("unknown v2 index format"));
-        }
+        let mut writer = index::Writer::replacement(tx, &self.catalogue, raw.value(), fields)?;
         drop(raw);
-        let mut writer = index::Writer::empty(tx)?;
         self.walk(budget, |kind, _, row| {
             writer.change(&self.catalogue, kind == RecordKind::Node, row, true)
         })?;
-        writer.seal(self.info.nodes, self.info.edges, &stamp)?;
+        let stamp = writer.seal(self.stamp())?;
         meta.insert(records::KEY, stamp.as_slice())
             .map_err(storage)?;
         Ok(())
@@ -153,7 +187,7 @@ fn index_rebuild_process_exit_before_commit_recovers_previous_tables() -> Result
         let reader = RecordReader::from_records(&db.begin_read().map_err(storage)?, options)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(Durability::Immediate).map_err(storage)?;
-        reader.stage_rebuild(&tx, &budget)?;
+        reader.stage_rebuild(&tx, None, &budget)?;
         // Do not run transaction rollback or database destructors.
         process::exit(73);
     }

@@ -7,6 +7,7 @@ use redb::{
     ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
     WriteTransaction,
 };
+mod property;
 
 const PRIMARY: TableDefinition<&[u8], u64> = TableDefinition::new("ix1_primary");
 const OUT: TableDefinition<(u64, u64), ()> = TableDefinition::new("ix1_out");
@@ -18,6 +19,17 @@ const STAMP: TableDefinition<u8, &[u8]> = TableDefinition::new("ix1_stamp");
 // JSON whitespace for those readers and is erased even by a same-size
 // legacy rewrite. Never infer freshness from equal counts/byte totals alone.
 const INDEXED_END: u8 = b'\n';
+// Older indexed writers treat this exact marker as unindexed. Their next
+// commit writes just LF and cannot accidentally reactivate obsolete postings.
+const WITH_PROPERTIES: &[u8] = b"\n ";
+
+pub(super) fn check_encoding(raw: &[u8], stamp: [u64; 6]) -> Result<()> {
+    let canonical = serde_json::to_vec(&stamp).map_err(storage)?;
+    match raw.strip_prefix(canonical.as_slice()) {
+        Some(b"" | b"\n" | WITH_PROPERTIES) => Ok(()),
+        _ => Err(storage("unknown v2 index format")),
+    }
+}
 
 pub(super) fn encode(stamp: [u64; 6]) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&stamp).map_err(storage)?;
@@ -29,25 +41,26 @@ pub(super) struct Tables {
     pub(super) primary: ReadOnlyTable<&'static [u8], u64>,
     pub(super) outgoing: ReadOnlyTable<(u64, u64), ()>,
     pub(super) incoming: ReadOnlyTable<(u64, u64), ()>,
+    pub(super) properties: Option<property::Reader>,
 }
 
-pub(super) fn open(tx: &ReadTransaction, stamp: [u64; 6]) -> Result<Option<Tables>> {
+pub(super) fn open(tx: &ReadTransaction, stamp: [u64; 6], graph: &Graph) -> Result<Option<Tables>> {
     let meta = tx.open_table(records::META).map_err(storage)?;
     let value = meta
         .get(records::KEY)
         .map_err(storage)?
         .ok_or_else(inconsistent)?;
-    if value.value().last() != Some(&INDEXED_END) {
+    let active = value.value().ends_with(WITH_PROPERTIES);
+    if !active && value.value().last() != Some(&INDEXED_END) {
         return Ok(None);
     }
     let seal = tx.open_table(STAMP).map_err(storage)?;
-    if value.value() != encode(stamp)?
-        || seal
-            .get(0)
-            .map_err(storage)?
-            .ok_or_else(inconsistent)?
-            .value()
-            != value.value()
+    if seal
+        .get(0)
+        .map_err(storage)?
+        .ok_or_else(inconsistent)?
+        .value()
+        != value.value()
     {
         return Err(inconsistent());
     }
@@ -55,6 +68,9 @@ pub(super) fn open(tx: &ReadTransaction, stamp: [u64; 6]) -> Result<Option<Table
         primary: tx.open_table(PRIMARY).map_err(storage)?,
         outgoing: tx.open_table(OUT).map_err(storage)?,
         incoming: tx.open_table(IN).map_err(storage)?,
+        properties: active
+            .then(|| property::Reader::open(tx, &seal, graph, stamp[3]))
+            .transpose()?,
     };
     if tables.primary.len().map_err(storage)? != stamp[3]
         || tables.outgoing.len().map_err(storage)? != stamp[4]
@@ -100,6 +116,7 @@ pub(super) struct Writer<'tx> {
     outgoing: Table<'tx, (u64, u64), ()>,
     incoming: Table<'tx, (u64, u64), ()>,
     seal: Table<'tx, u8, &'static [u8]>,
+    properties: Option<property::Writer<'tx>>,
     rebuilding: bool,
     key: Vec<u8>,
 }
@@ -110,7 +127,8 @@ impl<'tx> Writer<'tx> {
         old: &Graph,
         prior: Option<&[u8]>,
     ) -> Result<Self> {
-        let rebuilding = prior.and_then(|p| p.last()) != Some(&INDEXED_END);
+        let active = prior.is_some_and(|p| p.ends_with(WITH_PROPERTIES));
+        let rebuilding = !active && prior.and_then(|p| p.last()) != Some(&INDEXED_END);
         let mut writer = if rebuilding && prior.is_some() {
             Self::empty(tx)?
         } else {
@@ -127,6 +145,9 @@ impl<'tx> Writer<'tx> {
                 return Err(inconsistent());
             }
             writer.check_counts(old.nodes.len() as u64, old.edges.len() as u64)?;
+            if active {
+                writer.properties = Some(property::Writer::open(tx, &writer.seal, old)?);
+            }
         }
         Ok(writer)
     }
@@ -137,12 +158,13 @@ impl<'tx> Writer<'tx> {
             outgoing: tx.open_table(OUT).map_err(storage)?,
             incoming: tx.open_table(IN).map_err(storage)?,
             seal: tx.open_table(STAMP).map_err(storage)?,
+            properties: None,
             rebuilding: false,
             key: Vec::new(),
         })
     }
 
-    pub(super) fn empty(tx: &'tx WriteTransaction) -> Result<Self> {
+    fn empty(tx: &'tx WriteTransaction) -> Result<Self> {
         // Type check before replacing our derived tables. The old tables
         // remain visible until the entire replacement commits.
         tx.delete_table(tx.open_table(PRIMARY).map_err(storage)?)
@@ -154,6 +176,30 @@ impl<'tx> Writer<'tx> {
         tx.delete_table(tx.open_table(STAMP).map_err(storage)?)
             .map_err(storage)?;
         Self::open(tx)
+    }
+
+    pub(super) fn replacement(
+        tx: &'tx WriteTransaction,
+        graph: &Graph,
+        prior: &[u8],
+        requested: Option<&[(&str, &str)]>,
+    ) -> Result<Self> {
+        let properties =
+            property::Writer::replace(tx, graph, prior.ends_with(WITH_PROPERTIES), requested)?;
+        let mut writer = Self::empty(tx)?;
+        writer.properties = properties;
+        Ok(writer)
+    }
+
+    pub(super) fn update_properties(
+        &mut self,
+        old: Option<&Value>,
+        new: Option<&Value>,
+    ) -> Result<()> {
+        if let Some(properties) = self.properties.as_mut() {
+            properties.update(old, new)?;
+        }
+        Ok(())
     }
 
     fn check_counts(&self, nodes: u64, edges: u64) -> Result<()> {
@@ -197,6 +243,7 @@ impl<'tx> Writer<'tx> {
             if previous.map(|v| v.value()) != (!insert).then_some(id) {
                 return Err(inconsistent());
             }
+            self.update_properties((!insert).then_some(row), insert.then_some(row))?;
         } else {
             for (table, field) in [(&mut self.outgoing, "_src"), (&mut self.incoming, "_dst")] {
                 let key = (row[field].as_u64().ok_or_else(inconsistent)?, id);
@@ -214,7 +261,7 @@ impl<'tx> Writer<'tx> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, graph: &Graph, stamp: &[u8]) -> Result<()> {
+    pub(super) fn finish(mut self, graph: &Graph, stamp: [u64; 6]) -> Result<Vec<u8>> {
         if self.rebuilding {
             self.rebuilding = false;
             for node in graph.nodes.values() {
@@ -224,13 +271,18 @@ impl<'tx> Writer<'tx> {
                 self.change(graph, false, edge, true)?;
             }
         }
-        self.seal(graph.nodes.len() as u64, graph.edges.len() as u64, stamp)
+        self.seal(stamp)
     }
 
-    pub(super) fn seal(mut self, nodes: u64, edges: u64, stamp: &[u8]) -> Result<()> {
-        self.check_counts(nodes, edges)?;
-        self.seal.insert(0, stamp).map_err(storage)?;
-        Ok(())
+    pub(super) fn seal(mut self, stamp: [u64; 6]) -> Result<Vec<u8>> {
+        self.check_counts(stamp[3], stamp[4])?;
+        let mut encoded = encode(stamp)?;
+        if let Some(props) = self.properties {
+            props.seal(&mut self.seal, stamp[3])?;
+            encoded.push(b' ');
+        }
+        self.seal.insert(0, encoded.as_slice()).map_err(storage)?;
+        Ok(encoded)
     }
 }
 

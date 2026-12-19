@@ -38,6 +38,7 @@ pub(super) fn decode(bytes: &[u8], options: StoreOptions) -> Result<[u64; 6]> {
         return Err(inconsistent());
     }
     let stamp: [u64; 6] = serde_json::from_slice(bytes).map_err(storage)?;
+    index::check_encoding(bytes, stamp)?;
     if stamp[5] > StoreOptions::MAX_GRAPH_BYTES
         || stamp[0] != stamp[2]
         || stamp[3].checked_add(stamp[4]).is_none_or(|n| n > stamp[1])
@@ -287,6 +288,9 @@ pub(super) fn stage(
                     (true, None) => {
                         indexes.change(old, node, left.get(key).ok_or_else(inconsistent)?, false)
                     }
+                    (true, Some(row)) if node => {
+                        indexes.update_properties(left.get(key), Some(row))
+                    }
                     _ => Ok(()),
                 }
             };
@@ -312,8 +316,7 @@ pub(super) fn stage(
         let total = base.checked_sub(delta.removed).ok_or_else(inconsistent)?
             + delta.stats.encoded_bytes as u64;
         options.check(total)?;
-        let record = index::encode(signature(after, total))?;
-        indexes.finish(after, &record)?;
+        let record = indexes.finish(after, signature(after, total))?;
         meta.insert(KEY, record.as_slice()).map_err(storage)?;
     }
     Ok((tx, delta.stats))

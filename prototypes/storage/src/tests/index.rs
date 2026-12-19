@@ -2,6 +2,9 @@ use super::*;
 use crate::{Disk, RecordReader, Store, StoreOptions, tests::Fixture};
 use pavodb_contracts::{Budget, Direction, Props, Schema, json};
 
+#[path = "property_indexes.rs"]
+mod property_indexes;
+
 fn node(id: i64) -> Props {
     Props::from_iter([("key".into(), json!(id))])
 }
