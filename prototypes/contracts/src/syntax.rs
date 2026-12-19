@@ -46,8 +46,16 @@ pub enum Clause {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Assignment {
     pub var: String,
-    pub property: String,
-    pub value: Expr,
+    pub change: PropertyChange,
+}
+
+/// A field assignment, literal patch, or an expression supplying an object.
+/// A literal patch evaluates all fields against the same pre-update row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PropertyChange {
+    Field(String, Expr),
+    Fields(Vec<(String, Expr)>),
+    Patch(Expr),
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Merge {

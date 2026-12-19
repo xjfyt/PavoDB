@@ -128,7 +128,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token>> {
             {
                 (Kind::Number, number(s, start)?)
             }
-            _ if ["..", "<>", "!=", "<=", ">="]
+            _ if ["..", "+=", "<>", "!=", "<=", ">="]
                 .iter()
                 .any(|v| s.starts_with(*v)) =>
             {

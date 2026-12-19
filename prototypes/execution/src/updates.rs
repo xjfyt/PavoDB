@@ -11,12 +11,7 @@ impl Context<'_> {
         references: &[String],
     ) -> Result<()> {
         for row in rows {
-            for Assignment {
-                var,
-                property,
-                value,
-            } in assignments
-            {
+            for Assignment { var, change } in assignments {
                 self.budget.tick(1)?;
                 // A previous assignment or input row may have changed an alias.
                 self.refresh(graph, row, references)?;
@@ -27,9 +22,34 @@ impl Context<'_> {
                     continue; // OPTIONAL MATCH with no result
                 }
                 let id = identity(target)?;
-                let replacement = expr::eval_with_budget(value, row, self.params, self.budget)?;
-                self.budget.charge(value_cost(&replacement))?;
-                graph.update(id, property, replacement)?;
+                let mut write = |key: &str, value: &Value| -> Result<()> {
+                    self.budget.tick(1)?;
+                    self.budget.charge(value_cost(value))?;
+                    graph.update(id, key, value.clone())
+                };
+                match change {
+                    PropertyChange::Field(key, value) => {
+                        let v = expr::operand(value, row, self.params, self.budget)?;
+                        write(key, &v)?;
+                    }
+                    PropertyChange::Fields(items) => {
+                        // No row refresh inside a patch. All fields see the same
+                        // input values, including fields exchanged via an alias.
+                        for (key, value) in items {
+                            let v = expr::operand(value, row, self.params, self.budget)?;
+                            write(key, &v)?;
+                        }
+                    }
+                    PropertyChange::Patch(expr) => {
+                        let value = expr::operand(expr, row, self.params, self.budget)?;
+                        let fields = value
+                            .as_object()
+                            .ok_or_else(|| Error::new("execute", "SET += expects an object"))?;
+                        for (key, value) in fields {
+                            write(key, value)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())

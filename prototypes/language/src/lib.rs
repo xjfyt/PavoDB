@@ -323,19 +323,31 @@ impl<'a> Parser<'a> {
     fn assignments(&mut self, remove: bool) -> Result<Vec<Assignment>> {
         self.comma(|p| {
             let var = p.ident()?;
-            p.expect(".")?;
-            let property = p.ident()?;
-            let value = if remove {
-                Expr::Literal(Value::Null)
+            let change = if p.take(".") {
+                let property = p.ident()?;
+                let expr = if remove {
+                    Expr::Literal(Value::Null)
+                } else {
+                    p.expect("=")?;
+                    p.expr()?
+                };
+                PropertyChange::Field(property, expr)
+            } else if remove {
+                return Err(p.err("REMOVE expects a property"));
             } else {
-                p.expect("=")?;
-                p.expr()?
+                let patch = p.take("+=");
+                if !patch {
+                    p.expect("=")?;
+                }
+                if p.raw() == "{" {
+                    PropertyChange::Fields(p.properties()?)
+                } else if patch {
+                    PropertyChange::Patch(p.expr()?)
+                } else {
+                    return Err(p.err("use += for an object expression"));
+                }
             };
-            Ok(Assignment {
-                var,
-                property,
-                value,
-            })
+            Ok(Assignment { var, change })
         })
     }
 

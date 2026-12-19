@@ -208,12 +208,18 @@ fn namespaced_calls_and_property_writes_have_distinct_effects() {
     let Clause::Set { assignments, .. } = &clauses[1] else {
         panic!()
     };
-    assert_eq!(assignments[0].value, Expr::Param("title".into()));
-    assert_eq!(assignments[1].property, "score");
+    assert_eq!(
+        assignments[0].change,
+        PropertyChange::Field("title".into(), Expr::Param("title".into()))
+    );
+    assert!(matches!(&assignments[1].change, PropertyChange::Field(k,_) if k=="score"));
     let Clause::Set { assignments, .. } = &clauses[2] else {
         panic!()
     };
-    assert_eq!(assignments[0].value, Expr::Literal(json!(null)));
+    assert_eq!(
+        assignments[0].change,
+        PropertyChange::Field("old".into(), Expr::Literal(json!(null)))
+    );
     assert!(parse("MATCH (n) REMOVE n.old").unwrap().is_write());
 }
 
@@ -223,8 +229,8 @@ fn merge_actions_are_unambiguous() {
     let Clause::Merge(action) = &stmt[0] else {
         panic!()
     };
-    assert_eq!(action.on_create[0].property, "score");
-    assert_eq!(action.on_match[0].property, "title");
+    assert!(matches!(&action.on_create[0].change, PropertyChange::Field(k,_) if k=="score"));
+    assert!(matches!(&action.on_match[0].change, PropertyChange::Field(k,_) if k=="title"));
     for bad in [
         "CALL algo.()",
         "CALL .algo()",

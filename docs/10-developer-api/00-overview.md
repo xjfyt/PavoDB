@@ -54,6 +54,18 @@ fn main() -> Result<()> {
 
 支持 `SET n.name = $name`、`REMOVE n.name` 和 `MERGE ... ON CREATE SET ... ON MATCH SET ...`。字段须已声明，主键不可更新。删除可空属性使字段回到 NULL。与建图一样，显式事务出错后回滚。
 
+批量写入可把 `rows` 传成 `[{"id":7,"props":{"name":"Pavo"}}]`，每一行把主键和待写字段分开。以下语句假定 `V` 已声明主键 `id` 和可空列 `name STRING`。
+
+```cypher
+UNWIND $rows AS row
+MERGE (n:V {id:row.id})
+ON CREATE SET n += row.props
+ON MATCH SET n += row.props
+RETURN n.id, n.name
+```
+
+节点和关系都可用 `SET n += $props`。`SET n = {name:'Pavo'}` 也只更新列出的字段，省略列保留原值。迁移依赖整图属性替换的查询时，须显式列出要清空的字段。`SET n = $props`、修改主键、写入保留字段或未声明列会失败。详见[更新规则](../../prototypes/execution/README.md)。
+
 `Database::open_read_only(path)` 使用文件只读模式，不创建缺失文件，不修复不干净的库。调用 `db.copy_to(new_directory)` 将最近已提交的快照复制到新目录的 `graph.pavo`，关闭重开后核对图内容及身份。返回路径前不切换使用者。目标目录必须不存在，失败时可能留下半成品，请换新路径。v1 文件通过此方式写出 v2 格式。
 
 ## 六、批量写入与逻辑计划

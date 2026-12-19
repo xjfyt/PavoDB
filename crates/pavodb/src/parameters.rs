@@ -1,7 +1,7 @@
 //! In the opt-in profile the enclosing expression is unknown if any of
 //! its parameter references is absent. Explicit NULL is still a bound value.
 use super::*;
-use pavodb_contracts::{Clause, Pattern};
+use pavodb_contracts::{Clause, Pattern, PropertyChange};
 
 fn missing(expr: &Expr, params: &Params) -> bool {
     match expr {
@@ -36,6 +36,16 @@ fn pattern(p: &mut Pattern, params: &Params) {
         }
     }
 }
+fn assignment_expr(change: &mut PropertyChange, params: &Params) {
+    match change {
+        PropertyChange::Field(_, expr) | PropertyChange::Patch(expr) => replace(expr, params),
+        PropertyChange::Fields(items) => {
+            for (_, expr) in items {
+                replace(expr, params)
+            }
+        }
+    }
+}
 fn branch(stmt: &mut Statement, params: &Params) {
     // Procedures keep their own required-argument checks.
     let Statement::Query(clauses) = stmt else {
@@ -61,12 +71,12 @@ fn branch(stmt: &mut Statement, params: &Params) {
             Clause::Merge(merge) => {
                 pattern(&mut merge.pattern, params);
                 for assignment in merge.on_create.iter_mut().chain(&mut merge.on_match) {
-                    replace(&mut assignment.value, params);
+                    assignment_expr(&mut assignment.change, params);
                 }
             }
             Clause::Set { assignments, .. } => {
                 for assignment in assignments {
-                    replace(&mut assignment.value, params);
+                    assignment_expr(&mut assignment.change, params);
                 }
             }
             Clause::With(proj) | Clause::Return(proj) => {

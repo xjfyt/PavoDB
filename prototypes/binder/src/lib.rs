@@ -312,25 +312,44 @@ impl Binder<'_> {
     }
 
     fn assignments(&self, scope: &Scope, assignments: &[Assignment]) -> Result<()> {
-        for Assignment {
-            var,
-            property,
-            value,
-        } in assignments
-        {
+        for Assignment { var, change } in assignments {
             let Some(Kind::Node(label) | Kind::Edge(label)) = scope.get(var) else {
                 return Err(invalid(format!("expected node or relationship for {var}")));
             };
-            if property.starts_with('_') {
-                return Err(invalid(format!("reserved property {property}")));
-            }
-            let ty = self.infer(scope, value, false)?;
-            if let Some(name) = label {
-                let schema = self.table(name)?;
-                if schema.primary_key.as_ref() == Some(property) {
-                    return Err(Error::new("constraint", "primary keys are immutable"));
+            let schema = label.as_deref().map(|name| self.table(name)).transpose()?;
+            let check = |key: &str, kind: Kind| -> Result<()> {
+                if key.starts_with('_') {
+                    return Err(invalid(format!("reserved property {key}")));
                 }
-                ty.expect(&Kind::field(schema, property)?, property)?;
+                if let Some(schema) = schema {
+                    if schema.primary_key.as_deref() == Some(key) {
+                        return Err(Error::new("constraint", "primary keys are immutable"));
+                    }
+                    kind.expect(&Kind::field(schema, key)?, key)?;
+                }
+                Ok(())
+            };
+            match change {
+                PropertyChange::Field(key, expr) => check(key, self.infer(scope, expr, false)?)?,
+                PropertyChange::Fields(items) => {
+                    for (key, expr) in items {
+                        check(key, self.infer(scope, expr, false)?)?;
+                    }
+                }
+                PropertyChange::Patch(Expr::Param(name)) => {
+                    let fields = self
+                        .parameter(name)?
+                        .as_object()
+                        .ok_or_else(|| invalid("SET += expects an object"))?;
+                    for (key, v) in fields {
+                        check(key, Kind::value(v)?)?;
+                    }
+                }
+                PropertyChange::Patch(expr) => {
+                    if !matches!(self.infer(scope, expr, false)?, Kind::Map | Kind::Dynamic) {
+                        return Err(invalid("SET += expects an object"));
+                    }
+                }
             }
         }
         Ok(())

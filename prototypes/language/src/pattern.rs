@@ -35,7 +35,7 @@ impl Parser<'_> {
         Ok((var, label))
     }
 
-    fn properties(&mut self) -> Result<Vec<(String, Expr)>> {
+    pub(super) fn properties(&mut self) -> Result<Vec<(String, Expr)>> {
         if !self.take("{") || self.take("}") {
             return Ok(Vec::new());
         }
