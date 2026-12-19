@@ -34,6 +34,19 @@ def windows_metrics(proc):
             "ioSource": "GetProcessIoCounters transfer counts", "rssSource": "PeakWorkingSetSize"}
 
 
+def io_sample(path):
+    raw = Path(path).read_bytes()
+    values = {key.rstrip(":"): int(n) for key, n in
+              (line.split() for line in raw.decode("ascii").splitlines())}
+    return values, len(raw)
+
+
+def io_metrics(counts, source):
+    return {"ioSource": source, "readBytes": counts["rchar"], "writeBytes": counts["wchar"],
+            "physicalReadBytes": counts["read_bytes"], "physicalWriteBytes": counts["write_bytes"],
+            "cancelledWriteBytes": counts["cancelled_write_bytes"]}
+
+
 def linux_metrics(proc, deadline):
     """Keep the exited process waitable until /proc I/O counters have been read."""
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
@@ -41,17 +54,30 @@ def linux_metrics(proc, deadline):
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(proc.args, 0)
         time.sleep(0.005)
+    before = None
     try:
-        raw = Path(f"/proc/{proc.pid}/io").read_text(encoding="ascii")
-        counts = {key.rstrip(":"): int(n) for key, n in (line.split() for line in raw.splitlines())}
-        io = {"ioSource": "/proc/pid/io rchar,wchar", "readBytes": counts["rchar"],
-              "writeBytes": counts["wchar"], "physicalReadBytes": counts["read_bytes"],
-              "physicalWriteBytes": counts["write_bytes"],
-              "cancelledWriteBytes": counts["cancelled_write_bytes"]}
+        values, _ = io_sample(f"/proc/{proc.pid}/io")
+        io = io_metrics(values, "/proc/pid/io rchar,wchar")
     except (OSError, ValueError, KeyError) as error:
-        io = {"ioUnavailable": str(error)}
+        # A non-root parent may no longer read /proc/PID/io for a zombie.
+        # In this single-threaded driver wait4 transfers the child's counters
+        # to the parent. Take two samples with no other intervening I/O.
+        io = {"ioUnavailable": type(error).__name__}
+        try:
+            before, probe = io_sample("/proc/self/io")
+        except (OSError, ValueError, KeyError):
+            pass
     _, status, usage = os.wait4(proc.pid, 0)
     proc.returncode = os.waitstatus_to_exitcode(status)
+    if before is not None:
+        try:
+            after, _ = io_sample("/proc/self/io")
+            delta = {key: after[key] - value for key, value in before.items()}
+            delta["rchar"] -= probe
+            if min(delta["rchar"], delta["wchar"]) >= 0:
+                io = io_metrics(delta, "/proc/self/io wait4 delta minus probe rchar")
+        except (OSError, ValueError, KeyError):
+            pass
     return dict(io, peakRssBytes=usage.ru_maxrss * 1024, rssSource="wait4 ru_maxrss")
 
 
