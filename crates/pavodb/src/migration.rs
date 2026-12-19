@@ -33,6 +33,8 @@ pub struct TableImpact {
     pub converted: Vec<(String, String)>,
 }
 
+#[cfg(test)]
+mod crash;
 mod indexes;
 pub use indexes::{PropertyIndexAction, PropertyIndexImpact};
 
@@ -374,7 +376,11 @@ impl MigrationPlan {
         self.rebuild_indexes(&stage, db.options(), budget)?;
         budget.check()?;
         // Use no-replace semantics even if a directory entry appeared after create_dir.
+        #[cfg(test)]
+        crash::boundary(false);
         std::fs::hard_link(&stage, &final_path).map_err(io)?;
+        #[cfg(test)]
+        crash::boundary(true);
         let _ = std::fs::remove_file(&stage);
         Ok(final_path)
     }
