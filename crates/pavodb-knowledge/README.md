@@ -28,7 +28,7 @@
 | `parse` | `format`、`text`、可选 `base`。离线校验并返回 N-Quads 和唯一陈述数 |
 | `create`、`head` | 新建指定 `stream`，或只读核对 `start` 与 `head` 游标 |
 | `import` | 如上。整份修订导入，不传授权时沿用已有策略，新源默认私有 |
-| `append` | `batch` 包含身份、修订或授权。撤回须在修订上显式传 `body:null` |
+| `preview`、`append` | `batch` 包含身份、修订、授权或形状策略。前者只读预览，后者重新校验后提交。撤回须在修订上显式传 `body:null` |
 | `changes`、`replay` | 指定已消费游标 `after` 和 `limit` 返回一页完整事件。目标库逐个提交 `change` |
 | `backup` | `directory` 为备份目录，返回一致副本路径 |
 | `evidence`、`vocabulary` | 指定 `view`。词表另可传单个 `graph` 词项，缺省读默认图 |

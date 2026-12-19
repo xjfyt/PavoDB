@@ -8,7 +8,7 @@
 
 `pavodb-knowledge` 适合需要审核来源修订的小型本地库。只在可信进程中使用，调用方负责鉴别身份。用 `Knowledge::memory(stream)` 或 `Knowledge::create_new(path, stream)` 建账本，流名由调用方指定，跨库重放必须一致。用 `open_existing` 或 `open_read_only` 按预算校验后重开。执行 `cargo test --locked -p pavodb-knowledge` 复核。本扩展不进入普通嵌入库的默认依赖图。
 
-专属库使用 PavoDB v2 的两张有约束节点表。格式 1 的 `PavoKnowledgeMeta` 保留流名、格式、位置和末次摘要，`PavoKnowledgeCommit` 按序保留规范化 JSON 批次、事件名与链式摘要。每批只提交一次，先校验身份、证据、授权，再把事件与位置同步写入同一个数据库事务。单批 JSON 上限 3 MiB，仍受 v2 单记录和总容量约束。该版本保留全部历史并在打开时逐项重放，按需磁盘查询的低内存结论不能直接用于该扩展。
+专属库使用 PavoDB v2 的两张有约束节点表。格式 1 的 `PavoKnowledgeMeta` 保留流名、格式、位置和末次摘要，`PavoKnowledgeCommit` 按序保留规范化 JSON 批次、事件名与链式摘要。每批只提交一次，先校验身份、证据、授权和已启用的[形状策略](11-validation.md)，再把事件与位置同步写入同一个数据库事务。单批 JSON 上限 3 MiB，仍受 v2 单记录和总容量约束。该版本保留全部历史并在打开时逐项重放，按需磁盘查询的低内存结论不能直接用于该扩展。
 
 ## 二、身份与陈述
 

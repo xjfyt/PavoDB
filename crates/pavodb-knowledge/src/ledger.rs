@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+mod validation;
+pub use validation::{Checked, Preview};
 mod state;
 use state::State;
 
@@ -37,6 +39,8 @@ pub struct Commit {
 pub struct Receipt {
     pub checkpoint: Checkpoint,
     pub written: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation: Option<Checked>,
 }
 
 /// An exclusive owner. Never share its journal file or event feed with end users.
@@ -188,6 +192,9 @@ impl Knowledge {
                 return Err(data_error());
             }
             let state = owner.prepare(&batch, budget)?.ok_or_else(data_error)?;
+            if !state.accepted() {
+                return Err(data_error());
+            }
             owner.install(Commit { checkpoint, batch }, state);
         }
         if meta[2] != count || meta[3] != owner.head().digest {
@@ -251,6 +258,7 @@ impl Knowledge {
             return Ok(Receipt {
                 checkpoint: change.checkpoint.clone(),
                 written: false,
+                validation: None,
             });
         }
         if next(self.head(), &body(&change.batch)?)? != change.checkpoint {
@@ -273,14 +281,23 @@ impl Knowledge {
             return Ok(Receipt {
                 checkpoint: self.commits[i].checkpoint.clone(),
                 written: false,
+                validation: None,
             });
         }
         let Some(state) = self.prepare(&batch, budget)? else {
             return Ok(Receipt {
                 checkpoint: self.head().clone(),
                 written: false,
+                validation: None,
             });
         };
+        if !state.accepted() {
+            return Err(Error::new(
+                "validation",
+                "batch failed enforced shapes; use preview for details",
+            ));
+        }
+        let validation = state.outcome(budget)?;
         let checkpoint = next(self.head(), &text)?;
         let mut s = self.db.session();
         s.begin(false)?;
@@ -322,6 +339,7 @@ impl Knowledge {
         Ok(Receipt {
             checkpoint,
             written: true,
+            validation,
         })
     }
     pub fn copy_to(&self, directory: impl AsRef<Path>) -> Result<PathBuf> {

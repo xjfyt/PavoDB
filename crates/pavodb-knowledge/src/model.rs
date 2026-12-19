@@ -152,6 +152,34 @@ pub struct Access {
     pub audience: Audience,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ValidationMode {
+    Report,
+    Enforce,
+}
+
+/// Validate all current sources in one graph as of the observation time.
+/// This report is for trusted writers and must never be served as a reader view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ValidationProfile {
+    pub mode: ValidationMode,
+    pub graph: Option<String>,
+    pub shapes: Vec<Fact>,
+    /// None validates raw statements. An explicit version selects entailment.
+    pub rules: Option<crate::RuleSet>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationPolicy {
+    pub revision: u64,
+    /// Explicit null disables validation without removing the audit history.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub profile: Option<ValidationProfile>,
+}
+
 /// One atomic observation, including mappings, evidence and current grants.
 /// Source revisions without a grant remain private, including historical reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,6 +193,8 @@ pub struct Batch {
     pub revisions: Vec<Revision>,
     #[serde(default)]
     pub access: Vec<Access>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ValidationPolicy>,
 }
 impl Batch {
     pub fn new(id: impl Into<String>, recorded_at: i64) -> Self {
@@ -174,6 +204,7 @@ impl Batch {
             identities: vec![],
             revisions: vec![],
             access: vec![],
+            validation: None,
         }
     }
 }

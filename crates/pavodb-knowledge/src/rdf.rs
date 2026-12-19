@@ -127,7 +127,12 @@ impl Fact {
 
 impl Evidence {
     pub fn scoped_fact(&self) -> Fact {
-        let mut f = self.assertion.fact.clone();
+        self.assertion.fact.scoped(&self.origin, self.revision)
+    }
+}
+impl Fact {
+    pub(crate) fn scoped(&self, origin: &Origin, revision: u64) -> Fact {
+        let mut f = self.clone();
         let mut prefix = None;
         for term in [&mut f.subject, &mut f.object]
             .into_iter()
@@ -136,15 +141,11 @@ impl Evidence {
             if let Some(id) = term.strip_prefix("_:") {
                 let prefix = prefix.get_or_insert_with(|| {
                     let mut h = Sha256::new();
-                    for name in [
-                        &self.origin.dataset,
-                        &self.origin.system,
-                        &self.origin.document,
-                    ] {
+                    for name in [&origin.dataset, &origin.system, &origin.document] {
                         h.update((name.len() as u64).to_be_bytes());
                         h.update(name.as_bytes());
                     }
-                    h.update(self.revision.to_be_bytes());
+                    h.update(revision.to_be_bytes());
                     format!("_:p{:x}_", h.finalize())
                 });
                 *term = format!("{prefix}{id}");

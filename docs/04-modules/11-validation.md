@@ -26,3 +26,19 @@
 用 `Shapes::baseline` 建立不可变校验快照。`ValidatedGraph::refresh` 接收下一份完整集合，检查新旧对称差涉及的主体和客体，覆盖直接路径、逆向路径以及基于谓词的动态目标。未受影响的违规项原样保留并重新排序。类型或子类关系变化时全检。切换形状或视图规则时重新建立基线。增量只缩小逐目标约束检查，建立数据索引和识别目标仍会读入整图。预算失败或取消不会修改之前的结果。
 
 语言唯一性以 W3C 的 `uniqueLang-002` 为准，只有词法形式为 true 的布尔词项激活检查。对照回归按各次插入、删除逆向边和修改类型后的全图结果逐项比较。
+
+## 四、提交检查与预览
+
+默认没有提交校验。为[账本](08-knowledge-journal.md)的 `Batch.validation` 指定从 1 递增的策略修订。每个 `profile` 指定 `mode`、默认图或单个命名图 IRI、独立形状四元组和可选[推理规则](10-inference.md)。未指定规则时用原始集合。写入用户需要对整座专属库有管理权限，不能将报告暴露给普通读者。
+
+校验对象是批次结束时所有来源在 `recordedAt` 有效的陈述，包含私有来源。先按文档和修订隔离空白节点，再投影指定图。推理视图按指定规则从已选中的事实重算。每次真实提交重新检查，即使只有授权变更，也会处理有效期边界。不会在墙钟变化时自动触发，也不能据此宣称所有历史时点都符合当前形状。
+
+- `Knowledge::preview` 或本地 `preview` 给出基准检查点、是否变化、能否提交及报告。预览不占用写者。实际提交会重新验证。
+- `report` 允许保存违规批次并在回执中返回结果。`enforce` 遇到任何严重度的结果均拒绝整批。两种模式遇到预算不足、形状不支持、规则版本未知或修订冲突都会拒绝。重复提交相同事件不再写入，也不会生成新的报告。
+- 政策、映射、陈述与授权在同一事务中提交。策略修改全检。显式 `profile:null` 关闭检查并保留历史。重开与复制均重放同一套检查。调用 `last_validation` 可查看最近一次已接受的报告。
+
+例如下面的批次要求每个 Person 至少有一项 name。示例采用原始默认图，会返回报告。可先用 `preview` 检查，再把操作改为 `append`。
+
+```json
+{"op":"preview","path":"book.pavo","batch":{"id":"policy-1","recordedAt":2,"validation":{"revision":1,"profile":{"mode":"report","graph":null,"rules":null,"shapes":[{"subject":"<urn:S>","predicate":"<http://www.w3.org/ns/shacl#targetClass>","object":"<urn:Person>"},{"subject":"<urn:S>","predicate":"<http://www.w3.org/ns/shacl#property>","object":"<urn:P>"},{"subject":"<urn:P>","predicate":"<http://www.w3.org/ns/shacl#path>","object":"<urn:name>"},{"subject":"<urn:P>","predicate":"<http://www.w3.org/ns/shacl#minCount>","object":"\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"}]}}}}
+```

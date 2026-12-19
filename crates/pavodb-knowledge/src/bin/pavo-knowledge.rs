@@ -30,6 +30,10 @@ enum Request {
         path: PathBuf,
         stream: String,
     },
+    Preview {
+        path: PathBuf,
+        batch: Batch,
+    },
     Append {
         path: PathBuf,
         batch: Batch,
@@ -111,6 +115,7 @@ fn execute(req: Request, b: &Budget) -> Result<Value> {
             json!({"nquads":out,"statements":doc.assertions.len()})
         }
         Request::Create { path, stream } => json!(Knowledge::create_new(path, &stream)?.head()),
+        Request::Preview { path, batch } => json!(read(path)?.preview(&batch, b)?),
         Request::Append { path, batch } => json!(write(path)?.append(batch, b)?),
         Request::Import {
             path,

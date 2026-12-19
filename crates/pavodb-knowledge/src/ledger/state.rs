@@ -7,6 +7,9 @@ pub(super) struct State {
     entities: BTreeMap<String, (usize, usize)>,
     pub(super) history: BTreeMap<Origin, Vec<(usize, usize)>>,
     pub(super) access: BTreeMap<Origin, (u64, Audience)>,
+    pub(super) policy: Option<usize>,
+    pub(super) checked: Option<std::sync::Arc<ValidatedGraph>>,
+    pub(super) enforce: bool,
 }
 
 impl Assertion {
@@ -172,6 +175,6 @@ impl Knowledge {
             changed = true;
         }
         budget.check()?;
-        Ok(changed.then_some(state))
+        self.validate_stage(batch, state, changed, budget)
     }
 }
