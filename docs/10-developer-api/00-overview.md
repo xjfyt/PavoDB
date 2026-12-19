@@ -35,13 +35,16 @@ fn main() -> Result<()> {
 
 ## 三、方言
 
-参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持顶层 count、sum、avg、min、max、collect。缺参数在绑定时报错，与原版的已知差异见[实测记录](../08-progress/02-m1-results.md)。
+参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持顶层 count、sum、avg、min、max、collect。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
+
+缺参数默认在绑定时报错。仅为验证或适配旧查询，事务外调用 `session.set_missing_parameters_as_null(true)?`。此选项在执行时生效，含已准备语句和写入。在查询、过滤、赋值等每个独立表达式中，只要含未提供的参数，整个表达式在绑定前替换成 NULL。显式传入 NULL 则按普通表达式求值。示例 `RETURN $x IS NULL` 在缺少 x 时得到 NULL，传入 `{"x":null}` 时得到 true。过程仍检查自身必需参数。此行为可能掩盖表达式内其他错误，也可能清空可空属性。勿在未知写入脚本上开启。验证边界见[对照报告](../08-progress/04-m2-integration.md)。
 
 ## 四、当前开发版的分析过程
 
 在 Rust 中调用 `session.call("algo.pagerank", options)`。在 Cypher 中用 `CALL algo.pagerank($options) RETURN *`，参数为 `{"options":{"topK":10}}`。不传参数时使用空括号。只接受零个参数或单个对象参数，不将查询字符串拼入选项。过程只读，可在当前写事务中检查未提交的状态。工作预算由 `run_with_budget` 传入。
 
 - `pavo.procedures` 列出本构建的命名空间过程，`pavo.stats` 返回节点、边、表数量和目录版本，`pavo.tables` 还列出主键、实际行数及端点。禁用默认特性仍可使用这三个过程。
+- 可通过 `build_search_index`、`open_search_index` 和 `search_index` 在 Rust 中使用[独立全文与向量索引](../04-modules/07-indexed-search.md)，仅限已提交的图。
 - [分析过程](../04-modules/01-overview.md) 使用当前快照，按物理 ID 稳定编号。通用选项 `nodeLabels` 和 `edgeLabels` 为表名数组。省略时包含全部，空数组选择零项。只保留两端均入选的边。未知表、错误类别和未知选项均拒绝。
 - 默认 `directed:true`，无向投影对普通边补反向弧，自环只保留一次，平行边仍分开。不同算法对无向化、重边、权重另有限制，以模块页为准。指定 `weight` 时入选关系都必须具备这个非负有限数值字段。未指定按 1 计。
 - `source` 和 `target` 可传物理 ID 或 `{"label":"Paper","key":3}`。推荐业务键，跨文件迁移需重新定位物理身份。PageRank 的 `seeds` 为 ID 列表。

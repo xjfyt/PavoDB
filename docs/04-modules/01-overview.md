@@ -22,7 +22,7 @@
 
 ## 三、图分析与知识应用
 
-默认启用的 `pavodb-analytics` 在当前会话视图上只读运行，不拉起外部进程。通过 [Rust 与 Cypher](../10-developer-api/00-overview.md)、[Python](../../tools/python/README.md) 或 JSONL 调用。接入项目时可使用[接入 Skill](../../skills/pavodb-integrate/SKILL.md)。
+默认启用的 `pavodb-analytics` 在当前会话视图上只读运行，不拉起外部进程。通过 [Rust 与 Cypher](../10-developer-api/00-overview.md)、[Python](../../tools/python/README.md)、[TypeScript](../../tools/typescript/README.md)、[只读 MCP](../../tools/mcp/README.md) 或 JSONL 调用。接入项目时可使用[接入 Skill](../../skills/pavodb-integrate/SKILL.md)。
 
 | 目的 | 过程与输入 |
 |---|---|
@@ -30,4 +30,5 @@
 | 找关键节点、个性化排名 | [重要性和中心性](03-rank.md) |
 | 找社区、连接分量和关系候选 | [社区与结构分析](04-communities.md) |
 | 混合召回、提取来源与路径 | [GraphRAG 检索](05-rag.md) |
-| 类型继承、关系闭包与规则校验 | [本体](06-ontology.md) |
+| 类型继承、关系闭包与规则校验 | [本体](06-ontology.md) · [RDF 导入与导出](../../tools/rdf/README.md) |
+| 固定表的重复检索 | [全文与向量索引](07-indexed-search.md) |

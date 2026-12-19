@@ -23,6 +23,11 @@ python3 -m unittest discover -s tools/conformance
 python3 -m unittest discover -s tools/migration
 python3 -m unittest discover -s tools/bench
 python3 -m unittest discover -s tools/python
+python3 -m unittest discover -s tools/rdf
+python3 -m unittest discover -s tools/mcp
+node --test tools/typescript/pavodb.test.ts
+cargo run --locked --example indexed_search
+python3 tools/bench/commit_crash.py --runner target/debug/pavo-runner
 python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
 python3 tools/bench/bench.py --runner target/debug/pavo-runner --smoke
 git diff --check
@@ -31,13 +36,15 @@ git diff --cached --check
 
 ## 二、原版与候选
 
-按[差分工具](../../tools/conformance/README.md)在隔离环境安装两个指定版本。依次运行以下矩阵。报告写入全新目录，不能提交到仓库。只要存在一个未通过的测试，该次命令就返回非零，请查看所有报告。当前已知差异见[实测记录](../08-progress/03-m2-results.md)。
+按[差分工具](../../tools/conformance/README.md)在隔离环境安装两个指定版本。依次运行以下矩阵。报告写入全新目录，不能提交到仓库。只要存在一个未通过的测试，该次命令就返回非零，请查看所有报告。当前已知差异见[实测记录](../08-progress/04-m2-integration.md)。
 
 ```bash
 reports=$(mktemp -d)
 for ref in kuzu ladybug
 do
   .local/oracle/bin/python tools/conformance/run.py --runner target/debug/pavo-runner --reference "$ref" --storage-tests --report "$reports/b-$ref.json"
+  .local/oracle/bin/python tools/conformance/run.py --runner target/debug/pavo-runner --reference "$ref" --null-parameters --storage-tests --report "$reports/null-$ref.json"
+  .local/oracle/bin/python tools/conformance/expressions.py --runner target/debug/pavo-runner --reference "$ref" --report "$reports/expressions-$ref.json"
   .local/oracle/bin/python tools/conformance/run.py --runner target/debug/pavo-relate --reference "$ref" --report "$reports/a-$ref.json"
 done
 ```

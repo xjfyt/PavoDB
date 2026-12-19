@@ -27,6 +27,28 @@ printf '%s\n' '_:topic <urn:name> "另一主题"@zh .' > "$work/other.nt"
 python3 tools/rdf/ntriples.py import "$work/union.pavo" tools/rdf/example.nt "$work/other.nt"
 ```
 
+可在同一个终端继续按中文标签检索。RDF 文本存储在 `value`，谓词在 `predicate`。从字面量反向经过主题和提到它的文章，得到 `urn:paper:1` 与 `urn:paper:2`。同一跳数还可能出现其他语言的标签，提交给模型前按路径中的谓词与方向核实。
+
+```bash
+PYTHONPATH=tools/python python3 - "$work/demo.pavo" <<'PY'
+import sys
+from pavodb import Session
+with Session(sys.argv[1], read_only=True) as db:
+    articles = db.query(
+        "MATCH (p:RdfTerm)-[m:RdfTriple]->(t:RdfTerm)-[n:RdfTriple]->(v:RdfTerm) "
+        "WHERE m.predicate=$a AND n.predicate=$b AND v.value=$c "
+        "RETURN p.value AS article ORDER BY article",
+        {"a":"urn:mentions", "b":"urn:name", "c":"树冠覆盖"})
+    hits = db.call("rag.context", {
+        "query":"树冠覆盖", "fields":["value"], "evidenceField":"predicate",
+        "hops":2, "directed":False, "topK":1})
+    candidates = {r["snippet"] for r in hits.records() if r["hops"] == 2}
+    assert articles.rows == [["urn:paper:1"], ["urn:paper:2"]]
+    assert all(row[0] in candidates for row in articles.rows)
+    print(articles.rows)
+PY
+```
+
 ## 二、图映射与语义
 
 按 [W3C RDF 1.1 N-Triples 推荐标准](https://www.w3.org/TR/2014/REC-n-triples-20140225/) 的三元组集合语义导入。所有字段均为 `STRING`，未使用的字段存空串。

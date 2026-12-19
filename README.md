@@ -5,9 +5,9 @@
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Run a subset of Cypher in-process, reopen a local graph, or browse a read-only snapshot.
 
-PavoDB 面向本地应用与知识图谱。当前为 **M2 开发预览**，支持强类型节点与多端点关系、参数化 Cypher、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
+PavoDB 面向本地应用与知识图谱。当前为 **M2 开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [实测与差异](docs/08-progress/03-m2-results.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
+[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [实测与差异](docs/08-progress/04-m2-integration.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
 
 ## 一、运行一个图
 
@@ -37,7 +37,15 @@ echo 'CALL algo.pagerank() RETURN *' | target/debug/pavo "$work/demo.pavo"
 python3 tools/python/graphrag.py --runner target/debug/pavo-runner
 ```
 
-[Python 客户端](tools/python/README.md)使用标准库启动本地运行器。[接入 Skill](skills/pavodb-integrate/SKILL.md) 提供独立 Rust 和 Python 消费项目模板、数据库迁移、参数绑定和证据核对步骤。在本仓根目录执行以下命令可给当前用户安装链接。保留此检出，在支持 Skill 的新 Codex 会话中使用 `$pavodb-integrate`。
+| 应用场景 | 入口 |
+|---|---|
+| 保存倒排表与 HNSW 索引 | [Rust 索引接口](docs/04-modules/07-indexed-search.md) · `cargo run --locked --example indexed_search` |
+| 连接 Agent | [只读 MCP 服务](tools/mcp/README.md) · [Skill](skills/pavodb-integrate/SKILL.md) |
+| 在脚本中使用 | [Python 标准库客户端](tools/python/README.md) · [Node.js 24+ TypeScript 客户端](tools/typescript/README.md) |
+| 导入外部本体材料 | [RDF N-Triples 往返](tools/rdf/README.md) · [关系链与约束校验](docs/04-modules/06-ontology.md) |
+| 按社区整理检索证据 | [rag.global 与 rag.context](docs/04-modules/05-rag.md) |
+
+[接入 Skill](skills/pavodb-integrate/SKILL.md) 提供独立 Rust、Python 和 TypeScript 消费项目模板、数据库迁移、参数绑定和证据核对步骤。在本仓根目录执行以下命令可给当前用户安装链接。保留此检出，在支持 Skill 的新 Codex 会话中使用 `$pavodb-integrate`。
 
 ```bash
 dest="${CODEX_HOME:-$HOME/.codex}/skills/pavodb-integrate"
