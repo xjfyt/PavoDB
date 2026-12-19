@@ -108,7 +108,7 @@ fn inspect(path: &std::path::Path, after: u64) -> Result<()> {
 
 - 首次传入 `after = 0`。后续从上页末行的 `_id` 继续，节点和关系游标分开。`get(RecordKind::Node, id, &budget)` 在身份不存在时返回 `Ok(None)`。物理身份不能替代业务主键。
 - 句柄持有只读文件和固定快照，不能与同一文件的写者同时使用。打开时核对表定义、计数和声明大小，访问时核对实体类型、身份、字段与关系两端。关系可能额外读取两个节点，预算累计计入被解码的记录字节。同一预算在多次调用间共享，首个错误终止该迭代器。
-- 未访问的记录、全库主键唯一性与逻辑总字节精确值仍须完整重开验证。已输出的部分行不会因后续错误撤回。常规 Cypher 查询、遍历和写事务仍用完整快照。
+- 用 `reader.verify_indexes(&budget)` 从实体逐键复核主键、出入边和逻辑总字节，未建索引时会报错。对已关闭的 v2 副本可用 `RecordReader::rebuild_indexes(path, options, &budget)` 以单个同步事务重建。详细边界和失败恢复见[索引维护](../../prototypes/storage/INDEX.md)。已输出的部分行不会因后续错误撤回。常规 Cypher 查询、遍历和写事务仍用完整快照。
 - `has_indexes()` 报告当前文件能否直接定位。`get_by_primary_key(label, &key, &budget)` 按标签和有类型的主键查找。`adjacent_edges(id, Direction::Out, after, &budget)` 按边身份递增返回，`checked_neighbors` 同时给出对应的另一端节点。`Direction::In` 查看入边，`Direction::Both` 合并两个方向并保留每条平行边，自环只返回一次。旧文件可回退到记录扫描。
 - [DiskQuery](../../crates/pavodb/DISK_QUERY.md) 用独立只读入口在磁盘上执行有界查询子集。`DiskQuery::open_with_options(path, options)?.execute(query, params, &budget)` 使用同一目录绑定。不支持的形状直接报错，输入按需解码，最终输出仍在内存中收集。
 

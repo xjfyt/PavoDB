@@ -82,6 +82,7 @@ fn legacy_rewrite_invalidates_equal_stamp_and_next_write_rebuilds() -> Result<()
             let r = RecordReader::open(&f.0)?;
             assert_eq!(r.has_indexes(), indexed);
             let b = Budget::new(500, 50000);
+            assert_eq!(r.verify_indexes(&b).is_ok(), indexed);
             assert!(r.get_by_primary_key("N", &json!(1), &b)?.is_none());
             assert_eq!(r.get_by_primary_key("N", &json!(9), &b)?.unwrap()["_id"], 1);
             assert!(r.adjacent_edges(1, Direction::Out, 0, &b)?.next().is_none());
@@ -158,7 +159,118 @@ fn index_mismatch_is_rejected_on_seek_open_and_write() -> Result<()> {
         tx.graph().insert_node_id("N", node(3))?;
         assert!(tx.commit().is_err());
         assert_eq!(Store::open_read_only(&f.0)?.snapshot()?.nodes.len(), 2);
+        rebuild(&f, &Budget::default())?;
+        RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
     }
+    Ok(())
+}
+
+fn rebuild(f: &Fixture, b: &Budget) -> Result<()> {
+    RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), b)
+}
+
+#[test]
+fn same_size_swaps_require_full_verification_and_rebuild_is_atomic() -> Result<()> {
+    for index in ["primary", "_src", "_dst"] {
+        let f = Fixture::new();
+        let store = create(&f)?;
+        raw_write(&store, |tx| {
+            match index {
+                "primary" => {
+                    let key = primary_key("N", &json!(1), &Budget::default())?;
+                    tx.open_table(PRIMARY)
+                        .map_err(storage)?
+                        .insert(key.as_slice(), 2)
+                        .map_err(storage)?;
+                }
+                _ => {
+                    let (def, current, other) = if index == "_src" {
+                        (OUT, 1, 2)
+                    } else {
+                        (IN, 2, 1)
+                    };
+                    let mut table = tx.open_table(def).map_err(storage)?;
+                    table.remove((current, 3)).map_err(storage)?;
+                    table.insert((other, 3), ()).map_err(storage)?;
+                }
+            }
+            Ok(())
+        })?;
+        drop(store);
+        let detect = || -> Result<()> {
+            let r = RecordReader::open(&f.0)?;
+            assert!(r.has_indexes());
+            let error = r.verify_indexes(&Budget::default()).unwrap_err();
+            assert!(error.message.contains(index), "{error}");
+            Ok(())
+        };
+        detect()?;
+        // Stop midway, after replacing tables and staging the first key.
+        assert_eq!(
+            rebuild(&f, &Budget::new(1, 4096)).unwrap_err().stage,
+            "budget"
+        );
+        detect()?;
+        let before = Store::open_read_only(&f.0)?.snapshot()?;
+        rebuild(&f, &Budget::default())?;
+        RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
+        assert_eq!(Store::open_read_only(&f.0)?.snapshot()?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn maintenance_rejects_duplicate_entities_without_publishing_partial_indexes() -> Result<()> {
+    let f = Fixture::new();
+    let store = create(&f)?;
+    raw_write(&store, |tx| {
+        let mut table = tx.open_table(records::NODES).map_err(storage)?;
+        let old = table.get(2).map_err(storage)?.unwrap().value().to_vec();
+        let mut row: Value = serde_json::from_slice(&old).unwrap();
+        row["key"] = json!(1);
+        let bytes = serde_json::to_vec(&row).unwrap();
+        assert_eq!(bytes.len(), old.len());
+        table.insert(2, bytes.as_slice()).map_err(storage)?;
+        Ok(())
+    })?;
+    drop(store);
+    assert_eq!(
+        rebuild(&f, &Budget::default()).unwrap_err().stage,
+        "storage"
+    );
+    let reader = RecordReader::open(&f.0)?;
+    assert!(reader.verify_indexes(&Budget::default()).is_err());
+    assert!(
+        reader
+            .get_by_primary_key("N", &json!(2), &Budget::default())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn maintenance_requires_known_v2_and_exclusive_access_and_obeys_cancellation() -> Result<()> {
+    let f = Fixture::new();
+    let b = Budget::default();
+    assert!(rebuild(&f, &b).is_err() && !f.0.exists());
+    let store = create(&f)?;
+    assert!(rebuild(&f, &b).is_err());
+    drop(store);
+    let r = RecordReader::open(&f.0)?;
+    assert!(rebuild(&f, &b).is_err());
+    b.cancel();
+    assert_eq!(r.verify_indexes(&b).unwrap_err().stage, "cancelled");
+    drop(r);
+    assert_eq!(rebuild(&f, &b).unwrap_err().stage, "cancelled");
+    assert!(
+        RecordReader::rebuild_indexes(&f.0, StoreOptions::new(1)?, &Budget::default()).is_err()
+    );
+    RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
+    let legacy = Fixture::new();
+    crate::disk::make_legacy(&legacy.0, &Graph::default())?;
+    let bytes = std::fs::read(&legacy.0).unwrap();
+    assert!(rebuild(&legacy, &Budget::default()).is_err());
+    assert_eq!(std::fs::read(&legacy.0).unwrap(), bytes);
     Ok(())
 }
 

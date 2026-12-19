@@ -41,6 +41,20 @@ pub(super) fn open_reader(path: &Path) -> Result<ReadOnlyDatabase> {
         .map_err(storage)
 }
 
+/// Take one exclusive lock for the entire maintenance operation. Unlike a
+/// normal writable open this does not materialize the graph or create a file.
+pub(super) fn open_maintenance(path: &Path) -> Result<Database> {
+    let (backend, _) = Payload::open(path, Mode::Existing)?;
+    if backend.header_size == 16 {
+        return Err(storage("index maintenance requires a v2 file"));
+    }
+    Database::builder()
+        .set_cache_size(16 * 1024 * 1024)
+        .set_check_integrity_on_open(true)
+        .create_with_backend(backend)
+        .map_err(storage)
+}
+
 impl Disk {
     pub(super) fn open(path: &Path, mode: Mode, options: StoreOptions) -> Result<(Self, Graph)> {
         let (backend, fresh) = Payload::open(path, mode)?;

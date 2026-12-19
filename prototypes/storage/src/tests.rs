@@ -23,7 +23,7 @@ impl Drop for Fixture {
     }
 }
 
-fn seed(graph: &mut Graph) -> Result<(u64, u64)> {
+pub(super) fn seed(graph: &mut Graph) -> Result<(u64, u64)> {
     graph.create_table(
         Schema {
             constraints: Default::default(),

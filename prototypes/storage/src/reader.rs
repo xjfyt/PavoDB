@@ -8,6 +8,7 @@ use redb::{
 };
 use std::path::Path;
 
+mod maintenance;
 mod seek;
 
 type Table = ReadOnlyTable<u64, &'static [u8]>;
@@ -50,7 +51,7 @@ pub struct RecordReader {
     edges: Table,
     indexes: Option<index::Tables>,
     // Release the tables and their read transaction before closing the file.
-    _db: ReadOnlyDatabase,
+    _db: Option<ReadOnlyDatabase>,
 }
 
 impl RecordReader {
@@ -61,10 +62,19 @@ impl RecordReader {
     pub fn open_with_options(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
         let db = disk::open_reader(path.as_ref())?;
         let tx = db.begin_read().map_err(storage)?;
-        let stamp = records::read_stamp(&tx, options)?;
+        let mut reader = Self::from_records(&tx, options)?;
+        reader.indexes = index::open(&tx, reader.stamp())?;
+        reader._db = Some(db);
+        Ok(reader)
+    }
+
+    // Rebuilding a damaged index must not depend on opening that index.
+    // In that case the caller holds the exclusive database for this snapshot.
+    fn from_records(tx: &redb::ReadTransaction, options: StoreOptions) -> Result<Self> {
+        let stamp = records::read_stamp(tx, options)?;
         let [epoch, high_water_mark, tables, nodes, edges, logical_bytes] = stamp;
         let mut used = 0;
-        let schemas = records::read_catalog(&tx, &mut used, logical_bytes)?;
+        let schemas = records::read_catalog(tx, &mut used, logical_bytes)?;
         let ns = tx.open_table(records::NODES).map_err(storage)?;
         let es = tx.open_table(records::EDGES).map_err(storage)?;
         let entity_bytes = logical_bytes.checked_sub(used).ok_or_else(inconsistent)?;
@@ -98,9 +108,21 @@ impl RecordReader {
             entity_bytes,
             nodes: ns,
             edges: es,
-            indexes: index::open(&tx, stamp)?,
-            _db: db,
+            indexes: None,
+            _db: None,
         })
+    }
+
+    fn stamp(&self) -> [u64; 6] {
+        let i = self.info;
+        [
+            i.epoch,
+            i.high_water_mark,
+            self.catalogue.tables.len() as u64,
+            i.nodes,
+            i.edges,
+            i.logical_bytes,
+        ]
     }
 
     pub fn info(&self) -> RecordInfo {

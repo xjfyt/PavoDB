@@ -110,26 +110,13 @@ impl<'tx> Writer<'tx> {
         old: &Graph,
         prior: Option<&[u8]>,
     ) -> Result<Self> {
-        let seal = tx.open_table(STAMP).map_err(storage)?;
         let rebuilding = prior.and_then(|p| p.last()) != Some(&INDEXED_END);
-        if rebuilding && prior.is_some() {
-            // Legacy update or first indexed commit in an older file. Type
-            // check before replacing our derived tables, never touch entities.
-            tx.delete_table(tx.open_table(PRIMARY).map_err(storage)?)
-                .map_err(storage)?;
-            tx.delete_table(tx.open_table(OUT).map_err(storage)?)
-                .map_err(storage)?;
-            tx.delete_table(tx.open_table(IN).map_err(storage)?)
-                .map_err(storage)?;
-        }
-        let writer = Self {
-            primary: tx.open_table(PRIMARY).map_err(storage)?,
-            outgoing: tx.open_table(OUT).map_err(storage)?,
-            incoming: tx.open_table(IN).map_err(storage)?,
-            seal,
-            rebuilding,
-            key: Vec::new(),
+        let mut writer = if rebuilding && prior.is_some() {
+            Self::empty(tx)?
+        } else {
+            Self::open(tx)?
         };
+        writer.rebuilding = rebuilding;
         if !rebuilding {
             let recorded = writer
                 .seal
@@ -139,14 +126,38 @@ impl<'tx> Writer<'tx> {
             if Some(recorded.value()) != prior {
                 return Err(inconsistent());
             }
-            writer.check_counts(old)?;
+            writer.check_counts(old.nodes.len() as u64, old.edges.len() as u64)?;
         }
         Ok(writer)
     }
 
-    fn check_counts(&self, graph: &Graph) -> Result<()> {
-        let edges = graph.edges.len() as u64;
-        if self.primary.len().map_err(storage)? != graph.nodes.len() as u64
+    fn open(tx: &'tx WriteTransaction) -> Result<Self> {
+        Ok(Self {
+            primary: tx.open_table(PRIMARY).map_err(storage)?,
+            outgoing: tx.open_table(OUT).map_err(storage)?,
+            incoming: tx.open_table(IN).map_err(storage)?,
+            seal: tx.open_table(STAMP).map_err(storage)?,
+            rebuilding: false,
+            key: Vec::new(),
+        })
+    }
+
+    pub(super) fn empty(tx: &'tx WriteTransaction) -> Result<Self> {
+        // Type check before replacing our derived tables. The old tables
+        // remain visible until the entire replacement commits.
+        tx.delete_table(tx.open_table(PRIMARY).map_err(storage)?)
+            .map_err(storage)?;
+        tx.delete_table(tx.open_table(OUT).map_err(storage)?)
+            .map_err(storage)?;
+        tx.delete_table(tx.open_table(IN).map_err(storage)?)
+            .map_err(storage)?;
+        tx.delete_table(tx.open_table(STAMP).map_err(storage)?)
+            .map_err(storage)?;
+        Self::open(tx)
+    }
+
+    fn check_counts(&self, nodes: u64, edges: u64) -> Result<()> {
+        if self.primary.len().map_err(storage)? != nodes
             || self.outgoing.len().map_err(storage)? != edges
             || self.incoming.len().map_err(storage)? != edges
         {
@@ -213,7 +224,11 @@ impl<'tx> Writer<'tx> {
                 self.change(graph, false, edge, true)?;
             }
         }
-        self.check_counts(graph)?;
+        self.seal(graph.nodes.len() as u64, graph.edges.len() as u64, stamp)
+    }
+
+    pub(super) fn seal(mut self, nodes: u64, edges: u64, stamp: &[u8]) -> Result<()> {
+        self.check_counts(nodes, edges)?;
         self.seal.insert(0, stamp).map_err(storage)?;
         Ok(())
     }

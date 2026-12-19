@@ -67,6 +67,18 @@ target/debug/pavo --disk-query "$dir/demo.pavo" --params '{"k":2}' --format csv 
 - 必须提供路径及 `-c/--execute`。可附加 `--params` 或 `--params-file`、`--format`、`--max-graph-bytes`，也可显式附加 `--read-only` 与 `--existing`。不接受写操作、冒号命令、脚本、标准输入、`--create`、`--atomic` 或 `--copy`。
 - 默认预算为 200 万步、128 MiB 累计计费字节。此模式可单独使用 `--query-bytes N` 将字节预算设为正整数。例如在 64 位机器上对 260 MiB 数据全表计数，可同时指定 `--max-graph-bytes 274726912 --query-bytes 536870912`。前者限制文件逻辑大小，后者包含扫描已解码记录与结果的累计开销。两项均无法直接限定进程驻留内存。输出结果仍在内存中汇集，大批导出优先使用 `--records`。
 
+### 4、离线验证和重建磁盘索引
+
+只对已关闭的 v2 文件进行操作。维护前保留已关闭的一致备份，在副本演练。用下列命令逐键核对主键、出边和入边，并在索引缺失或陈旧时从实体重新建立。
+
+```bash
+pavo --indexes verify graph.pavo
+pavo --indexes rebuild graph.pavo
+pavo --indexes verify graph.pavo
+```
+
+两种命令均可附加 `--max-graph-bytes N` 和 `--query-bytes N`，前者沿用库容量限制，后者限制维护时累计计费的解码字节，未指定时累计预算为平台 `usize::MAX`。边的端点可能被多次读取，计费可超过文件逻辑大小。`verify` 严格只读。`rebuild` 持有排他锁，只更换派生索引和对应元数据，实体无效时失败。若同步提交时遇到中断，关闭后重开检查，详见[磁盘索引](../../prototypes/storage/INDEX.md)。
+
 ## 二、浏览器
 
 [启动与协议](../../prototypes/hosts/README.md) 使用 Python 标准库。默认仅提供健康检查，显式选择 `--ui viewer` 后，从新建小图库的关闭副本加载只读查询结果。HTTP 请求只能使用固定模板，不能传 Cypher、路径或写操作。服务只监听本机，无登录和租户隔离，禁止将其暴露到公网。

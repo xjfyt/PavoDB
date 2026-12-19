@@ -1,6 +1,8 @@
 //! PavoDB's local CLI. The legacy stdin protocol still uses one statement per line.
 #[path = "pavo/format.rs"]
 mod format;
+#[path = "pavo/indexes.rs"]
+mod indexes;
 #[path = "pavo/records.rs"]
 mod records;
 #[path = "pavo/script.rs"]
@@ -17,12 +19,14 @@ const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
 pavo --disk-query DATABASE -c QUERY [--query-bytes N] [OPTIONS]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
+pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
 
   --create             Create a new database, failing if the path exists
   --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
-  --query-bytes N      Cumulative byte budget for --disk-query (default 128 MiB)
+  --indexes            Verify all v2 index keys, or exclusively rebuild from records
+  --query-bytes N      Cumulative budget for --disk-query (128 MiB) or --indexes (unlimited)
   --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
   -c, --execute QUERY  Execute one Cypher statement
   -f, --file PATH      Execute a UTF-8, semicolon-delimited script
@@ -189,7 +193,11 @@ impl Options {
             if [source, target].iter().any(|path| {
                 matches!(
                     path.as_str(),
-                    "" | ":memory:" | "--max-graph-bytes" | "--disk-query" | "--query-bytes"
+                    "" | ":memory:"
+                        | "--max-graph-bytes"
+                        | "--disk-query"
+                        | "--query-bytes"
+                        | "--indexes"
                 )
             }) {
                 return Err("--copy requires a file and a new directory".into());
@@ -365,6 +373,9 @@ fn run() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "--records") {
         return records::run(&args[1..]);
+    }
+    if args.first().is_some_and(|s| s == "--indexes") {
+        return indexes::run(&args[1..]);
     }
     let opts = Options::parse(args)?;
     let store = opts.store.unwrap_or_default();
