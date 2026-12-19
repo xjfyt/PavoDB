@@ -2,13 +2,13 @@
 
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`scripts/check-docs.py`、`tools/`
 > **维护提示** — 工作区成员、构建工具或校验脚本改变时更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、集中检查
 
 换机后请先看[跨系统验证与交接](02-platform-validation.md)，可在根目录用 `python3 scripts/check-platform.py` 生成验证报告。
 
-在根目录执行。首次构建需要下载 Rust 依赖。默认 `cargo build --locked` 仅构建嵌入式项目及其命令行。全工作区额外包含 C 动态库、独立服务、JSONL 与 Relate 对照，建议独立记录两种耗时。
+在根目录执行。首次构建需要下载 Rust 依赖。默认 `cargo build --locked` 仅构建嵌入式项目及其命令行。全工作区额外包含 C 动态库、独立服务、JSONL、知识扩展与 Relate 对照，建议独立记录两种耗时。
 
 ```bash
 cargo build --locked --workspace
@@ -29,6 +29,7 @@ python3 scripts/check-docs.py
 python3 scripts/test_check_docs.py
 python3 scripts/test_check_platform.py
 python3 -m unittest discover -s crates/pavodb-ffi/tests
+python3 -m unittest discover -s tools/acceptance
 python3 -m unittest discover -s tools/conformance
 python3 -m unittest discover -s tools/migration
 python3 -m unittest discover -s tools/bench
@@ -60,6 +61,14 @@ do
   .local/oracle/bin/python tools/conformance/expressions.py --suite conditional --runner target/debug/pavo-runner --reference "$ref" --report "$reports/conditional-$ref.json"
   .local/oracle/bin/python tools/conformance/run.py --runner target/debug/pavo-relate --reference "$ref" --report "$reports/a-$ref.json"
 done
+```
+
+独立验收按[核心与扩展清单](03-core-acceptance.md)和[外部语料说明](../../tools/semantics/README.md)分别运行。语义比较器的单元测试需上文所述的固定 RDFLib 环境。
+
+```bash
+python3 -m unittest discover -s tools/semantics
+python3 tools/acceptance/run_core.py --bin-dir target/debug --report "$reports/core.json"
+python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 ```
 
 ## 三、范围
