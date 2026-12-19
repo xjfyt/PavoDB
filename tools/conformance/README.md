@@ -36,3 +36,24 @@ python3 tools/conformance/expressions.py --runner target/debug/pavo-runner --ref
 - `reference.py kuzu` 与 `reference.py ladybug` 支持 JSONL 的 open、execute、fetch、begin、commit、rollback、cancel 和 close。按包版本及原生版本核验，标准错误保留诊断。错误阶段依据部分原版异常文本归类，未知异常保留为 execute。直接场景的结果分别对固定预期断言，原版若有差异，保留两份记录并阻止将该场景记为通过。
 - C23、C24 需显式指定 `--storage-tests`，调用当前工作区路线 B 的两项 Rust 测试，要求本地源码和候选二进制来自同次构建。C28–30 调用故障工具，C31–35 需要指定原版才能调用往返工具，迁移中断后未认证的编号保留 blocked。C36–40 调用 HTTP 只读宿主用例。缺失外部入口记为 not-run。
 - 当前 JSON 层可区分布尔、整数、浮点、字符串、空值和行重数。暂不验证原生数值位宽、复杂时态类型、所有错误分类、事务隔离级别或 openCypher 全集。报告可能包含本机错误路径，只存本地。
+
+## 四、独立 Cypher 用例与可选 Neo4j 对照
+
+[行为用例](cypher.py)用 13 组自编断言检查 openCypher 常用语义，独立于 M1 分母。覆盖 NULL、可选匹配、分组、含空值的分页、平行边和零跳到两跳路径、映射增量更新、删除属性与回滚。每组在 PavoDB 临时文件建表，显式事务内构造合成数据并检查读写结果，回滚后再次断言零节点。路径图无环，未覆盖重复使用同一条边的方言差异。这里未执行官方 TCK。
+
+默认模式只需要 Python 标准库和已构建的候选进程。以下命令在仓库根目录使用，Windows 可将候选名写成 `target/debug/pavo-runner.exe`。
+
+```bash
+python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --report cypher-local.json
+```
+
+要验证实际 Neo4j 行为，可在独立环境安装[官方 Python 驱动](https://neo4j.com/docs/python-manual/current/transactions/)。使用一次性的本机测试实例，预先提供名称为 `pavotest` 的独立空库和可读写该库的 `neo4j` 测试账号。不要使用生产实例、端口转发、真实数据、共享库或并发写入。仅为该次命令设置环境变量 `PAVO_NEO4J_TEST_PASSWORD`，不要把值放进命令行、报告或源码。工具不创建、清空或删除数据库。
+
+```bash
+python3 -m pip install 'neo4j>=5.26,<7'
+python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-local --neo4j-port 7687 --report cypher-pair.json
+```
+
+- 仅传入 `--neo4j-local` 时才会启动[参考子进程](neo_local.py)。固定直连 `bolt://127.0.0.1`，默认端口 7687。每组向参考库发出语句前先在同一事务检查全库无节点。只有候选执行表定义，双方使用同一组合成数据和相同查询。参考端没有提交路径，每次显式回滚，再用新事务复核。回滚不保证收回 Neo4j 分配的内部标识或标签令牌。参考端超时、空库检查失败或异常中断时检查实例状态并丢弃测试实例。
+- 两端按列名、列序、JSON 类型和行重数核对。排序用例另核对行序。报告记录运行器及输入摘要、候选完整步骤和两端答复。参考答复从合成数据开始编号，不含候选的打开、DDL、事务控制和关闭操作。连接成功后记录[驱动、服务器与协议版本](https://neo4j.com/docs/api/python-driver/current/api.html)。`complete` 仅表示完成参考执行，逐项状态以 `cases` 和 `counts` 为准。
+- 报告路径须为新文件。默认通过标记为 `candidate-only`，参考标记为 `skipped`。显式对照要求双方都符合独立断言，只有该项可计为 `shared`。差异、参考包缺失、未提供密码、非空库或超时均返回非零。参考进程限时 120 秒。不要把仅候选通过记作 Neo4j 验证通过。此工具未验证 PavoDB 接受 Bolt 连接，真实 Neo4j、Windows 和 Linux 的结果待单独记录。
