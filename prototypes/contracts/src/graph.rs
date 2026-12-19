@@ -289,13 +289,10 @@ impl Graph {
         }
         Ok(())
     }
-    fn inspect_entity(
-        &self,
-        is_node: bool,
-        id: u64,
-        v: &Value,
-        build: Option<&mut Indexes>,
-    ) -> Result<()> {
+    /// Check a single stored entity against a validated catalogue. Adjacency
+    /// and uniqueness require separate checks against the surrounding data.
+    #[doc(hidden)]
+    pub fn check_record(&self, is_node: bool, id: u64, v: &Value) -> Result<&Schema> {
         if id == 0
             || id > self.next_id
             || v["_id"] != id
@@ -316,6 +313,18 @@ impl Graph {
                 return Err(corrupt());
             }
         }
+        Ok(schema)
+    }
+
+    fn inspect_entity(
+        &self,
+        is_node: bool,
+        id: u64,
+        v: &Value,
+        build: Option<&mut Indexes>,
+    ) -> Result<()> {
+        let schema = self.check_record(is_node, id, v)?;
+        let label = schema.name.as_str();
         if let Some(pk) = &schema.primary_key {
             if let Some(idx) = build {
                 idx.add(label, &v[pk], id)?;

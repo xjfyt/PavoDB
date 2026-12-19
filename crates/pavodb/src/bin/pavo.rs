@@ -1,6 +1,8 @@
 //! PavoDB's local CLI. The legacy stdin protocol still uses one statement per line.
 #[path = "pavo/format.rs"]
 mod format;
+#[path = "pavo/records.rs"]
+mod records;
 #[path = "pavo/script.rs"]
 mod script;
 
@@ -13,6 +15,7 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
+pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 
   --create             Create a new database, failing if the path exists
   --existing           Open an existing database, never create on a typo
@@ -329,6 +332,9 @@ fn run() -> Result<()> {
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
         return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "--records") {
+        return records::run(&args[1..]);
     }
     let opts = Options::parse(args)?;
     let store = opts.store.unwrap_or_default();

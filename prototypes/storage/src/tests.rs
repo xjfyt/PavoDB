@@ -602,3 +602,52 @@ fn no_op_writes_preserve_the_snapshot_but_not_an_advanced_watermark() -> Result<
 }
 
 mod capacity;
+
+#[test]
+fn record_reader_is_lazy_and_rejects_invalid_visited_records() -> Result<()> {
+    use crate::{Disk, RecordKind, RecordReader, records};
+    use pavodb_contracts::Budget;
+    for (table, id, damaged) in [
+        (records::NODES, 2, json!({"_id":2, "_label":"V","id":null})),
+        (
+            records::EDGES,
+            4,
+            json!({"_id":4,"_label":"E","_src":1,"_dst":7}),
+        ),
+    ] {
+        let file = Fixture::new();
+        let store = Store::create_new(&file.0)?;
+        let mut tx = store.begin()?;
+        seed(tx.graph())?;
+        tx.commit()?;
+        let Some(Disk::Writable(db)) = &store.0.disk else {
+            unreachable!()
+        };
+        let write = db.begin_write().map_err(storage)?;
+        let encoded = serde_json::to_vec(&damaged).unwrap();
+        write
+            .open_table(table)
+            .map_err(storage)?
+            .insert(id, encoded.as_slice())
+            .map_err(storage)?;
+        write.commit().map_err(storage)?;
+        drop(store);
+        let r = RecordReader::open(&file.0)?;
+        let budget = Budget::default();
+        assert!(r.get(RecordKind::Node, 1, &budget)?.is_some());
+        assert!(r.get(RecordKind::Edge, 3, &budget)?.is_some());
+        // A broken target invalidates the referencing edge too.
+        assert_eq!(
+            r.get(RecordKind::Edge, 4, &budget).unwrap_err().stage,
+            "storage"
+        );
+        drop(r);
+        assert!(Store::open_read_only(&file.0).is_err());
+    }
+    let file = Fixture::new();
+    assert!(RecordReader::open(&file.0).is_err());
+    assert!(!file.0.exists());
+    crate::disk::make_legacy(&file.0, &Graph::default())?;
+    assert!(RecordReader::open(&file.0).is_err());
+    Ok(())
+}

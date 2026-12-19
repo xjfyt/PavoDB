@@ -74,6 +74,30 @@ RETURN n.id, n.name
 
 容量不写入文件，超过默认值的库每次打开均须显式指定足够的额度。v1 按原 64 MiB 只读约定。内存图不受磁盘容量限制。提高容量前应给全部记录、索引、写快照和查询分配预留内存。C ABI v1 当前使用默认容量。
 
+### 2、只读按需访问
+
+[RecordReader](../../prototypes/storage/src/reader.rs) 用于已关闭的 v2 文件。只加载表定义，不构造全图和邻接索引。`get` 按物理身份读取，`scan` 从指定身份之后顺序读取，可通过 `take` 提前停止。示例中调用方提供自己的路径。
+
+```rust
+use pavodb::{Budget, RecordKind, RecordReader, Result, StoreOptions};
+
+fn inspect(path: &std::path::Path, after: u64) -> Result<()> {
+    let options = StoreOptions::new(512 * 1024 * 1024)?;
+    let reader = RecordReader::open_with_options(path, options)?;
+    let budget = Budget::default();
+    println!("{} nodes", reader.info().nodes);
+    for row in reader.scan(RecordKind::Node, after, &budget)?.take(100) {
+        let node = row?;
+        println!("{}", node["_id"]);
+    }
+    Ok(())
+}
+```
+
+- 首次传入 `after = 0`。后续从上页末行的 `_id` 继续，节点和关系游标分开。`get(RecordKind::Node, id, &budget)` 在身份不存在时返回 `Ok(None)`。物理身份不能替代业务主键。
+- 句柄持有只读文件和固定快照，不能与同一文件的写者同时使用。打开时核对表定义、计数和声明大小，访问时核对实体类型、身份、字段与关系两端。关系可能额外读取两个节点，预算累计计入被解码的记录字节。同一预算在多次调用间共享，首个错误终止该迭代器。
+- 未访问的记录、全库主键唯一性与逻辑总字节精确值仍须完整重开验证。已输出的部分行不会因后续错误撤回。常规 Cypher 查询、遍历和写事务仍用完整快照。
+
 ## 六、批量写入与逻辑计划
 
 - [批量 API 与示例](../../crates/pavodb/src/bulk.rs)接收 `session.bulk_insert(nodes, edges, &budget)`，直接处理迭代器，先写 `BulkNode` 再写 `BulkEdge`。边用 `(表名, 主键值)` 指定两端，保留整数或字符串类型。目标表需要提前声明。重复主键、端点缺失、约束或预算错误回滚整批。`try_bulk_insert` 可接收有失败返回值的行解码器。迭代器工作期间占用单写者，取消点在行之间。大输入按事务规模选择分批策略。

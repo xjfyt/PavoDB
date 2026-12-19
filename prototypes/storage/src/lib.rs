@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod disk;
+mod reader;
 mod records;
+pub use reader::{RecordInfo, RecordKind, RecordReader};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -29,6 +29,18 @@ pub(super) enum Disk {
     ReadOnly { _handle: ReadOnlyDatabase },
 }
 
+pub(super) fn open_reader(path: &Path) -> Result<ReadOnlyDatabase> {
+    let (backend, _) = Payload::open(path, Mode::ReadOnly)?;
+    if backend.header_size == 16 {
+        return Err(storage("record access requires a v2 file"));
+    }
+    Database::builder()
+        .set_cache_size(16 * 1024 * 1024)
+        .set_check_integrity_on_open(true)
+        .open_read_only_with_backend(backend)
+        .map_err(storage)
+}
+
 impl Disk {
     pub(super) fn open(path: &Path, mode: Mode, options: StoreOptions) -> Result<(Self, Graph)> {
         let (backend, fresh) = Payload::open(path, mode)?;

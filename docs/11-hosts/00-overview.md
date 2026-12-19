@@ -38,6 +38,19 @@ target/debug/pavo --read-only "$dir/demo.pavo" --format table \
 - 独占一行的命令有 `:tables`、`:stats`、`:schema V`、`:procedures`、`:explain QUERY`、`:begin`、`:begin read`、`:commit`、`:rollback` 和 `:help`。普通交互可用 `:quit`。文件复制使用独立入口 `pavo --copy SOURCE NEW_DIRECTORY`。
 - `--atomic` 让整段输入共享事务，不能与手工事务命令混合，输出在成功退出前为暂定。脚本首错或事务未关闭时退出失败，回滚未提交内容。未加 `--atomic` 时先前提交仍保留。新文件在执行脚本前已创建，失败回滚不会删除文件。
 
+### 2、按需查看 v2 文件
+
+以下命令用于检查已关闭的文件。只读打开，校验目录和计数，逐行输出所访问的 JSON 记录。普通 Cypher 会话、事务和内存库不使用这条入口。
+
+```bash
+pavo --records info graph.pavo
+pavo --records nodes graph.pavo --limit 100
+pavo --records nodes graph.pavo --after 136 --limit 100
+pavo --records edges graph.pavo --max-graph-bytes 536870912
+```
+
+`--after` 是上一页最后一条记录的内部 `_id`，不含该值。节点与关系分别续读。身份可能不连续，不要用行数推算下一页。翻页间应保持同一份离线副本不变。失败时可能已写出部分行，须检查退出码并丢弃不完整导出。完整性边界与 Rust 示例见 [RecordReader](../10-developer-api/00-overview.md)。
+
 ## 二、浏览器
 
 [启动与协议](../../prototypes/hosts/README.md) 使用 Python 标准库。默认仅提供健康检查，显式选择 `--ui viewer` 后，从新建小图库的关闭副本加载只读查询结果。HTTP 请求只能使用固定模板，不能传 Cypher、路径或写操作。服务只监听本机，无登录和租户隔离，禁止将其暴露到公网。
