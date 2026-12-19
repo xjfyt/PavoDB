@@ -21,7 +21,7 @@ def encode(data):
 
 def exchange(runner, database, requests, *, read_only=False):
     """Bound the whole exchange and each response. Keep only complete results."""
-    options = {"existing": True, "readOnly": True} if read_only else {}
+    options = {"existing": True, "readOnly": True, "ordinaryOnly": True} if read_only else {}
     commands = [dict(op="open", path=str(database), **options), *requests, dict(op="close")]
     results = []
     with subprocess.Popen([runner], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:

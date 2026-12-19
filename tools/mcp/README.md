@@ -2,7 +2,7 @@
 
 > **对应代码** — [标准输入输出服务](server.py) · [进程回归](test_mcp.py) · [Python 客户端](../python/pavodb.py)
 > **维护提示** — 调整消息版本、权限、工具参数、进程生命周期或预算时同步更新配置和回归
-> **最后验证** — 2026-12-19（接口复核，运行结果见集中验证）
+> **最后验证** — 2026-12-20
 
 ## 一、为 Agent 准备离线图
 
@@ -47,6 +47,8 @@ python3 -I "$PWD/tools/mcp/server.py" --runner "$PWD/target/debug/pavo-runner" -
 所有工具接受 `limit`，默认 50 行，可选 1–500。返回的 `structuredContent` 与文本中的 JSON 一致，包含有序的 `columns` 和 `rows` 以及是否还有结果的 `truncated`。截断时应缩小范围，或在查询内稳定排序后自行分页。校验错误或截断均不能证明图中没有违规。JSON 保留 INT64 数字，精确读取大整数时使用支持该精度的解析器。
 
 ## 三、协议和资源边界
+
+每次调用在专用只读进程打开时指定 `ordinaryOnly: true`，在目录、查询、分析、证据及推理执行前统一拒绝知识账本专用库。拒绝结果为 `[forbidden]`，不返回原始目录或诊断细节。该设置不提供普通图的细粒度授权，只可接入当前使用者已获全图读取许可的离线副本。参见[运行器协议](../../prototypes/runner/README.md)和[跨宿主回归](../acceptance/ledger_hosts.py)。
 
 按 MCP [初始化与协商](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)、[stdio 传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)和[工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)实现工具子集，支持 `2025-11-25` 和 [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)。客户端发送 `initialize` 后等待响应，再发送 `notifications/initialized`。支持 `ping`、单页 `tools/list` 和 `tools/call`。仅用 UTF-8 JSON-RPC 2.0，每行一个消息。ID 使用唯一整数或短字符串，最长 256 字节。无任务扩展或批量消息。
 

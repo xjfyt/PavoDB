@@ -48,6 +48,18 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot preserve property constraints"):
             describe(Source())
 
+    def test_dedicated_tables_never_enter_ordinary_bundles(self):
+        for name in ["PavoKnowledgeMeta", "pAvOkNoWlEdGeCoMmIt"]:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "dedicated knowledge catalog"):
+                catalog([{**SCHEMA[0], "name": name}])
+
+        class PartialSource:
+            def scan(self, _stmt):
+                return [[0, "PavoKnowledgeCommit", "NODE", ""]]
+
+        with self.assertRaisesRegex(ValueError, "dedicated knowledge catalog"):
+            describe(PartialSource())
+
     def test_order_and_parallel_rows(self):
         bundle = Bundle(self.out, self.sha)
         self.assertEqual([s["count"] for s in bundle.shards], [2, 1, 1, 2])

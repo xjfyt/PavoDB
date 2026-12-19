@@ -136,6 +136,10 @@ class Reader(Session):
             self._timeout = task.deadline - time.monotonic()
             if self._timeout <= 0:
                 raise PavoError("timeout", "deadline exceeded")
+            if op == "open":
+                # Check inside the pinned read-only process before any query,
+                # including procedures or first-page truncation.
+                fields["ordinaryOnly"] = True
             reply = super()._rpc(op, **fields)
             if op == "execute" and reply["more"]:
                 raise FirstPage(reply)
@@ -173,6 +177,7 @@ class Call:
                 return success(output.columns, output.rows, False)
         except PavoError as exc:
             hints = {
+                "forbidden": "Dedicated catalogs are unavailable through this host.",
                 "transaction": "Only read-only statements are permitted.",
                 "storage": "Check the offline copy, format and file lock.",
                 "timeout": "Deadline exceeded. Reduce the query scope.",

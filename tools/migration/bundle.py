@@ -38,11 +38,18 @@ def identifier(value):
     return value
 
 
+def table_name(value):
+    name = identifier(value)
+    require(name.lower() not in {"pavoknowledgemeta", "pavoknowledgecommit"},
+            "dedicated knowledge catalog requires the ledger API")
+    return name
+
+
 def catalog(schema):
     tables = {}
     for table in schema:
         require(set(table) == {"name", "kind", "columns", "ends", "pk"}, "schema fields")
-        name = identifier(table["name"])
+        name = table_name(table["name"])
         require(name not in tables, f"duplicate table {name}")
         columns = {}
         for key, kind in table["columns"]:

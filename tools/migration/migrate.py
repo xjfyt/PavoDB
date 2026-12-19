@@ -14,7 +14,7 @@ import threading
 import time
 
 from bundle import (Bundle, catalog, check_row, encode, file_hash, identifier, require,
-                    streams, write_bundle)
+                    streams, table_name, write_bundle)
 
 
 class Session:
@@ -89,7 +89,7 @@ def connect(runner, path):
 def describe(db):
     schema = []
     for row in db.scan("CALL show_tables() RETURN *"):
-        name = identifier(row[1])
+        name = table_name(row[1])
         require(len(row) < 4 or row[3] != "pavodb:constraints-v1",
                 f"bundle v1 cannot preserve property constraints on {name}")
         schema.append(dict(name=name, kind=row[2], pk=None, columns=[], ends=[]))
