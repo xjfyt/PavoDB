@@ -86,3 +86,15 @@ python3 tools/bench/engine.py --baseline "$base/target/release/pavo-runner" \
 - 默认 2000 点、10000 边、均匀随机种子 42，含自环、平行边及孤点。每轮交替先后顺序，每个进程使用独立临时目录。建表单独提交，装载通过每批 512 条的参数化 UNWIND 与 MATCH 创建关系，在同一写事务完成。`bulkLoad` 含提交，`bulkCommit` 只计该次提交。此项没有调用 Rust 直接导入接口。
 - 每种读查询预热一次。`--lookups` 控制点查、一跳、两跳采样，`--samples` 控制属性扫描、节点与边计数、双键 Top 20、单行属性更新采样。查询和更新计时包括 JSONL 传输和解码。`updateTxn` 从开始事务到写入并提交，`updateCommit` 单独计提交。`reopen` 含新进程启动与索引重建。
 - 校验完整边多重集、排序、按主键点查、邻接与两跳、变更后读及最终只读重开。两侧全部通过才给出 `baselineOverCandidateP50`，大于 1 表示此次候选中位时延更低。热计数可能复用首轮生成的快照直方图。结果包含二进制与合成图摘要，不能代表生产并发、冷启动、其他引擎或其他平台。
+
+## 六、按需读取与访问计划复验
+
+沿用上一节的独立构建方式，将基线提交改为 `6cd6943`。使用与候选相同的工具链和默认特性。
+
+```bash
+python3 tools/bench/planning.py --baseline "$base/target/release/pavo-runner" --runner target/release/pavo-runner
+python3 tools/bench/on_demand.py --cli target/release/pavo --large
+```
+
+- [访问计划](planning.py)对比阈值计数、排序取前 20 条和指定右端主键的一跳查询。每组两个独立文件，每轮交换基线与候选的顺序。输出包含 SHA-256、原始时间和中位数，先核对独立预期，再计入样本。
+- [文件容量](on_demand.py)默认使用 12 个 1 MiB 文本，`--large` 在 64 位构建使用 260 个，至少预留 1168 MiB 临时磁盘空间，并为全量重开预留内存。按需读取与完整重开使用同一个文件，分别运行独立子进程。macOS 另采集最大驻留内存。其他系统需单独采集内存。只输出数据规模和观测结果，不保留数据库。
