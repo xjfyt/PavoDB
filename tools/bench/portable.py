@@ -1,13 +1,18 @@
 """Create, verify and mark closed PavoDB synthetic copies. See PORTABLE.md."""
 import argparse
+from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import platform
+import queue
 import re
 import shutil
 import stat
 import subprocess
+import tempfile
+import threading
 
 from bench import Failure, fingerprint, require
 
@@ -36,6 +41,7 @@ CREATE (:V {id:$tag, title:$receipt, score:42, ready:false});
 MATCH (m:V {id:$tag}),(a:V {id:$root}) CREATE (m)-[:E {rank:5, note:$receipt}]->(a);
 """
 COUNT = "MATCH (n:V) RETURN count(*) AS total"
+TOTAL = {"columns": ["total"], "rows": [[3]]}
 
 
 def params(marker=None):
@@ -212,13 +218,150 @@ def mark(cli, source, sha256, output, marker):
         assert_digest(source, sha256)
 
 
+@contextmanager
+def holder(cli, mode, path):
+    """Wait for a real query reply, not a time delay, before testing contention."""
+    replies = queue.Queue()
+    with subprocess.Popen([str(cli), mode, str(path), "--format", "json", *CAP],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as child:
+        worker = threading.Thread(target=lambda: replies.put(child.stdout.readline(4096)),
+                                  daemon=True)
+        worker.start()
+        try:
+            child.stdin.write((COUNT + "\n").encode())
+            child.stdin.flush()
+            try:
+                line = replies.get(timeout=TIMEOUT)
+            except queue.Empty:
+                raise Failure("fail", "lock holder did not reply") from None
+            require(line.endswith(b"\n"), "lock holder closed or exceeded reply limit")
+            exact(json.loads(line), TOTAL, "lock holder row count")
+            require(child.poll() is None, "lock holder exited early")
+            yield
+            require(child.poll() is None, "lock holder exited during probes")
+            child.stdin.close()
+            require(child.wait(timeout=TIMEOUT) == 0, "lock holder failed on EOF")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            worker.join(timeout=5)
+
+
+def lock_checks(cli, path):
+    with holder(cli, "--existing", path):
+        for mode in ("--existing", "--read-only"):
+            invoke(cli, mode, path, "-c", COUNT, refused=True)
+        invoke(cli, "--indexes", "verify", path, refused=True)
+    exact(invoke(cli, "--existing", path, "-c", COUNT), [TOTAL], "reopened writer")
+    sha = digest(path)
+    with holder(cli, "--read-only", path):
+        exact(invoke(cli, "--read-only", path, "-c", COUNT), [TOTAL], "shared reader")
+        invoke(cli, "--existing", path, "-c", COUNT, refused=True)
+        invoke(cli, "--indexes", "rebuild", path, refused=True)
+    assert_digest(path, sha)
+    return sha
+
+
+def deny_creation(directory):
+    if os.name != "nt":
+        directory.chmod(0o555)
+        return "chmod"
+    # Windows directory READONLY does not prevent creation. Deny only create
+    # file/subdirectory on the brand new disposable child, without inheritance.
+    command = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    if command.is_file():
+        result = subprocess.run([str(command), str(directory), "/deny", "*S-1-1-0:(WD,AD)"],
+                                capture_output=True, timeout=TIMEOUT)
+        if result.returncode == 0:
+            return "temporaryDirectoryAcl"
+    return "aclUnavailable"
+
+
+def blocked(path, mode):
+    try:
+        with path.open(mode):
+            pass
+    except PermissionError:
+        return True
+    if mode == "xb":
+        path.unlink()
+    return False
+
+
+def readonly_checks(cli, path, sha):
+    directory = path.parent / "只读"
+    directory.mkdir()
+    copy = directory / "原件.pavo"
+    copy_new(path, copy, sha)
+    try:
+        copy.chmod(0o444)
+        method = deny_creation(directory)
+        file_denied = blocked(copy, "r+b")
+        create_denied = blocked(directory / "probe", "xb")
+        exact(invoke(cli, "--read-only", copy, "-c", COUNT), [TOTAL], "protected file")
+        check_rows(cli, copy, None)
+        if file_denied:
+            invoke(cli, "--existing", copy, "-c", COUNT, refused=True)
+        if create_denied:
+            new = directory / "不得创建.pavo"
+            invoke(cli, "--create", new, refused=True)
+            require(not os.path.lexists(new), "failed create left a file")
+        assert_digest(copy, sha)
+        return {"readOnlyOpen": "PASS", "directoryMethod": method,
+                "fileWriteDenied": "PASS" if file_denied else "SKIP: file remains writable",
+                "directoryCreateDenied": "PASS" if create_denied else "SKIP: can still create"}
+    finally:
+        # On Windows the disposable ACL forbids only adding files/directories.
+        # Restore READONLY and remove exactly this new child during temp cleanup.
+        directory.chmod(0o700)
+        copy.chmod(0o600)
+
+
+def long_path_checks(cli, path, sha):
+    directory = path.parent.joinpath(*[str(i) + "a" * 89 for i in range(3)])
+    target = directory / "长路径 β.pavo"
+    try:
+        directory.mkdir(parents=True)
+        copy_new(path, target, sha)
+    except OSError as error:
+        if error.errno != errno.ENAMETOOLONG and getattr(error, "winerror", None) != 206:
+            raise
+        return {"longPath": "SKIP: host could not prepare long path"}
+    exact(invoke(cli, "--read-only", target, "-c", COUNT), [TOTAL], "long path read")
+    check_rows(cli, target, None)
+    assert_digest(target, sha)
+    exact(invoke(cli, "--existing", target, "-c", COUNT), [TOTAL], "long path write open")
+    return {"longPath": "PASS", "pathCharacters": len(str(target))}
+
+
+def filesystem(cli, temp_dir):
+    with tempfile.TemporaryDirectory(prefix="pavo-兼容-", dir=temp_dir) as work:
+        path = Path(work).absolute() / "初始 α.pavo"
+        create(cli, path)
+        sha = lock_checks(cli, path)
+        renamed = path.with_name("关闭后 β.pavo")
+        path.rename(renamed)
+        require(not os.path.lexists(path), "old path survived rename")
+        verify(cli, renamed, sha)
+        report = {"exclusiveWriter": "PASS", "sharedReaders": "PASS", "rename": "PASS"}
+        report.update(long_path_checks(cli, renamed, sha))
+        report.update(readonly_checks(cli, renamed, sha))
+        assert_digest(renamed, sha)
+        return report
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("create", "verify", "mark"):
+    for operation in ("create", "verify", "mark", "filesystem"):
         cmd = commands.add_parser(operation, allow_abbrev=False)
         cmd.add_argument("--cli", required=True, type=Path)
-        cmd.add_argument("--file", required=True, type=Path)
+        if operation == "filesystem":
+            cmd.add_argument("--temp-dir", type=Path)
+        else:
+            cmd.add_argument("--file", required=True, type=Path)
         if operation in ("verify", "mark"):
             cmd.add_argument("--sha256", required=True)
             cmd.add_argument("--marker", required=operation == "mark")
@@ -235,15 +378,20 @@ def main(argv=None):
         cli = args.cli.resolve(strict=True)
         require(cli.is_file(), "expected a CLI executable")
         report["cliSha256"] = fingerprint(cli)
-        path = args.file.absolute()
-        if args.operation == "create":
-            result = create(cli, path)
-        elif args.operation == "verify":
-            result = verify(cli, path, args.sha256, args.marker)
+        if args.operation == "filesystem":
+            result = filesystem(cli, args.temp_dir)
+            incomplete = any(str(v).startswith("SKIP:") for v in result.values())
         else:
-            result = mark(cli, path, args.sha256, args.output.absolute(), args.marker)
-        report.update(result, status="PASS")
-        code = 0
+            incomplete = False
+            path = args.file.absolute()
+            if args.operation == "create":
+                result = create(cli, path)
+            elif args.operation == "verify":
+                result = verify(cli, path, args.sha256, args.marker)
+            else:
+                result = mark(cli, path, args.sha256, args.output.absolute(), args.marker)
+        report.update(result, status="INCOMPLETE" if incomplete else "PASS")
+        code = 2 if incomplete else 0
     except (Failure, OSError, ValueError, TypeError, IndexError, KeyError,
             subprocess.SubprocessError) as error:
         report["error"] = str(error)[:500]

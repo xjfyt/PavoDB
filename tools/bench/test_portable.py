@@ -1,6 +1,10 @@
 """Guard closed fixture exchange. No prebuilt CLI or external host required."""
+from contextlib import nullcontext, redirect_stdout
+import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -150,6 +154,54 @@ class Exchange(unittest.TestCase):
             for fault in ("plan", "two-hop", "old", "parallel"):
                 with self.subTest(fault=fault), self.assertRaises(Failure):
                     portable.check_queries("pavo", self.path, marker)
+
+
+class Volume(unittest.TestCase):
+    def test_only_storage_errors_are_expected_refusals(self):
+        ok = subprocess.CompletedProcess([], 1, b"", b"pavo: storage: test")
+        with patch.object(portable.subprocess, "run", return_value=ok):
+            portable.invoke("pavo", refused=True)
+            for code, out, err in ((0, b"", ok.stderr), (1, b"{}", ok.stderr),
+                                   (1, b"", b"invalid option"), (-9, b"", b"")):
+                ok.returncode, ok.stdout, ok.stderr = code, out, err
+                with self.assertRaises(Failure):
+                    portable.invoke("pavo", refused=True)
+
+    def test_real_exclusive_probe_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "probe"
+            self.assertFalse(portable.blocked(path, "xb"))
+            self.assertFalse(path.exists())
+            path.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                portable.blocked(path, "xb")
+            self.assertEqual(path.read_bytes(), b"keep")
+
+    def test_lock_matrix(self):
+        attempts = []
+
+        def call(cli, *args, **kwargs):
+            attempts.append((args[:2], kwargs.get("refused", False)))
+            return [portable.TOTAL]
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "fixture"
+            path.write_bytes(b"closed")
+            with patch.object(portable, "holder", return_value=nullcontext()), \
+                    patch.object(portable, "invoke", side_effect=call):
+                portable.lock_checks("pavo", path)
+        self.assertEqual(attempts, [
+            (("--existing", path), True), (("--read-only", path), True),
+            (("--indexes", "verify"), True), (("--existing", path), False),
+            (("--read-only", path), False), (("--existing", path), True),
+            (("--indexes", "rebuild"), True)])
+
+    def test_privileged_writes_are_incomplete(self):
+        report = {"fileWriteDenied": "SKIP: file remains writable"}
+        with patch.object(portable, "filesystem", return_value=report), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(portable.main(["filesystem", "--cli", sys.executable]), 2)
+        self.assertEqual(json.loads(output.getvalue())["status"], "INCOMPLETE")
 
 
 if __name__ == "__main__":
