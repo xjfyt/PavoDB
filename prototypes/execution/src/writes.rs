@@ -1,0 +1,138 @@
+use std::collections::BTreeSet;
+
+use super::*;
+
+impl Context<'_> {
+    pub(super) fn merge(
+        &self,
+        graph: &mut Graph,
+        rows: Vec<Row>,
+        pattern: &Pattern,
+    ) -> Result<Vec<Row>> {
+        let mut output = Vec::new();
+        for mut row in rows {
+            let before = output.len();
+            // Match the complete pattern in this write transaction. A partial
+            // match does not authorize reusing previously unbound nodes.
+            self.matches(graph, &row, pattern, None, &mut output)?;
+            if before == output.len() {
+                self.create(graph, &mut row, pattern)?;
+                output.push(row);
+            }
+        }
+        Ok(output)
+    }
+
+    pub(super) fn create(&self, graph: &mut Graph, row: &mut Row, pattern: &Pattern) -> Result<()> {
+        let mut current = self.create_node(graph, row, &pattern.start)?;
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        if pattern.var.is_some() {
+            self.budget.charge(value_cost(&current))?;
+            nodes.push(current.clone());
+        }
+        for (rel, node) in &pattern.hops {
+            self.budget.tick(1)?;
+            if rel.var.as_ref().is_some_and(|name| row.contains_key(name)) {
+                return Err(Error::new("bind", "edge is already bound"));
+            }
+            let target = self.create_node(graph, row, node)?;
+            let (from, to) = match rel.direction {
+                Direction::In => (&target, &current),
+                _ => (&current, &target),
+            };
+            let label = rel
+                .label
+                .as_deref()
+                .ok_or_else(|| Error::new("bind", "missing edge type"))?;
+            let props = expr::props(&rel.props, row, self.params)?;
+            let edge = graph.insert_edge(label, identity(from)?, identity(to)?, props)?;
+            self.budget.charge(value_cost(&edge))?;
+            if let Some(name) = &rel.var {
+                row.insert(name.clone(), edge.clone());
+            }
+            if pattern.var.is_some() {
+                self.budget.charge(value_cost(&target))?;
+                nodes.push(target.clone());
+                edges.push(edge);
+            }
+            current = target;
+        }
+        if let Some(name) = &pattern.var {
+            let path = json!({"_nodes":nodes, "_rels":edges});
+            self.budget.charge(value_cost(&path))?;
+            row.insert(name.clone(), path);
+        }
+        Ok(())
+    }
+
+    fn create_node(&self, graph: &mut Graph, row: &mut Row, node: &NodePattern) -> Result<Value> {
+        self.budget.tick(1)?;
+        let props = expr::props(&node.props, row, self.params)?;
+        if let Some(value) = node.var.as_ref().and_then(|name| row.get(name)) {
+            let id = identity(value)?;
+            if graph.nodes.get(&id) != Some(value) || !compatible(value, &node.label, &props) {
+                return Err(Error::new(
+                    "constraint",
+                    "bound node does not satisfy write pattern",
+                ));
+            }
+            return Ok(value.clone());
+        }
+        let label = node
+            .label
+            .as_deref()
+            .ok_or_else(|| Error::new("bind", "missing node label"))?;
+        let value = graph.insert_node(label, props)?;
+        self.budget.charge(value_cost(&value))?;
+        if let Some(name) = &node.var {
+            row.insert(name.clone(), value.clone());
+        }
+        Ok(value)
+    }
+
+    pub(super) fn delete(
+        &self,
+        graph: &mut Graph,
+        rows: &[Row],
+        detach: bool,
+        vars: &[String],
+    ) -> Result<()> {
+        let mut nodes = BTreeSet::new();
+        let mut edges = BTreeSet::new();
+        for row in rows {
+            for name in vars {
+                self.budget.tick(1)?;
+                let value = row
+                    .get(name)
+                    .ok_or_else(|| Error::new("bind", "unknown DELETE variable"))?;
+                if value.is_null() {
+                    continue;
+                }
+                let id = identity(value)?;
+                if graph.edges.get(&id) == Some(value) {
+                    edges.insert(id);
+                } else if graph.nodes.get(&id) == Some(value) {
+                    nodes.insert(id);
+                } else {
+                    return Err(Error::new("execute", "entity no longer exists"));
+                }
+            }
+        }
+        // Delete every requested edge first, even if it appears after its node.
+        for id in edges {
+            self.budget.tick(1)?;
+            graph.delete(id, false)?;
+        }
+        for id in nodes {
+            self.budget.tick(1)?;
+            if detach {
+                for _ in graph.neighbors(id, Direction::Both) {
+                    self.budget.tick(1)?;
+                }
+            }
+            graph.delete(id, detach)?;
+        }
+        Ok(())
+    }
+}
