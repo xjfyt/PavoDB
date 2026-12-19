@@ -47,3 +47,17 @@ python tools/semantics/run_knowledge.py --release --report "$reports/knowledge-v
 ```
 
 离线依赖已备齐时可加 `--offline`。脚本锁定 Cargo 依赖，编译前后及执行结束时核对清单和断言文件。每个用例单独执行对应测试二进制，精确匹配名称，并确认一项执行、一项通过、零项忽略。执行器无法构建、缺少进程或超时计为未完整执行。全部通过返回 0，观测到断言差异返回 1，清单无效或缺少必要证据返回 2。分组与摘要见[验收合同](../../docs/06-build/03-core-acceptance.md)。
+
+## 四、跨系统知识副本往返
+
+[往返工具](portable_book.py)使用本地合成账本。仅传输已正常关闭的 `graph.pavo` 和对应的 `receipt.json`，从来源机器取文件摘要，接收机器在打开前核对。禁止使用业务文件。每次指定一个不存在的输出目录和本机编译的 CLI。下面分别在甲机、乙机和甲机执行，随后交换机器角色另跑一轮。Windows 路径加 `.exe`。
+
+```bash
+python tools/semantics/portable_book.py seed --cli target/release/pavo-knowledge --output send
+python tools/semantics/portable_book.py advance --cli target/release/pavo-knowledge --output next --source incoming.pavo --sha256 "$seed_sha256"
+python tools/semantics/portable_book.py restore --cli target/release/pavo-knowledge --output recovered --source returned.pavo --sha256 "$next_sha256"
+```
+
+每一步在输出目录的 `receipt.json` 中记录文件相对路径、SHA-256、CLI 摘要和逻辑检查点。甲机重复导入公开与受限两个来源，交出序号 2 的一致副本。乙机在新副本上更正公开词条、收窄授权、撤回第二个来源，检查旧索引和旧检查点都无法提供当前结果。甲机从同样的初始批次重建备份，按单条变更追平，每条再重复投递。序号 5 的检查点及可见内容必须与乙机一致。核对中文命名图、语言标签、共享证据、子属性证明、检索、社区覆盖和受当前授权保护的历史视图。每个请求使用新进程，并验证接收的源文件未改变。
+
+本测试单独记录，不修改 38 项清单。它验证已关闭副本和变更的互操作，不能据此在不同机器间同时挂载一个可写文件。
