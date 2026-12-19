@@ -4,7 +4,7 @@
 mod graph;
 mod properties;
 mod syntax;
-pub use graph::Graph;
+pub use graph::{Graph, Records};
 pub use serde_json::{Value, json};
 use std::sync::{
     Arc,

@@ -23,6 +23,15 @@ impl Graph {
             .find(|field| field.name == key && !key.starts_with('_'))
             .ok_or_else(|| Error::new("bind", format!("unknown or reserved property {key}")))?;
         let normalized = Self::coercion(schema, field, &value)?.unwrap_or(value);
+        // Avoid detaching a shared page for idempotent updates. JSON equality
+        // alone would incorrectly skip a change from +0.0 to -0.0.
+        if current.get(key).is_some_and(|old| {
+            *old == normalized
+                && (!old.is_f64()
+                    || old.as_f64().map(f64::to_bits) == normalized.as_f64().map(f64::to_bits))
+        }) {
+            return Ok(());
+        }
         let records = if schema.is_node() {
             &mut self.nodes
         } else {

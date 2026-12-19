@@ -4,10 +4,12 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod delta;
 mod indexes;
 mod records;
+mod shards;
 use indexes::Indexes;
-use records::Records;
+pub use records::Records;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,8 +43,8 @@ impl Graph {
         epoch: u64,
         next_id: u64,
         tables: BTreeMap<String, Schema>,
-        nodes: BTreeMap<u64, Value>,
-        edges: BTreeMap<u64, Value>,
+        nodes: impl Into<Records>,
+        edges: impl Into<Records>,
     ) -> Result<Self> {
         let mut graph = Self {
             epoch,
@@ -171,17 +173,24 @@ impl Graph {
         Ok(id)
     }
     pub fn insert_node(&mut self, label: &str, props: Props) -> Result<Value> {
+        let id = self.insert_node_id(label, props)?;
+        self.nodes.get(&id).cloned().ok_or_else(corrupt)
+    }
+
+    /// Insert without cloning the stored payload for a RETURN projection.
+    pub fn insert_node_id(&mut self, label: &str, props: Props) -> Result<u64> {
         let s = self.table(label, true)?;
         let mut node = self.entity(s, props)?;
         let pk = s.primary_key.as_ref().ok_or_else(corrupt)?.clone();
-        if self.indexes.find(label, &node[&pk]).is_some() {
+        let key = node.get(&pk).ok_or_else(corrupt)?;
+        if self.indexes.find(label, key).is_some() {
             return Err(constraint(format!("duplicate primary key in {label}")));
         }
         let id = self.allocate(&mut node)?;
         let node = Value::Object(node);
         self.indexes.add(label, &node[&pk], id)?;
-        self.nodes.insert(id, node.clone());
-        Ok(node)
+        self.nodes.insert(id, node);
+        Ok(id)
     }
     fn check_pair(&self, s: &Schema, from: u64, to: u64) -> Result<()> {
         let label = |id| {
@@ -197,6 +206,12 @@ impl Graph {
         Ok(())
     }
     pub fn insert_edge(&mut self, label: &str, src: u64, dst: u64, props: Props) -> Result<Value> {
+        let id = self.insert_edge_id(label, src, dst, props)?;
+        self.edges.get(&id).cloned().ok_or_else(corrupt)
+    }
+
+    /// Insert without cloning the stored payload for a RETURN projection.
+    pub fn insert_edge_id(&mut self, label: &str, src: u64, dst: u64, props: Props) -> Result<u64> {
         let s = self.table(label, false)?;
         self.check_pair(s, src, dst)?;
         let mut edge = self.entity(s, props)?;
@@ -204,12 +219,16 @@ impl Graph {
         edge.insert("_dst".into(), json!(dst));
         let id = self.allocate(&mut edge)?;
         let edge = Value::Object(edge);
-        self.edges.insert(id, edge.clone());
+        self.edges.insert(id, edge);
         self.indexes.link(id, src, dst);
-        Ok(edge)
+        Ok(id)
+    }
+    /// Resolve a typed primary key without fetching the entity.
+    pub fn lookup_id(&self, label: &str, key: &Value) -> Option<u64> {
+        self.indexes.find(label, key)
     }
     pub fn lookup(&self, label: &str, key: &Value) -> Option<&Value> {
-        self.nodes.get(&self.indexes.find(label, key)?)
+        self.nodes.get(&self.lookup_id(label, key)?)
     }
     pub fn delete(&mut self, id: u64, detach: bool) -> Result<()> {
         if let Some(edge) = self.edges.remove(&id) {
@@ -240,8 +259,7 @@ impl Graph {
         Ok(())
     }
 
-    /// Both modes visit every record. Reopening builds indexes, committing
-    /// checks existing membership directly without retaining a second copy.
+    /// Full validation and index rebuild share the row checks used on small commits.
     fn inspect(&self, mut build: Option<&mut Indexes>) -> Result<()> {
         if self.epoch != self.tables.len() as u64 {
             return Err(corrupt());
@@ -258,42 +276,52 @@ impl Graph {
         }
         for (is_node, records) in [(true, &self.nodes), (false, &self.edges)] {
             for (&id, v) in records.iter() {
-                if id == 0
-                    || id > self.next_id
-                    || v["_id"] != id
-                    || (!is_node && self.nodes.get(&id).is_some())
-                {
-                    return Err(corrupt());
-                }
-                let label = v["_label"].as_str().ok_or_else(corrupt)?;
-                let schema = self.table(label, is_node)?;
-                let fields = v.as_object().ok_or_else(corrupt)?;
-                let reserved = if is_node { 2 } else { 4 };
-                if fields.len() != schema.fields.len() + reserved {
-                    return Err(corrupt());
-                }
-                for f in &schema.fields {
-                    let value = fields.get(&f.name).ok_or_else(corrupt)?;
-                    if Self::coercion(schema, f, value)?.is_some() {
-                        return Err(corrupt());
-                    }
-                }
-                if let Some(pk) = &schema.primary_key {
-                    if let Some(idx) = build.as_deref_mut() {
-                        idx.add(label, &v[pk], id)?;
-                    } else if self.indexes.find(label, &v[pk]) != Some(id) {
-                        return Err(corrupt());
-                    }
-                } else {
-                    let src = v["_src"].as_u64().ok_or_else(corrupt)?;
-                    let dst = v["_dst"].as_u64().ok_or_else(corrupt)?;
-                    self.check_pair(schema, src, dst)?;
-                    if let Some(idx) = build.as_deref_mut() {
-                        idx.link(id, src, dst);
-                    } else if !self.indexes.linked(id, src, dst) {
-                        return Err(corrupt());
-                    }
-                }
+                self.inspect_entity(is_node, id, v, build.as_deref_mut())?;
+            }
+        }
+        Ok(())
+    }
+    fn inspect_entity(
+        &self,
+        is_node: bool,
+        id: u64,
+        v: &Value,
+        build: Option<&mut Indexes>,
+    ) -> Result<()> {
+        if id == 0
+            || id > self.next_id
+            || v["_id"] != id
+            || (!is_node && self.nodes.get(&id).is_some())
+        {
+            return Err(corrupt());
+        }
+        let label = v["_label"].as_str().ok_or_else(corrupt)?;
+        let schema = self.table(label, is_node)?;
+        let fields = v.as_object().ok_or_else(corrupt)?;
+        let reserved = if is_node { 2 } else { 4 };
+        if fields.len() != schema.fields.len() + reserved {
+            return Err(corrupt());
+        }
+        for f in &schema.fields {
+            let value = fields.get(&f.name).ok_or_else(corrupt)?;
+            if Self::coercion(schema, f, value)?.is_some() {
+                return Err(corrupt());
+            }
+        }
+        if let Some(pk) = &schema.primary_key {
+            if let Some(idx) = build {
+                idx.add(label, &v[pk], id)?;
+            } else if self.indexes.find(label, &v[pk]) != Some(id) {
+                return Err(corrupt());
+            }
+        } else {
+            let src = v["_src"].as_u64().ok_or_else(corrupt)?;
+            let dst = v["_dst"].as_u64().ok_or_else(corrupt)?;
+            self.check_pair(schema, src, dst)?;
+            if let Some(idx) = build {
+                idx.link(id, src, dst);
+            } else if !self.indexes.linked(id, src, dst) {
+                return Err(corrupt());
             }
         }
         Ok(())
