@@ -20,7 +20,7 @@ mod explain;
 mod parameters;
 mod procedures;
 mod unions;
-pub use pavodb_contracts::{Budget, Error, Output, Params, Result, Value, json};
+pub use pavodb_contracts::{Budget, Direction, Error, Output, Params, Result, Value, json};
 use pavodb_contracts::{Expr, Graph, Statement};
 use pavodb_language::Parsed;
 pub use pavodb_storage::StoreOptions;

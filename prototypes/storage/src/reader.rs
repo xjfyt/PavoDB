@@ -1,6 +1,6 @@
 //! Read-only v2 access for bounded exports and keyset pagination. This path
 //! never constructs an in-memory primary-key index or adjacency list.
-use super::{StoreOptions, disk, records, storage};
+use super::{StoreOptions, disk, index, records, storage};
 use pavodb_contracts::{Budget, Graph, Records, Result, Schema, Value};
 use records::inconsistent;
 use redb::{
@@ -8,7 +8,18 @@ use redb::{
 };
 use std::path::Path;
 
+mod seek;
+
 type Table = ReadOnlyTable<u64, &'static [u8]>;
+
+// Hold just the validated starting node's label for one snapshot and one
+// traversal. Never accept caller-provided rows as evidence for an endpoint.
+struct Anchor {
+    id: u64,
+    label: Option<String>,
+}
+
+type Decoded = (Value, Option<Value>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordKind {
@@ -37,6 +48,7 @@ pub struct RecordReader {
     entity_bytes: u64,
     nodes: Table,
     edges: Table,
+    indexes: Option<index::Tables>,
     // Release the tables and their read transaction before closing the file.
     _db: ReadOnlyDatabase,
 }
@@ -49,8 +61,8 @@ impl RecordReader {
     pub fn open_with_options(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
         let db = disk::open_reader(path.as_ref())?;
         let tx = db.begin_read().map_err(storage)?;
-        let [epoch, high_water_mark, tables, nodes, edges, logical_bytes] =
-            records::read_stamp(&tx, options)?;
+        let stamp = records::read_stamp(&tx, options)?;
+        let [epoch, high_water_mark, tables, nodes, edges, logical_bytes] = stamp;
         let mut used = 0;
         let schemas = records::read_catalog(&tx, &mut used, logical_bytes)?;
         let ns = tx.open_table(records::NODES).map_err(storage)?;
@@ -86,12 +98,23 @@ impl RecordReader {
             entity_bytes,
             nodes: ns,
             edges: es,
+            indexes: index::open(&tx, stamp)?,
             _db: db,
         })
     }
 
     pub fn info(&self) -> RecordInfo {
         self.info
+    }
+
+    /// Catalogue for query binding. Entity collections in this view are empty.
+    pub fn catalogue(&self) -> &Graph {
+        &self.catalogue
+    }
+
+    /// Whether lookups on this snapshot can use persistent indexes.
+    pub fn has_indexes(&self) -> bool {
+        self.indexes.is_some()
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = &Schema> {
@@ -107,16 +130,33 @@ impl RecordReader {
 
     /// Fetch by internal identity, not the table's user-defined primary key.
     pub fn get(&self, kind: RecordKind, id: u64, budget: &Budget) -> Result<Option<Value>> {
+        Ok(self.fetch(kind, id, budget, None)?.map(|(row, _)| row))
+    }
+
+    fn fetch(
+        &self,
+        kind: RecordKind,
+        id: u64,
+        budget: &Budget,
+        anchor: Option<&mut Anchor>,
+    ) -> Result<Option<Decoded>> {
         budget.tick(1)?;
         self.tables(kind)
             .0
             .get(id)
             .map_err(storage)?
-            .map(|v| self.decode(kind, id, v.value(), budget))
+            .map(|v| self.decode(kind, id, v.value(), budget, anchor))
             .transpose()
     }
 
-    fn decode(&self, kind: RecordKind, id: u64, raw: &[u8], budget: &Budget) -> Result<Value> {
+    fn decode(
+        &self,
+        kind: RecordKind,
+        id: u64,
+        raw: &[u8],
+        budget: &Budget,
+        anchor: Option<&mut Anchor>,
+    ) -> Result<Decoded> {
         if raw.len() > records::MAX_RECORD
             || raw.len() as u64 > self.entity_bytes
             || self.tables(kind).1.get(id).map_err(storage)?.is_some()
@@ -129,30 +169,49 @@ impl RecordReader {
             .catalogue
             .check_record(kind == RecordKind::Node, id, &row)
             .map_err(storage)?;
-        if kind == RecordKind::Edge {
+        let neighbor = if kind == RecordKind::Edge {
             let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
             let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
             let endpoint = |key| -> Result<Value> {
                 self.get(RecordKind::Node, key, budget)?
                     .ok_or_else(inconsistent)
             };
-            let from = endpoint(src)?;
-            let to = if dst == src {
-                None
+            // Put the anchor first for incoming edges as well. The far node
+            // must be materialized only once, including for a self-loop.
+            let reverse = anchor.as_ref().is_some_and(|a| a.id == dst);
+            let (start, end) = if reverse { (dst, src) } else { (src, dst) };
+            let other = endpoint(end)?;
+            let other_label = other["_label"].as_str().ok_or_else(inconsistent)?;
+            let mut scratch = None;
+            let label = anchor
+                .filter(|a| a.id == start)
+                .map(|a| &mut a.label)
+                .unwrap_or(&mut scratch);
+            let start_label = if start == end {
+                other_label
             } else {
-                Some(endpoint(dst)?)
+                if label.is_none() {
+                    let Value::String(name) = endpoint(start)?["_label"].take() else {
+                        return Err(inconsistent());
+                    };
+                    *label = Some(name);
+                }
+                label.as_deref().ok_or_else(inconsistent)?
             };
-            let to = to.as_ref().unwrap_or(&from);
-            if !schema
-                .endpoints
-                .iter()
-                .any(|(a, b)| from["_label"] == a.as_str() && to["_label"] == b.as_str())
-            {
+            let (from, to) = if reverse {
+                (other_label, start_label)
+            } else {
+                (start_label, other_label)
+            };
+            if !schema.endpoints.iter().any(|(a, b)| a == from && b == to) {
                 return Err(inconsistent());
             }
-        }
+            Some(other)
+        } else {
+            None
+        };
         budget.check()?;
-        Ok(row)
+        Ok((row, neighbor))
     }
 
     /// Iterate in ascending internal identity order. Use zero for the first
@@ -166,6 +225,18 @@ impl RecordReader {
         after: u64,
         budget: &'a Budget,
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
+        Ok(self
+            .scan_records(kind, after, budget, None)?
+            .map(|row| row.map(|(record, _)| record)))
+    }
+
+    fn scan_records<'a>(
+        &'a self,
+        kind: RecordKind,
+        after: u64,
+        budget: &'a Budget,
+        mut anchor: Option<Anchor>,
+    ) -> Result<impl Iterator<Item = Result<Decoded>> + 'a> {
         budget.check()?;
         let start = if after == 0 {
             0
@@ -184,7 +255,7 @@ impl RecordReader {
                 budget.tick(1)?;
                 let (id, raw) = next.map_err(storage)?;
                 records::account(&mut bytes, raw.value().len(), self.entity_bytes)?;
-                self.decode(kind, id.value(), raw.value(), budget)
+                self.decode(kind, id.value(), raw.value(), budget, anchor.as_mut())
             })();
             done = result.is_err();
             Some(result)
@@ -192,3 +263,7 @@ impl RecordReader {
         .fuse())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/reader_index.rs"]
+mod reader_index;

@@ -1,6 +1,6 @@
 //! v2 logical record layout. The only committing handle is returned to the
 //! publisher. Dropping a partially staged redb transaction rolls it back.
-use super::{CommitStats, StoreOptions, storage};
+use super::{CommitStats, StoreOptions, index, storage};
 use pavodb_contracts::{Error, Graph, Records, Result, Schema, Value};
 use redb::{
     Database, Durability, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
@@ -213,11 +213,9 @@ pub(super) fn stage(
     };
     {
         let mut meta = tx.open_table(META).map_err(storage)?;
-        let existing = meta
-            .get(KEY)
-            .map_err(storage)?
-            .map(|v| decode(v.value(), options))
-            .transpose()?;
+        let raw = meta.get(KEY).map_err(storage)?;
+        let prior = raw.as_ref().map(|v| v.value());
+        let existing = prior.map(|v| decode(v, options)).transpose()?;
         let base = match (before, existing) {
             (None, None) => 0,
             (Some(old), Some(stamp)) if stamp == signature(old, stamp[5]) => stamp[5],
@@ -228,6 +226,8 @@ pub(super) fn stage(
         if after.next_id() < old.next_id() || after.epoch < old.epoch {
             return Err(inconsistent());
         }
+        let mut indexes = index::Writer::begin(&tx, old, prior)?;
+        drop(raw);
         let mut catalog = tx.open_table(CATALOG).map_err(storage)?;
         changes(
             &old.tables,
@@ -245,9 +245,9 @@ pub(super) fn stage(
                 delta.change(existed, prev.map(|v| v.value().len()))
             },
         )?;
-        for (def, left, right) in [
-            (NODES, &old.nodes, &after.nodes),
-            (EDGES, &old.edges, &after.edges),
+        for (node, def, left, right) in [
+            (true, NODES, &old.nodes, &after.nodes),
+            (false, EDGES, &old.edges, &after.edges),
         ] {
             let mut table = tx.open_table(def).map_err(storage)?;
             let mut apply = |key: &u64, existed: bool, value: Option<&Value>| {
@@ -257,7 +257,16 @@ pub(super) fn stage(
                 } else {
                     table.remove(*key).map_err(storage)?
                 };
-                delta.change(existed, prev.map(|v| v.value().len()))
+                delta.change(existed, prev.map(|v| v.value().len()))?;
+                // Existing entities can change properties only. Identity, label,
+                // primary key and endpoints are immutable across commits.
+                match (existed, value) {
+                    (false, Some(row)) => indexes.change(after, node, row, true),
+                    (true, None) => {
+                        indexes.change(old, node, left.get(key).ok_or_else(inconsistent)?, false)
+                    }
+                    _ => Ok(()),
+                }
             };
             if let Some(ids) = right.touched_since(left) {
                 for id in ids {
@@ -281,7 +290,8 @@ pub(super) fn stage(
         let total = base.checked_sub(delta.removed).ok_or_else(inconsistent)?
             + delta.stats.encoded_bytes as u64;
         options.check(total)?;
-        let record = serde_json::to_vec(&signature(after, total)).map_err(storage)?;
+        let record = index::encode(signature(after, total))?;
+        indexes.finish(after, &record)?;
         meta.insert(KEY, record.as_slice()).map_err(storage)?;
     }
     Ok((tx, delta.stats))

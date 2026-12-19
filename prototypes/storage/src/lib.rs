@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod disk;
+mod index;
 mod reader;
 mod records;
 pub use reader::{RecordInfo, RecordKind, RecordReader};
