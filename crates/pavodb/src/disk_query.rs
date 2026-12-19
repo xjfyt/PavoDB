@@ -1,5 +1,5 @@
 use crate::{Budget, Error, Output, Params, RecordKind, RecordReader, Result, StoreOptions, Value};
-use pavodb_contracts::Statement;
+use pavodb_contracts::{Direction, Statement};
 use pavodb_execution::{StreamAccess, StreamMatch};
 use pavodb_language::Parsed;
 use std::borrow::Cow;
@@ -48,7 +48,7 @@ impl DiskQuery {
         plan.explain(access, self.0.has_indexes(), info.nodes, info.edges, budget)
     }
 
-    /// Run a single-node or rooted one-hop MATCH with projection or count. ORDER BY
+    /// Run a single-node or rooted one/two-hop MATCH with projection or count. ORDER BY
     /// requires LIMIT. The budget charges all decoded records, including
     /// filtered and skipped inputs, as well as projected values.
     pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
@@ -98,21 +98,46 @@ impl DiskQuery {
             )),
             StreamAccess::Primary(label, key) => {
                 let root = self.0.get_by_primary_key(label, key, budget)?;
-                let Some(direction) = plan.direction() else {
+                let Some(direction) = plan.direction(0) else {
                     return Ok(Box::new(root.into_iter().map(Ok)));
                 };
                 let Some(node) = root else {
                     return Ok(Box::new(std::iter::empty()));
                 };
-                let id = node["_id"]
-                    .as_u64()
-                    .ok_or_else(|| Error::new("storage", "invalid node identity"))?;
-                let neighbors = self.0.checked_neighbors(id, direction, 0, budget)?;
-                Ok(Box::new(neighbors.filter_map(|entry| match entry {
-                    Ok((edge, node)) => plan.accepts_edge(&edge).then_some(Ok(node)),
-                    Err(error) => Some(Err(error)),
+                let first = self.expand(node, direction, 0, plan, budget)?;
+                let Some(second) = plan.direction(1) else {
+                    return Ok(Box::new(first));
+                };
+                // Only one inner cursor is alive at a time. Emit a failed
+                // range open instead of silently discarding that path.
+                Ok(Box::new(first.flat_map(move |entry| {
+                    let (rows, error) = match entry
+                        .and_then(|middle| self.expand(middle, second, 1, plan, budget))
+                    {
+                        Ok(rows) => (Some(rows), None),
+                        Err(e) => (None, Some(Err(e))),
+                    };
+                    error.into_iter().chain(rows.into_iter().flatten())
                 })))
             }
         }
+    }
+
+    fn expand<'a>(
+        &'a self,
+        node: Value,
+        direction: Direction,
+        depth: usize,
+        plan: &'a StreamMatch<'_>,
+        budget: &'a Budget,
+    ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
+        let id = node["_id"]
+            .as_u64()
+            .ok_or_else(|| Error::new("storage", "invalid node identity"))?;
+        let neighbors = self.0.checked_neighbors(id, direction, 0, budget)?;
+        Ok(neighbors.filter_map(move |entry| match entry {
+            Ok((edge, node)) => plan.accepts_hop(depth, &edge, &node).then_some(Ok(node)),
+            Err(e) => Some(Err(e)),
+        }))
     }
 }

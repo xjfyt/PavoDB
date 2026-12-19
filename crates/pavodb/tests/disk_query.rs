@@ -213,6 +213,74 @@ fn anchored_neighbors_preserve_direction_order_and_parallel_edges() -> Result<()
 }
 
 #[test]
+fn two_hops_keep_path_multiplicity_and_stream_the_first_page() -> Result<()> {
+    let (_temp, path) = linked()?;
+    let mut resident = Database::open_read_only(&path)?.session();
+    let disk = DiskQuery::open(&path)?;
+    let params = Params::from_iter([("id".into(), json!(1)), ("w".into(), json!(2))]);
+    let all = "MATCH (:V {id:1})-[:E]->(b:V)-[:E]->(c:V) RETURN c.id";
+    for q in [
+        all,
+        "MATCH (:V {id:$id})-[:E]->(b:V {score:4})-[:E {w:$w}]->(c:V) RETURN c.id",
+        "MATCH (:V {id:1})-[:E {w:2}]->(b:V)<-[:E]-(c:V) RETURN c.id",
+        "MATCH (:V {id:1})<-[:E]-(:V)<-[:E]-(c:V) RETURN c",
+        "MATCH (:V {id:1})<-[:E]-(:V)-[:F]->(c:V) RETURN count(*)",
+        "MATCH (:V {id:1})-->()-->(c:V) WHERE c.id=1 RETURN count(c)",
+        "MATCH (:V {id:1})-[:E]->(b)-[:E]->(c:V {id:1}) RETURN c.id SKIP 1 LIMIT 2",
+        "MATCH (:V {id:1})-[:E]->(b)-[:E]->(c:V) RETURN c.id AS i ORDER BY i LIMIT 3",
+        "MATCH (:V {id:99})-[:E]->(b)-[:E]->(c:V) RETURN count(c.score)",
+    ] {
+        let expected = resident.execute(q, params.clone())?;
+        let out = disk.execute(q, params.clone(), &Budget::default())?;
+        assert_eq!(out, expected, "{q}");
+        let mut rows = Vec::new();
+        disk.execute_batches(q, params.clone(), &Budget::default(), 2, |batch| {
+            assert_eq!(batch.columns, expected.columns);
+            assert!(batch.rows.len() <= 2);
+            rows.extend(batch.rows);
+            Ok(())
+        })?;
+        assert_eq!(rows, expected.rows, "{q}");
+    }
+    assert_eq!(
+        json!(disk.execute(all, Params::new(), &Budget::default())?.rows),
+        json!([[3], [1], [2], [2], [1], [1]])
+    );
+    let plan = disk.explain(all, Params::new(), &Budget::default())?;
+    assert_eq!(
+        plan.rows
+            .iter()
+            .filter(|row| row[0] == "AdjacencySeek")
+            .count(),
+        2
+    );
+    let small = || Budget::new(64, 1024);
+    assert_eq!(
+        disk.execute(&format!("{all} LIMIT 1"), Params::new(), &small())?
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        disk.execute(all, Params::new(), &small())
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    let budget = Budget::default();
+    let mut calls = 0;
+    let error = disk
+        .execute_batches(all, Params::new(), &budget, 1, |_| {
+            calls += 1;
+            budget.cancel();
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!((error.stage.as_str(), calls), ("cancelled", 1));
+    Ok(())
+}
+
+#[test]
 fn ambiguous_or_unanchored_expansions_are_refused() -> Result<()> {
     let (_temp, path) = linked()?;
     let disk = DiskQuery::open(&path)?;
@@ -222,7 +290,13 @@ fn ambiguous_or_unanchored_expansions_are_refused() -> Result<()> {
         "MATCH (a:V {id:1,score:4})-[:E]->(b:V) RETURN b",
         "MATCH (a:V {id:1})-[:E]-(b:V) RETURN b",
         "MATCH (a:V {id:1})-[:E]->(a) RETURN a",
-        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E]->(c:V) RETURN c",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E]->(c:V)-[:E]->(d:V) RETURN d",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E]->(a) RETURN a",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E]->(c:V) RETURN b.id",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E]->(c:V) WHERE b.id=1 RETURN c",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E]-(c:V) RETURN c",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E {w:b.id}]->(c:V) RETURN c",
+        "MATCH (a:V {id:1})-[:E]->(b:V)-[:E*1..2]->(c:V) RETURN c",
         "MATCH (a:V {id:1})-[:E*1..2]->(b:V) RETURN b",
         "MATCH (a:V {id:1})-[r:E]->(b:V) RETURN r.w",
         "MATCH (a:V {id:1})-[r:E]->(b:V) RETURN a.id",

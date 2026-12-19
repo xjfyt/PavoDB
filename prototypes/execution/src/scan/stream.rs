@@ -27,8 +27,15 @@ pub enum StreamAccess<'a> {
 struct Root<'a> {
     label: String,
     key: Cow<'a, Value>,
-    edge: RelPattern,
-    props: Props,
+    hops: Vec<Hop>,
+}
+
+struct Hop {
+    direction: Direction,
+    label: Option<String>,
+    edge_props: Props,
+    // The terminal filter is applied once by the common projection plan.
+    intermediate: Option<(Option<String>, Props)>,
 }
 
 /// A pre-bound, validated stream plan shared by explanation and execution.
@@ -53,7 +60,7 @@ impl<'a> StreamMatch<'a> {
         budget: &Budget,
     ) -> Result<Self> {
         budget.check()?;
-        let root = take_hop(stmt, catalogue, params, budget)?;
+        let root = take_hops(stmt, catalogue, params, budget)?;
         let Statement::Query(clauses) = stmt else {
             return Err(unsupported());
         };
@@ -193,8 +200,12 @@ impl<'a> StreamMatch<'a> {
                 ..
             } => step("PropertySeek", &format!("{label}.{field}"), Some(estimated))?,
         }
-        if let Some(dir) = self.direction() {
-            let detail = if dir == Direction::Out { "out" } else { "in" };
+        for hop in self.root.iter().flat_map(|r| &r.hops) {
+            let detail = if hop.direction == Direction::Out {
+                "out"
+            } else {
+                "in"
+            };
             if indexed {
                 step("AdjacencySeek", detail, None)?
             } else {
@@ -212,14 +223,20 @@ impl<'a> StreamMatch<'a> {
         Ok(output)
     }
 
-    pub fn direction(&self) -> Option<Direction> {
-        self.root.as_ref().map(|r| r.edge.direction)
+    pub fn direction(&self, depth: usize) -> Option<Direction> {
+        self.root.as_ref()?.hops.get(depth).map(|h| h.direction)
     }
 
-    pub fn accepts_edge(&self, edge: &Value) -> bool {
+    pub fn accepts_hop(&self, depth: usize, edge: &Value, node: &Value) -> bool {
         self.root
             .as_ref()
-            .is_some_and(|r| compatible(edge, &r.edge.label, &r.props))
+            .and_then(|r| r.hops.get(depth))
+            .is_some_and(|h| {
+                compatible(edge, &h.label, &h.edge_props)
+                    && h.intermediate
+                        .as_ref()
+                        .is_none_or(|(label, props)| compatible(node, label, props))
+            })
     }
 
     /// Pass a lazy source of checked candidate nodes from the bound snapshot.
@@ -381,14 +398,18 @@ where
 {
     let plan = StreamMatch::compile(&mut stmt, catalogue, params, budget)?;
     if let Some(root) = &plan.root {
+        // The legacy callback accepts only the first (primary-key) root.
+        let [step] = root.hops.as_slice() else {
+            return Err(unsupported());
+        };
         return plan.project(budget, || {
             Ok(
-                neighbors(&root.label, &root.key, root.edge.direction)?.filter_map(|entry| {
-                    match entry {
-                        Ok((edge, node)) => plan.accepts_edge(&edge).then_some(Ok(node)),
+                neighbors(&root.label, &root.key, step.direction)?.filter_map(
+                    |entry| match entry {
+                        Ok((edge, node)) => plan.accepts_hop(0, &edge, &node).then_some(Ok(node)),
                         Err(e) => Some(Err(e)),
-                    }
-                }),
+                    },
+                ),
             )
         });
     }
@@ -397,7 +418,7 @@ where
 
 // Normalize only the bound plan we own. Its remaining node recognizer rejects
 // predicates, sort keys and projections referring to removed variables.
-fn take_hop<'a>(
+fn take_hops<'a>(
     stmt: &mut Statement,
     catalogue: &Graph,
     params: &'a Params,
@@ -420,22 +441,33 @@ fn take_hop<'a>(
     let [pattern] = patterns.as_mut_slice() else {
         return Ok(None);
     };
-    let Some((rel, end)) = pattern.hops.pop() else {
+    if pattern.hops.is_empty() {
         return Ok(None);
-    };
-    if pattern.var.is_some()
-        || !pattern.hops.is_empty()
-        || rel.range.is_some()
-        || rel.direction == Direction::Both
-        || (pattern.start.var.is_some() && pattern.start.var == end.var)
-        || rel
-            .props
-            .iter()
-            .chain(&end.props)
-            .any(|(_, e)| !matches!(e, Expr::Literal(_) | Expr::Param(_)))
-    {
+    }
+    if pattern.var.is_some() || pattern.hops.len() > 2 {
         return Err(unsupported());
     }
+    let mut names = std::collections::BTreeSet::new();
+    names.extend(pattern.start.var.as_deref());
+    for (rel, node) in &pattern.hops {
+        if rel.range.is_some()
+            || rel.direction == Direction::Both
+            || rel
+                .var
+                .iter()
+                .chain(&node.var)
+                .any(|name| !names.insert(name.as_str()))
+            || rel
+                .props
+                .iter()
+                .chain(&node.props)
+                .any(|(_, e)| !matches!(e, Expr::Literal(_) | Expr::Param(_)))
+        {
+            return Err(unsupported());
+        }
+    }
+    let mut chain = std::mem::take(&mut pattern.hops);
+    let (last, end) = chain.pop().ok_or_else(unsupported)?;
     let root = std::mem::replace(&mut pattern.start, end);
     let label = root.label.ok_or_else(unsupported)?;
     let [(name, expr)] = <[_; 1]>::try_from(root.props).map_err(|_| unsupported())?;
@@ -452,11 +484,19 @@ fn take_hop<'a>(
         Expr::Param(k) => Cow::Borrowed(params.get(&k).ok_or_else(unsupported)?),
         _ => return Err(unsupported()),
     };
-    let props = expr::props_with_budget(&rel.props, &Row::new(), params, budget)?;
-    Ok(Some(Root {
-        label,
-        key,
-        edge: rel,
-        props,
-    }))
+    let mut hops = Vec::new();
+    let step = |rel: RelPattern, intermediate| -> Result<Hop> {
+        Ok(Hop {
+            direction: rel.direction,
+            label: rel.label,
+            edge_props: expr::props_with_budget(&rel.props, &Row::new(), params, budget)?,
+            intermediate,
+        })
+    };
+    if let Some((first, middle)) = chain.pop() {
+        let props = expr::props_with_budget(&middle.props, &Row::new(), params, budget)?;
+        hops.push(step(first, Some((middle.label, props)))?);
+    }
+    hops.push(step(last, None)?);
+    Ok(Some(Root { label, key, hops }))
 }
