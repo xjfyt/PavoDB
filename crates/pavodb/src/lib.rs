@@ -36,6 +36,17 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self(Store::open(path.as_ref())?))
     }
+    /// Create a new file exclusively. Refuses any existing path.
+    pub fn create_new(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self(Store::create_new(path.as_ref())?))
+    }
+    /// Open without creating a missing file. Legacy snapshots remain read-only.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self(Store::open_existing(path.as_ref())?))
+    }
+    pub fn is_read_only(&self) -> bool {
+        self.0.is_read_only()
+    }
     /// Opens a closed, consistent file without creating or repairing it.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self(Store::open_read_only(path.as_ref())?))
@@ -49,7 +60,7 @@ impl Database {
         std::fs::create_dir(directory).map_err(|e| Error::new("storage", e.to_string()))?;
         let target = directory.join("graph.pavo");
         {
-            let dest = Self::open(&target)?;
+            let dest = Self::create_new(&target)?;
             let mut tx = dest.0.begin()?;
             *tx.graph() = (*snapshot).clone();
             tx.commit()?;

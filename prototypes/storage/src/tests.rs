@@ -431,3 +431,101 @@ fn invalid_record_or_index_does_not_publish() -> Result<()> {
     assert_eq!(original, Store::open_read_only(&fixture.0)?.snapshot()?);
     Ok(())
 }
+
+#[test]
+fn explicit_create_and_existing_modes_never_fall_back() -> Result<()> {
+    let fixture = Fixture::new();
+    assert!(Store::open_existing(&fixture.0).is_err());
+    assert!(!fixture.0.exists());
+    let store = Store::create_new(&fixture.0)?;
+    assert!(Store::open_existing(&fixture.0).is_err());
+    let mut tx = store.begin()?;
+    seed(tx.graph())?;
+    tx.commit()?;
+    drop(store);
+    let bytes = fs::read(&fixture.0).unwrap();
+    assert!(Store::create_new(&fixture.0).is_err());
+    assert_eq!(fs::read(&fixture.0).unwrap(), bytes);
+    let store = Store::open_existing(&fixture.0)?;
+    assert_eq!(store.snapshot()?.node_count(Some("V")), 2);
+    assert!(Store::open_read_only(&fixture.0).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_modes_reject_final_symlinks() -> Result<()> {
+    let target = Fixture::new();
+    let link = Fixture::new();
+    drop(Store::create_new(&target.0)?);
+    std::os::unix::fs::symlink(&target.0, &link.0).unwrap();
+    assert!(Store::open_existing(&link.0).is_err());
+    assert!(Store::open_read_only(&link.0).is_err());
+    assert!(Store::create_new(&link.0).is_err());
+    assert!(Store::open(&link.0).is_err());
+    Ok(())
+}
+
+#[test]
+fn foreign_graph_and_same_page_changes_are_not_skipped() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::create_new(&fixture.0)?;
+    let mut tx = store.begin()?;
+    properties_table(tx.graph())?;
+    for k in 1..=5 {
+        tx.graph()
+            .insert_node_id("P", Props::from_iter([("id".into(), json!(k))]))?;
+    }
+    tx.commit()?;
+    let old = store.snapshot()?;
+    let mut tx = store.begin()?;
+    tx.graph().update(3, "text", json!(null))?;
+    assert_eq!(tx.view().nodes.unshared_pages(&old.nodes).count(), 0);
+    tx.graph().nodes.get_mut(&1).unwrap()["text"] = json!("raw");
+    tx.graph().update(2, "text", json!("typed"))?;
+    assert_eq!(tx.view().nodes.touched_since(&old.nodes).unwrap().len(), 2);
+    assert_eq!(tx.commit_with_stats()?.changed_records, 2);
+    let mid = store.snapshot()?;
+    assert!(mid.nodes.touched_since(&old.nodes).is_none());
+    let mut bad = (*old).clone();
+    bad.nodes.get_mut(&4).unwrap()["_id"] = json!(0);
+    let mut tx = store.begin()?;
+    *tx.graph() = bad.fork_for_write();
+    assert!(tx.commit().is_err());
+    let mut replacement = (*mid).clone();
+    replacement.update(5, "text", json!("new"))?;
+    let mut tx = store.begin()?;
+    *tx.graph() = replacement.fork_for_write();
+    assert_eq!(tx.commit_with_stats()?.changed_records, 1);
+    drop(store);
+    let reopened = Store::open_read_only(&fixture.0)?.snapshot()?;
+    assert_eq!(reopened.nodes[&1]["text"], "raw");
+    assert_eq!(reopened.nodes[&2]["text"], "typed");
+    assert_eq!(reopened.nodes[&5]["text"], "new");
+    Ok(())
+}
+
+#[test]
+fn repeated_scalar_update_keeps_page_but_signed_zero_detaches() -> Result<()> {
+    let store = Store::memory();
+    let mut tx = store.begin()?;
+    properties_table(tx.graph())?;
+    let id = tx.graph().insert_node_id(
+        "P",
+        Props::from_iter([("id".into(), json!(1)), ("value".into(), json!(0))]),
+    )?;
+    tx.commit()?;
+    let old = store.snapshot()?;
+    let mut tx = store.begin()?;
+    tx.graph().update(id, "value", json!(0))?;
+    assert!(std::ptr::eq(&tx.view().nodes[&id], &old.nodes[&id]));
+    tx.graph().update(id, "value", json!(-0.0))?;
+    tx.commit()?;
+    assert!(
+        store.snapshot()?.nodes[&id]["value"]
+            .as_f64()
+            .unwrap()
+            .is_sign_negative()
+    );
+    Ok(())
+}

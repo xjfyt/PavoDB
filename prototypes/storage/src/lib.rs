@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use disk::Disk;
+use disk::{Disk, Mode};
 use pavodb_contracts::{Error, Graph, Result};
 
 fn storage(err: impl std::fmt::Display) -> Error {
@@ -32,13 +32,26 @@ impl Store {
 
     /// 新建 v2 或打开现有本地文件。v1 只读，不自动升级。
     pub fn open(path: &Path) -> Result<Self> {
-        let (disk, graph) = Disk::open(path, false)?;
-        Ok(Self::new(graph, Some(disk)))
+        Self::open_mode(path, Mode::OpenOrCreate)
+    }
+
+    /// Atomically create an exclusively locked v2 file. Never open an existing path.
+    pub fn create_new(path: &Path) -> Result<Self> {
+        Self::open_mode(path, Mode::CreateNew)
+    }
+
+    /// Exclusively lock an existing database. Never create a missing path.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::open_mode(path, Mode::Existing)
     }
 
     /// Open an existing file without creation, recovery, or write access.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let (disk, graph) = Disk::open(path, true)?;
+        Self::open_mode(path, Mode::ReadOnly)
+    }
+
+    fn open_mode(path: &Path, mode: Mode) -> Result<Self> {
+        let (disk, graph) = Disk::open(path, mode)?;
         Ok(Self::new(graph, Some(disk)))
     }
 
@@ -109,6 +122,10 @@ impl WriteTxn {
     }
 
     pub fn graph(&mut self) -> &mut Graph {
+        // The committed baseline stays pinned until this writer publishes.
+        if Arc::get_mut(&mut self.graph).is_none() {
+            self.graph = Arc::new(self.graph.fork_for_write());
+        }
         Arc::make_mut(&mut self.graph)
     }
 
@@ -117,7 +134,7 @@ impl WriteTxn {
         self.commit_with_stats().map(drop)
     }
 
-    pub fn commit_with_stats(self) -> Result<CommitStats> {
+    pub fn commit_with_stats(mut self) -> Result<CommitStats> {
         // The writer lease makes this baseline stable until publication.
         let baseline = self
             .lease
@@ -130,12 +147,14 @@ impl WriteTxn {
         if Arc::ptr_eq(&baseline, &self.graph) {
             return Ok(CommitStats::default());
         }
-        self.graph.validate()?;
+        self.graph.validate_for_commit(&baseline)?;
         if let Some(disk) = &self.lease.0.disk {
             let (txn, stats) = disk.stage(&baseline, &self.graph)?;
+            Arc::make_mut(&mut self.graph).forget_changes();
             self.publish(|| txn.commit().map_err(storage))?;
             Ok(stats)
         } else {
+            Arc::make_mut(&mut self.graph).forget_changes();
             self.publish(|| Ok(()))?;
             Ok(CommitStats::default())
         }

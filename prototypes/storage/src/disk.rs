@@ -5,7 +5,7 @@ use redb::{
     BackendError, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, StorageBackend,
     TableDefinition, WriteTransaction,
 };
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -16,20 +16,28 @@ const VERSION: u64 = 2;
 const RECORDS: &[u8; 8] = b"RECORDS\0";
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pavodb");
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    CreateNew,
+    Existing,
+    OpenOrCreate,
+    ReadOnly,
+}
+
 pub(super) enum Disk {
     Writable(Box<Database>),
     ReadOnly { _handle: ReadOnlyDatabase },
 }
 
 impl Disk {
-    pub(super) fn open(path: &Path, read_only: bool) -> Result<(Self, Graph)> {
-        let (backend, fresh) = Payload::open(path, read_only)?;
+    pub(super) fn open(path: &Path, mode: Mode) -> Result<(Self, Graph)> {
+        let (backend, fresh) = Payload::open(path, mode)?;
         let mut builder = Database::builder();
         builder
             .set_cache_size(16 * 1024 * 1024)
             .set_check_integrity_on_open(true);
         let legacy = backend.header_size == 16;
-        if read_only || legacy {
+        if mode == Mode::ReadOnly || legacy {
             let handle = builder
                 .open_read_only_with_backend(backend)
                 .map_err(storage)?;
@@ -86,8 +94,9 @@ struct Payload {
 }
 
 impl Payload {
-    fn open(path: &Path, read_only: bool) -> Result<(Self, bool)> {
-        let created = if read_only {
+    fn open(path: &Path, mode: Mode) -> Result<(Self, bool)> {
+        let read_only = mode == Mode::ReadOnly;
+        let created = if matches!(mode, Mode::ReadOnly | Mode::Existing) {
             None
         } else {
             match OpenOptions::new()
@@ -97,7 +106,11 @@ impl Payload {
                 .open(path)
             {
                 Ok(file) => Some(file),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e)
+                    if mode == Mode::OpenOrCreate && e.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    None
+                }
                 Err(e) => return Err(storage(e)),
             }
         };
@@ -109,14 +122,35 @@ impl Payload {
             file.sync_all().map_err(storage)?;
             (file, true, 24)
         } else {
-            if !fs::symlink_metadata(path).map_err(storage)?.is_file() {
+            // Inspect and lock the same descriptor used by redb. Never probe
+            // existence or follow the final symlink before a second open.
+            let mut options = OpenOptions::new();
+            options.read(true).write(!read_only);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // A named pipe must not block before the regular-file check.
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let mut file = options.open(path).map_err(storage)?;
+            let metadata = file.metadata().map_err(storage)?;
+            if !metadata.is_file() {
                 return Err(storage("expected a regular PavoDB file"));
             }
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(!read_only)
-                .open(path)
-                .map_err(storage)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(storage("expected a regular PavoDB file"));
+                }
+            }
             if read_only {
                 file.try_lock_shared().map_err(storage)?;
             } else {

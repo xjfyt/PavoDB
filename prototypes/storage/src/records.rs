@@ -1,7 +1,7 @@
 //! v2 logical record layout. The only committing handle is returned to the
 //! publisher. Dropping a partially staged redb transaction rolls it back.
 use super::{CommitStats, storage};
-use pavodb_contracts::{Error, Graph, Result, Value};
+use pavodb_contracts::{Error, Graph, Records, Result, Value};
 use redb::{
     Database, Durability, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction,
 };
@@ -77,20 +77,17 @@ pub(super) fn load(tx: &ReadTransaction) -> Result<Graph> {
             serde_json::from_slice(val.value()).map_err(storage)?,
         );
     }
-    let mut entities =
-        |def: TableDefinition<'static, u64, &'static [u8]>| -> Result<BTreeMap<u64, Value>> {
-            let table = tx.open_table(def).map_err(storage)?;
-            let mut values = BTreeMap::new();
-            for row in table.iter().map_err(storage)? {
-                let (key, val) = row.map_err(storage)?;
-                account(&mut total, val.value().len())?;
-                values.insert(
-                    key.value(),
-                    serde_json::from_slice(val.value()).map_err(storage)?,
-                );
-            }
-            Ok(values)
-        };
+    let mut entities = |def: TableDefinition<'static, u64, &'static [u8]>| -> Result<Records> {
+        let table = tx.open_table(def).map_err(storage)?;
+        Records::try_from_ordered(table.iter().map_err(storage)?.map(|row| {
+            let (key, val) = row.map_err(storage)?;
+            account(&mut total, val.value().len())?;
+            Ok((
+                key.value(),
+                serde_json::from_slice(val.value()).map_err(storage)?,
+            ))
+        }))
+    };
     let graph = Graph::from_records(
         stamp[0],
         stamp[1],
@@ -230,22 +227,35 @@ pub(super) fn stage(
             (EDGES, &old.edges, &after.edges),
         ] {
             let mut table = tx.open_table(def).map_err(storage)?;
-            changes(
-                left.unshared_pages(right),
-                right.unshared_pages(left),
-                same_entity,
-                |key, existed, value| {
-                    buf.clear();
-                    let prev = if let Some(entity) = value {
-                        serde_json::to_writer(&mut buf, entity).map_err(storage)?;
-                        check_size(&buf)?;
-                        table.insert(*key, buf.as_slice()).map_err(storage)?
-                    } else {
-                        table.remove(*key).map_err(storage)?
-                    };
-                    delta.change(existed, prev.map(|v| v.value().len()), buf.len())
-                },
-            )?;
+            let mut apply = |key: &u64, existed: bool, value: Option<&Value>| {
+                buf.clear();
+                let prev = if let Some(entity) = value {
+                    serde_json::to_writer(&mut buf, entity).map_err(storage)?;
+                    check_size(&buf)?;
+                    table.insert(*key, buf.as_slice()).map_err(storage)?
+                } else {
+                    table.remove(*key).map_err(storage)?
+                };
+                delta.change(existed, prev.map(|v| v.value().len()), buf.len())
+            };
+            if let Some(ids) = right.touched_since(left) {
+                for id in ids {
+                    let prior = left.get(id);
+                    let current = right.get(id);
+                    match (prior, current) {
+                        (None, None) => continue,
+                        (Some(a), Some(b)) if same_entity(a, b) => continue,
+                        _ => apply(id, prior.is_some(), current)?,
+                    }
+                }
+            } else {
+                changes(
+                    left.unshared_pages(right),
+                    right.unshared_pages(left),
+                    same_entity,
+                    apply,
+                )?;
+            }
         }
         let total = base.checked_sub(delta.removed).ok_or_else(inconsistent)?
             + delta.stats.encoded_bytes as u64;
