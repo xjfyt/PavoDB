@@ -13,6 +13,8 @@ cargo build --locked --workspace
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
+cargo test --locked -p pavodb --no-default-features
+cargo clippy --locked -p pavodb --no-default-features --all-targets -- -D warnings
 cargo doc --locked --workspace --no-deps
 cargo tree --locked -p pavodb -e normal,build
 python3 scripts/check-docs.py
@@ -20,6 +22,7 @@ python3 scripts/test_check_docs.py
 python3 -m unittest discover -s tools/conformance
 python3 -m unittest discover -s tools/migration
 python3 -m unittest discover -s tools/bench
+python3 -m unittest discover -s tools/python
 python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
 python3 tools/bench/bench.py --runner target/debug/pavo-runner --smoke
 git diff --check
@@ -28,7 +31,7 @@ git diff --cached --check
 
 ## 二、原版与候选
 
-按[差分工具](../../tools/conformance/README.md)在隔离环境安装两个指定版本。依次运行以下矩阵。报告写入全新目录，不能提交到仓库。只要存在一个未通过的测试，该次命令就返回非零，请查看所有报告。当前已知差异见[实测记录](../08-progress/02-m1-results.md)。
+按[差分工具](../../tools/conformance/README.md)在隔离环境安装两个指定版本。依次运行以下矩阵。报告写入全新目录，不能提交到仓库。只要存在一个未通过的测试，该次命令就返回非零，请查看所有报告。当前已知差异见[实测记录](../08-progress/03-m2-results.md)。
 
 ```bash
 reports=$(mktemp -d)

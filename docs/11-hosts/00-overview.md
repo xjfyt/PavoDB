@@ -14,4 +14,8 @@
 
 [启动与协议](../../prototypes/hosts/README.md) 使用 Python 标准库。默认仅提供健康检查，显式选择 `--ui viewer` 后，从新建小图库的关闭副本加载只读查询结果。HTTP 请求只能使用固定模板，不能传 Cypher、路径或写操作。服务只监听本机，无登录和租户隔离，禁止将其暴露到公网。
 
-该界面受 AtlasGraph 的节点、边、统计和表格结构启发。原版 AtlasGraph 客户端、应用内编辑、实时查询、Docker 镜像和远程认证仍未接入。后续方案见[宿主设计](../09-archive/specs/2026-12-19-hosts-design.md)。
+## 三、AtlasGraph 本机调试
+
+可选使用带 `docs/07-user-guide/06-pavodb.md` 的 AtlasGraph 源码。该功能已在独立本地工作区联调，不随 PavoDB 分发。按宿主说明安装依赖并构建 Web 前端，配置 `ATLAS_PAVO_RUNNER` 和 `ATLAS_PAVO_DATABASE` 为同版运行器与已关闭副本的绝对路径。仅在 `HOST=127.0.0.1`、`ATLAS_MODE=viewer` 下使用，勿同时配置 Neo4j 连接。无账号隔离，不能对外服务。
+
+调试器支持参数化只读 Cypher、查询阶段、结果表格、画布邻居、PageRank 和 GraphRAG 示例。每个请求单独启动运行器，按只读文件和只读事务两层执行，耗时包含排队和重新打开。使用新副本后重新启动宿主。未验证容器和远程认证。后续方案见[宿主设计](../09-archive/specs/2026-12-19-hosts-design.md)。

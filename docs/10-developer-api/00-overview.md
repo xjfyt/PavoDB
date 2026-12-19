@@ -6,7 +6,7 @@
 
 ## 一、进程内调用
 
-当前为 M1 实验 API。在本仓根目录执行 `cargo run --locked --example cycle`。其他工程可通过 Cargo 路径依赖引入 `crates/pavodb`。一个 `Database` 可以克隆并创建多个会话。最后一个句柄和关联事务结束后释放文件锁。
+当前为 M2 实验 API。在本仓根目录执行 `cargo run --locked --example cycle`。其他工程可通过 Cargo 路径依赖引入 `crates/pavodb`。一个 `Database` 可以克隆并创建多个会话。最后一个句柄和关联事务结束后释放文件锁。
 
 ```rust
 use pavodb::{Database, Params, Result, json};
@@ -36,3 +36,19 @@ fn main() -> Result<()> {
 ## 三、方言
 
 参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持顶层 count、sum、avg、min、max、collect。缺参数在绑定时报错，与原版的已知差异见[实测记录](../08-progress/02-m1-results.md)。
+
+## 四、当前开发版的分析过程
+
+在 Rust 中调用 `session.call("algo.pagerank", options)`。在 Cypher 中用 `CALL algo.pagerank($options) RETURN *`，参数为 `{"options":{"topK":10}}`。不传参数时使用空括号。只接受零个参数或单个对象参数，不将查询字符串拼入选项。过程只读，可在当前写事务中检查未提交的状态。工作预算由 `run_with_budget` 传入。
+
+- `pavo.procedures` 列出本构建的命名空间过程，`pavo.stats` 返回节点、边、表数量和目录版本，`pavo.tables` 还列出主键、实际行数及端点。禁用默认特性仍可使用这三个过程。
+- [分析过程](../04-modules/01-overview.md) 使用当前快照，按物理 ID 稳定编号。通用选项 `nodeLabels` 和 `edgeLabels` 为表名数组。省略时包含全部，空数组选择零项。只保留两端均入选的边。未知表、错误类别和未知选项均拒绝。
+- 默认 `directed:true`，无向投影对普通边补反向弧，自环只保留一次，平行边仍分开。不同算法对无向化、重边、权重另有限制，以模块页为准。指定 `weight` 时入选关系都必须具备这个非负有限数值字段。未指定按 1 计。
+- `source` 和 `target` 可传物理 ID 或 `{"label":"Paper","key":3}`。推荐业务键，跨文件迁移需重新定位物理身份。PageRank 的 `seeds` 为 ID 列表。
+- `asOf` 取 INT64，按应用约定的同一单位检查节点和边的 `validFrom <= asOf < validTo`。空值或未声明的一侧视为无界，非法区间拒绝。只过滤当前数据，不能读取已删除记录。计算成本包括构造图投影和算法本身。预算为估算值，不能代替进程内存上限。
+
+## 五、属性更新与文件复制
+
+支持 `SET n.name = $name`、`REMOVE n.name` 和 `MERGE ... ON CREATE SET ... ON MATCH SET ...`。字段须已声明，主键不可更新。删除可空属性使字段回到 NULL。与建图一样，显式事务出错后回滚。
+
+`Database::open_read_only(path)` 使用文件只读模式，不创建缺失文件，不修复不干净的库。调用 `db.copy_to(new_directory)` 将最近已提交的快照复制到新目录的 `graph.pavo`，关闭重开后核对图内容及身份。返回路径前不切换使用者。目标目录必须不存在，失败时可能留下半成品，请换新路径。v1 文件通过此方式写出 v2 格式。

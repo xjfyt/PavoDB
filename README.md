@@ -5,9 +5,9 @@
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Run a subset of Cypher in-process, reopen a local graph, or browse a read-only snapshot.
 
-PavoDB 面向本地应用与知识图谱。当前为 **M1 原型**，支持强类型节点与多端点关系、参数化查询、路径遍历、显式事务和实验性磁盘快照。默认构建无需 C++ 图数据库、Python、前端或后台服务。
+PavoDB 面向本地应用与知识图谱。当前为 **M2 开发预览**，支持强类型节点与多端点关系、参数化 Cypher、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [实测与差异](docs/08-progress/02-m1-results.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
+[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [实测与差异](docs/08-progress/03-m2-results.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
 
 ## 一、运行一个图
 
@@ -28,9 +28,28 @@ echo 'MATCH (p:Paper)-[:Cites]->(q:Paper) RETURN p.name, q.name' | target/debug/
 python3 prototypes/hosts/viewer.py --ui viewer --runner target/debug/pavo-runner --database "$work/demo.pavo"
 ```
 
-## 二、使用边界
+## 二、分析与应用接入
 
-- 仅使用可丢弃的合成数据或离线副本。当前磁盘格式会变更，每次提交保存整图，序列化快照上限 64 MiB。
+用 `CALL pavo.procedures() RETURN *` 列出当前构建的只读过程。默认开启 `analytics`，Rust 消费项目可按需禁用默认特性。见[路径与中心性、社区、检索和本体](docs/04-modules/01-overview.md)。下例复用上面的示例库，最后一条独立建立内存图，展示从“树冠覆盖”找到两篇文章和证据。
+
+```bash
+echo 'CALL algo.pagerank() RETURN *' | target/debug/pavo "$work/demo.pavo"
+python3 tools/python/graphrag.py --runner target/debug/pavo-runner
+```
+
+[Python 客户端](tools/python/README.md)使用标准库启动本地运行器。[接入 Skill](skills/pavodb-integrate/SKILL.md) 提供独立 Rust 和 Python 消费项目模板、数据库迁移、参数绑定和证据核对步骤。在本仓根目录执行以下命令可给当前用户安装链接。保留此检出，在支持 Skill 的新 Codex 会话中使用 `$pavodb-integrate`。
+
+```bash
+dest="${CODEX_HOME:-$HOME/.codex}/skills/pavodb-integrate"
+mkdir -p "$(dirname "$dest")"
+if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+  ln -s "$PWD/skills/pavodb-integrate" "$dest"
+fi
+```
+
+## 三、使用边界
+
+- 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值总计 256 MiB，运行时仍在内存加载全图。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
-- [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。AtlasGraph 原客户端、容器与线上服务仍属后续工作。
+- [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，暂未提供容器或线上服务。
 - 版本 `0.0.0` 尚未发行。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。

@@ -10,9 +10,10 @@
 | 任务 | 入口 |
 |---|---|
 | 了解现有项目 | [开发起步](02-getting-started/01-development.md) · [配置](03-config/01-workspace.md) · [模块现状](04-modules/01-overview.md) |
+| 接入应用 | [Agent Skill](../skills/pavodb-integrate/SKILL.md) · [Python 客户端](../tools/python/README.md) · [图分析与知识应用](04-modules/01-overview.md) |
 | 维护与验证 | [文档规范](00-doc-rules.md) · [变更检查](05-maintenance/01-change-review.md) · [构建](06-build/01-local-checks.md) |
 | 阅读研究 | [借鉴台账](07-inspired/00-overview.md) · [规格与实施计划](09-archive/00-overview.md) |
-| 查看落地 | [里程碑](08-progress/01-status.md) · [M1 实测](08-progress/02-m1-results.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
+| 查看落地 | [里程碑](08-progress/01-status.md) · [M2 验证](08-progress/03-m2-results.md) · [M1 实测](08-progress/02-m1-results.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
 
 ## 二、规划与设计的阅读顺序
 
