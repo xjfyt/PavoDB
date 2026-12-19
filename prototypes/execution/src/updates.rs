@@ -116,7 +116,7 @@ impl Context<'_> {
     fn refresh_entity(&self, graph: &Graph, value: &mut Value) -> Result<()> {
         let id = identity(value)?;
         if let Some(current) = graph.nodes.get(&id).or_else(|| graph.edges.get(&id))
-            && current != value
+            && !Graph::same_entity(current, value)
         {
             self.budget.charge(value_cost(current))?;
             value.clone_from(current);

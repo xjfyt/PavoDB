@@ -129,22 +129,6 @@ fn changes<'a, K: Ord + 'a, V: 'a>(
     Ok(())
 }
 
-// Equality of JSON numbers equates -0.0 and 0.0. Preserve their signs in
-// durable DOUBLE properties as well as the in-memory view.
-fn same_entity(a: &Value, b: &Value) -> bool {
-    if std::ptr::eq(a, b) {
-        return true;
-    }
-    a == b
-        && a.as_object().is_some_and(|props| {
-            props.iter().all(|(key, value)| {
-                !value.is_f64()
-                    || value.as_f64() != Some(0.0)
-                    || value.as_f64().map(f64::to_bits) == b[key].as_f64().map(f64::to_bits)
-            })
-        })
-}
-
 #[derive(Default)]
 struct Delta {
     stats: CommitStats,
@@ -244,7 +228,7 @@ pub(super) fn stage(
                     let current = right.get(id);
                     match (prior, current) {
                         (None, None) => continue,
-                        (Some(a), Some(b)) if same_entity(a, b) => continue,
+                        (Some(a), Some(b)) if Graph::same_entity(a, b) => continue,
                         _ => apply(id, prior.is_some(), current)?,
                     }
                 }
@@ -252,7 +236,7 @@ pub(super) fn stage(
                 changes(
                     left.unshared_pages(right),
                     right.unshared_pages(left),
-                    same_entity,
+                    Graph::same_entity,
                     apply,
                 )?;
             }

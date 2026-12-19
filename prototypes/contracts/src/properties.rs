@@ -1,7 +1,26 @@
 //! Non-key scalar updates preserve entity identity and adjacency.
 use super::{Error, Graph, Result, Value};
 
+fn same_scalar(left: &Value, right: &Value) -> bool {
+    left == right
+        && (!left.is_f64() || left.as_f64().map(f64::to_bits) == right.as_f64().map(f64::to_bits))
+}
+
 impl Graph {
+    /// Storage and alias refresh compare flat records, including the sign
+    /// of DOUBLE zero. This is deliberately separate from Cypher equality.
+    pub fn same_entity(left: &Value, right: &Value) -> bool {
+        if std::ptr::eq(left, right) {
+            return true;
+        }
+        let (Some(a), Some(b)) = (left.as_object(), right.as_object()) else {
+            return false;
+        };
+        a.len() == b.len()
+            && a.iter()
+                .all(|(key, v)| b.get(key).is_some_and(|w| same_scalar(v, w)))
+    }
+
     /// Validate the replacement with the same coercions used on insertion.
     /// A failure leaves this record and its indexes untouched. The enclosing
     /// write transaction owns statement-level rollback across records.
@@ -25,11 +44,10 @@ impl Graph {
         let normalized = Self::coercion(schema, field, &value)?.unwrap_or(value);
         // Avoid detaching a shared page for idempotent updates. JSON equality
         // alone would incorrectly skip a change from +0.0 to -0.0.
-        if current.get(key).is_some_and(|old| {
-            *old == normalized
-                && (!old.is_f64()
-                    || old.as_f64().map(f64::to_bits) == normalized.as_f64().map(f64::to_bits))
-        }) {
+        if current
+            .get(key)
+            .is_some_and(|old| same_scalar(old, &normalized))
+        {
             return Ok(());
         }
         let records = if schema.is_node() {

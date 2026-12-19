@@ -127,3 +127,26 @@ fn invalid_patches_fail_before_writes_or_rollback_every_row() -> Result<()> {
     assert!(s.run(&plan, Params::new()).is_err());
     Ok(())
 }
+
+#[test]
+fn signed_zero_matches_the_next_read_for_aliases_and_collected_entities() -> Result<()> {
+    let mut s = Database::memory().session();
+    s.execute(
+        "CREATE NODE TABLE T(id INT64 PRIMARY KEY, d DOUBLE)",
+        Params::new(),
+    )?;
+    s.execute("CREATE (:T {id:1,d:0.0})", Params::new())?;
+    let query = s.prepare(
+        "MATCH (n:T) WITH n,n AS alias,[n] AS xs SET n += {d:$v}
+        UNWIND xs AS item RETURN n.d,alias.d,item.d",
+    )?;
+    for value in [-0.0_f64, 0.0] {
+        let updated = s.run(&query, params("v", json!(value)))?;
+        let read = s.execute("MATCH (n:T) RETURN n.d", Params::new())?;
+        assert_eq!(updated.rows[0].len(), 3);
+        for field in updated.rows[0].iter().chain(&read.rows[0]) {
+            assert_eq!(field.as_f64().unwrap().to_bits(), value.to_bits());
+        }
+    }
+    Ok(())
+}
