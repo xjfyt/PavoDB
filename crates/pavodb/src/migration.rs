@@ -277,9 +277,10 @@ fn describe(
         converted,
         primary_key_changed: old.primary_key != new.primary_key
             || new.primary_key.as_ref().is_some_and(|name| {
-                columns.contains_key(name)
-                    || old.fields.iter().find(|field| &field.name == name)
-                        != new.fields.iter().find(|field| &field.name == name)
+                columns.get(name).is_some_and(
+                    |source| !matches!(source, ColumnSource::Field(previous) if previous == name),
+                ) || old.fields.iter().find(|field| &field.name == name)
+                    != new.fields.iter().find(|field| &field.name == name)
             }),
         constraints_changed: old.constraints != new.constraints,
         endpoints_changed: old.endpoints != new.endpoints,
