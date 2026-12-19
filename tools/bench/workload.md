@@ -99,3 +99,14 @@ python3 tools/bench/limit_worker.py 512 workload --workspace graph-big --scale l
 - 两线程测量固定快照读和单字段同步提交，键取孤点主键 N，分数从 N+1,000,000 起每次加 1。双方各热身 5 次，正式各 1,000 次。读者固定原始版本并在第一次提交前创建扫描游标，最后一次提交后仍须取得原值。写者每次仅提交一条等长变更，每次另取新快照核对分数、身份和元数据。普通请求预算为 10,000 步及 4 MiB。短写计时覆盖 `set_i64` 自身，包括最后的同步提交和新版本发布，新快照核对单列在请求计时之外。
 - `writerCopyBytes` 是原始副本字节数。工作副本在写前、长读仍固定时及关闭后的长度分别为 `privateBytesBeforeWrites`、`privateBytesWhilePinned`、`privateBytesAfterClose`。这些值是各观测时点的文件长度。设备实际写入、峰值磁盘空间和进程 I/O 要另外计量。
 - 限制仅适用于有有效索引的 v2 文件上的单个等长整数更新。未验证批量变更、受约束目录、索引列修改、任意 Cypher 写或常驻会话在同一内存限额下可用。
+
+## 六、整组复核
+
+[矩阵检查](workload_matrix.py)只接受同一平台、工作进程、源码版本和驱动的正式样本。每组包含三档规模各两个分布。可传每阶段独立报告或小中图的 `all` 报告。基线的大图仍须提供独立常驻并发报告。将两组输入放在不同目录，仅传本轮原始 JSON。所用硬限额需另行核实，报告中的声明本身不能证明操作系统已执行限额。
+
+```bash
+python3 tools/bench/workload_matrix.py --track baseline --report baseline.json baseline-input/*.json
+python3 tools/bench/workload_matrix.py --track point --report point.json point-input/*.json
+```
+
+Windows PowerShell 中用 `$files = (Get-ChildItem -File baseline-input/*.json).FullName` 后在命令末尾传 `@files`。点写一组同理。汇总复验各阶段的文件身份、成功和失败次数、首行、原始时延分布与最近秩分位数，保留进程 I/O、峰值内存、退出状态和原始报告摘要。缺阶段、混入其他构建、阶段重复或原始样本与统计不一致、未完成报告返回 2。可验证的失败返回 1 并保留报告。进程在提交采样结果前退出时，所有未报请求仍计入未成功。全部通过返回 0。基线固定为 54,000 次，按需点写固定为 12,000 次，禁止相互填补。
