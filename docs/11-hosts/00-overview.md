@@ -60,6 +60,7 @@ pavo --records edges graph.pavo --max-graph-bytes 536870912
 ```bash
 target/debug/pavo --disk-query "$dir/demo.pavo" -c 'MATCH (v:V) RETURN count(*) AS total'
 target/debug/pavo --disk-query "$dir/demo.pavo" --explain -c 'MATCH (v:V) WHERE v.score=20 RETURN v.id'
+target/debug/pavo --disk-query "$dir/demo.pavo" --batch-rows 2 -c 'MATCH (v:V) RETURN v.id'
 target/debug/pavo --disk-query "$dir/demo.pavo" --params '{"k":2}' --format csv \
   -c 'MATCH (v:V) WHERE v.id = $k RETURN v.score AS score LIMIT 1'
 ```
@@ -67,7 +68,8 @@ target/debug/pavo --disk-query "$dir/demo.pavo" --params '{"k":2}' --format csv 
 - 支持节点匹配、从左端主键出发的有向一跳、属性投影、过滤和计数等受限形式，精确范围见 [DiskQuery](../../crates/pavodb/DISK_QUERY.md)。不支持的查询会报错退出，不会切到常规会话加载整库。按需校验所读记录，完整检查仍用常规只读打开。
 - 必须提供路径及 `-c/--execute`。可附加 `--params` 或 `--params-file`、`--format`、`--max-graph-bytes`，也可显式附加 `--read-only` 与 `--existing`。不接受写操作、冒号命令、脚本、标准输入、`--create`、`--atomic` 或 `--copy`。
 - `--explain` 输出当前快照的访问算子和候选读取量估计，不访问实体。计划和执行均会拒绝未支持的语句。图中存在属性索引时，精确类型的等值条件可使用 `PropertySeek`，详见 [DiskQuery](../../crates/pavodb/DISK_QUERY.md)。
-- 默认预算为 200 万步、128 MiB 累计计费字节。此模式可单独使用 `--query-steps N` 和 `--query-bytes N` 将工作步数和字节预算设为正整数。例如在 64 位机器上对 260 MiB 数据全表计数，可同时指定 `--max-graph-bytes 274726912 --query-bytes 536870912`。前者限制文件逻辑大小，后者包含扫描已解码记录与结果的累计开销。两项均无法直接限定进程驻留内存。输出结果仍在内存中汇集，大批导出优先使用 `--records`。
+- 默认预算为 200 万步、128 MiB 累计计费字节。此模式可单独使用 `--query-steps N` 和 `--query-bytes N` 将工作步数和字节预算设为正整数。例如在 64 位机器上对 260 MiB 数据全表计数，可同时指定 `--max-graph-bytes 274726912 --query-bytes 536870912`。前者限制文件逻辑大小，后者包含扫描已解码记录与结果的累计开销。两项均无法直接限定进程驻留内存。
+- 默认在内存中汇集结果。`--batch-rows N` 仅支持 JSON，和 `--explain` 互斥。每行一个带 `columns` 与 `rows` 的对象，最多 N 行记录，N 为正整数。空集也输出一批。成功时最后一行提供 `complete: true`、`batchCount` 和 `rowCount`。退出码非零或缺少完成记录时丢弃所有批次。计费覆盖整次查询。按物理身份续读原始记录另用 `--records`。
 
 ### 4、离线验证和重建磁盘索引
 

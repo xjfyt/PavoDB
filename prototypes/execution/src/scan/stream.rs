@@ -228,9 +228,49 @@ impl<'a> StreamMatch<'a> {
     where
         I: Iterator<Item = Result<Value>>,
     {
+        let mut output = Output::default();
+        self.project_batches(budget, source, usize::MAX, |batch| {
+            output = batch;
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
+    /// Deliver checked rows in bounded batches. A consumer failure or
+    /// cancellation stops traversal before the following record. Success
+    /// with no matches still delivers the column names in an empty batch.
+    pub fn project_batches<I>(
+        &self,
+        budget: &Budget,
+        source: impl FnOnce() -> Result<I>,
+        batch_rows: usize,
+        mut consume: impl FnMut(Output) -> Result<()>,
+    ) -> Result<()>
+    where
+        I: Iterator<Item = Result<Value>>,
+    {
         budget.check()?;
+        if batch_rows == 0 {
+            return Err(Error::new("bind", "batch_rows must be positive"));
+        }
         let projection = self.plan.projection;
         let columns: Vec<_> = projection.items.iter().map(|(_, k)| k.clone()).collect();
+        let mut sent = false;
+        let mut send = |batch: Output| {
+            budget.check()?;
+            if sent {
+                // Only the first header is included in the original
+                // materialized-output contract. Meter repeated copies.
+                let header = batch.columns.iter().fold(0usize, |n, c| {
+                    n.saturating_add(c.len())
+                        .saturating_add(size_of::<String>())
+                });
+                budget.charge(header)?;
+            }
+            consume(batch)?;
+            sent = true;
+            budget.check()
+        };
         let matches = |node: &Value| -> Result<bool> {
             if !compatible(node, &self.target.label, &self.props) {
                 return Ok(false);
@@ -253,15 +293,29 @@ impl<'a> StreamMatch<'a> {
                         count += 1;
                     }
                 }
-                count_output(count, columns, budget)
+                send(count_output(count, columns, budget)?)
             }
             Scan::Project(_, keys) => {
                 let mut rows = Vec::new();
                 if take == 0 {
-                    return Ok(Output { columns, rows });
+                    return send(Output { columns, rows });
                 }
+                // Never reserve based on an unchecked user-supplied batch size.
+                let mut emitted = 0usize;
+                let mut push = |row| -> Result<()> {
+                    rows.push(row);
+                    emitted += 1;
+                    if rows.len() == batch_rows {
+                        send(Output {
+                            columns: columns.clone(),
+                            rows: std::mem::take(&mut rows),
+                        })?;
+                    }
+                    Ok(())
+                };
                 if keys.is_empty() {
                     let mut remaining = skip;
+                    let mut left = take;
                     for entry in source()? {
                         let node = entry?;
                         if !matches(&node)? {
@@ -271,9 +325,10 @@ impl<'a> StreamMatch<'a> {
                             remaining -= 1;
                             continue;
                         }
-                        rows.push(project_node(projection, &node, budget)?);
+                        push(project_node(projection, &node, budget)?)?;
+                        left -= 1;
                         // Never peek beyond this page.
-                        if rows.len() == take {
+                        if left == 0 {
                             break;
                         }
                     }
@@ -296,9 +351,14 @@ impl<'a> StreamMatch<'a> {
                             })?;
                         }
                     }
-                    rows = window.finish_page(skip, take, budget)?;
+                    for row in window.finish_page(skip, take, budget)? {
+                        push(row)?;
+                    }
                 }
-                Ok(Output { columns, rows })
+                if emitted == 0 || !rows.is_empty() {
+                    send(Output { columns, rows })?;
+                }
+                budget.check()
             }
         }
     }

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
-pavo --disk-query DATABASE -c QUERY [--explain] [--query-steps N] [--query-bytes N] [OPTIONS]
+pavo --disk-query DATABASE -c QUERY [--explain | --batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
 pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties]
@@ -27,6 +27,7 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --read-only          Open an existing database without writing or recovery
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
   --explain            Show the disk plan without visiting records
+  --batch-rows N       Emit JSON batches followed by a completion record on success
   --query-steps N      Cumulative work budget for --disk-query (default 2000000)
   --indexes            Verify all v2 index keys, or exclusively rebuild from records
   --property T FIELD   Replace the entire optional equality index set (repeatable)
@@ -71,6 +72,7 @@ struct Options {
     disk_query: bool,
     explain: bool,
     query_steps: Option<usize>,
+    batch_rows: Option<usize>,
     query_bytes: Option<usize>,
     source: Option<Source>,
     params: Option<Params>,
@@ -113,6 +115,16 @@ impl Options {
                 "--copy" => once(&mut opts.copy, (value()?, value()?), "use only one --copy")?,
                 "--disk-query" => opts.disk_query = true,
                 "--explain" => opts.explain = true,
+                "--batch-rows" => {
+                    let rows = value()?
+                        .parse::<std::num::NonZeroUsize>()
+                        .map_err(|_| "expected a positive --batch-rows value")?;
+                    once(
+                        &mut opts.batch_rows,
+                        rows.get(),
+                        "use only one --batch-rows",
+                    )?;
+                }
                 "--query-steps" => {
                     let steps = value()?
                         .parse::<std::num::NonZeroUsize>()
@@ -191,6 +203,13 @@ impl Options {
         if (opts.explain || opts.query_steps.is_some()) && !opts.disk_query {
             return Err("--explain and --query-steps require --disk-query".into());
         }
+        if opts.batch_rows.is_some()
+            && (!opts.disk_query
+                || opts.explain
+                || !matches!(opts.format, None | Some(Format::Json)))
+        {
+            return Err("--batch-rows requires --disk-query JSON output without --explain".into());
+        }
         if opts.disk_query {
             if opts.copy.is_some() || opts.atomic || opts.create {
                 return Err("--disk-query conflicts with --copy, --atomic and --create".into());
@@ -219,6 +238,7 @@ impl Options {
                         | "--disk-query"
                         | "--query-bytes"
                         | "--query-steps"
+                        | "--batch-rows"
                         | "--explain"
                         | "--indexes"
                 )
@@ -427,12 +447,31 @@ fn run() -> Result<()> {
             opts.query_bytes.unwrap_or(128 * 1024 * 1024),
         );
         let params = opts.params.unwrap_or_default();
+        let mut writer = BufWriter::new(io::stdout().lock());
+        if let Some(size) = opts.batch_rows {
+            let mut batches = 0_u64;
+            let mut rows = 0_u64;
+            db.execute_batches(query.trim(), params, &budget, size, |batch| {
+                batches += 1;
+                rows += batch.rows.len() as u64;
+                format
+                    .write(&mut writer, batch)
+                    .and_then(|_| writer.flush())
+                    .map_err(|e| pavodb::Error::new("output", e.to_string()))
+            })?;
+            writeln!(
+                writer,
+                "{}",
+                pavodb::json!({"complete":true,"batchCount":batches,"rowCount":rows})
+            )?;
+            writer.flush()?;
+            return Ok(());
+        }
         let result = if opts.explain {
             db.explain(query.trim(), params, &budget)?
         } else {
             db.execute(query.trim(), params, &budget)?
         };
-        let mut writer = BufWriter::new(io::stdout().lock());
         format.write(&mut writer, result)?;
         writer.flush()?;
         return Ok(());

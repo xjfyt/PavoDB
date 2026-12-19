@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::path::Path;
 
 /// A read-only Cypher subset over one closed v2 file. Scans decode input
-/// incrementally. The returned output is materialized. Unsupported statements
-/// fail rather than falling back to an unbounded in-memory open.
+/// incrementally. Choose materialized output or bounded batches. Unsupported
+/// statements fail rather than falling back to an unbounded in-memory open.
 pub struct DiskQuery(RecordReader);
 
 impl DiskQuery {
@@ -57,6 +57,28 @@ impl DiskQuery {
         let output = plan.project(budget, || self.candidates(&plan, budget))?;
         budget.check()?;
         Ok(output)
+    }
+
+    /// Execute once against a fixed snapshot. Each callback receives at most
+    /// `batch_rows` rows (positive), or a single empty batch with column names.
+    /// Results are provisional until this method returns Ok. A callback error
+    /// or cancellation stops the scan. ORDER BY retains its bounded sort window.
+    pub fn execute_batches(
+        &self,
+        query: &str,
+        params: Params,
+        budget: &Budget,
+        batch_rows: usize,
+        consume: impl FnMut(Output) -> Result<()>,
+    ) -> Result<()> {
+        let mut stmt = self.bind(query, &params, budget)?;
+        let plan = StreamMatch::compile(&mut stmt, self.0.catalogue(), &params, budget)?;
+        plan.project_batches(
+            budget,
+            || self.candidates(&plan, budget),
+            batch_rows,
+            consume,
+        )
     }
 
     fn candidates<'a>(

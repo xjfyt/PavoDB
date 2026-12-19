@@ -78,8 +78,33 @@ MATCH (a:V {id:$id})<-[:E]-(b:V) RETURN count(*)
 
 `Budget` 在记录读取、谓词、分页和结果之间共享，默认 200 万步、128 MiB 累计字节。已读取的原始记录即使被跳过或过滤也计费，投影值、排序额外键与索引查找也会消耗预算。处理较大的文件可按负载使用 `Budget::new(2_000_000, 512 * 1024 * 1024)`。文件容量限制、查询预算、进程峰值内存三者独立。取消或预算耗尽会整体返回错误，可换新预算继续使用原句柄。
 
-输入按需解码，最终 `Output` 仍在内存中汇集。优先返回少量属性并限制页长。连续导出建议使用 `RecordReader::scan` 按内部身份续读，反复增大 `SKIP` 会重复扫描前缀。
+输入按需解码。`execute` 在内存中汇集最终 `Output`，适合较小结果。连续导出可以通过 `RecordReader::scan` 按内部身份续读，反复增大 `SKIP` 会重复扫描前缀。
+
+### 1、批次消费和取消
+
+需要投影或过滤时可在同一查询中按批消费。下例以 256 行为上限，仅在整条查询成功后返回总行数。
+
+```rust
+use pavodb::{Budget, DiskQuery, Params, Result};
+
+fn consume(reader: &DiskQuery, budget: &Budget) -> Result<usize> {
+    let mut count = 0;
+    reader.execute_batches(
+        "MATCH (v:V) RETURN v.id",
+        Params::new(), budget, 256,
+        |batch| {
+            count += batch.rows.len();
+            Ok(())
+        },
+    )?;
+    Ok(count)
+}
+```
+
+批量上限必须为正数，按实际行分配。每批 `Output` 带相同的列名，重复列头另计累计字节。空集也回调一次，返回列名与空行数组。无排序投影在凑齐一批时立即回调，未完成本批消费前不读取下一行。排序先按有界窗口取出整页，计数先处理完全部候选。回调同步运行，等待外部输出的耗时由调用方控制。
+
+用共享预算的 `cancel()` 请求取消，或让回调直接返回错误。每批交付前后均检查取消。回调失败后不会请求下一批。取消、超限和读取失败均可发生在已输出部分行之后，须检查最终返回值并丢弃不完整结果。预算、快照和语句在批次之间不重置。
 
 ```bash
-cargo test --locked -p pavodb --test disk_query --test disk_plans --test filtered_scans
+cargo test --locked -p pavodb --test disk_query --test disk_plans --test disk_batches --test filtered_scans
 ```
