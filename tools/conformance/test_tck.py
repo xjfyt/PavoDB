@@ -76,6 +76,27 @@ class Parser(unittest.TestCase):
         self.assertEqual(parse(SOURCE.replace("  Scenario", "  @ignore\n  Scenario"))[0][1], "tag")
         self.assertEqual(parse("Feature: Reserved\n"), [])
 
+    def test_container_values_are_opt_in_and_preserve_prior_fixtures(self):
+        case = parse()[0][2:]
+        self.assertEqual(tck.statement(*case), tck.statement(*case, containers=True))
+        source = SOURCE.replace("709", "[{k: 'a,b'}, null, [1, 1.0, true], {}]")
+        case = parse(source)[0][2:]
+        with self.assertRaises(tck.Skip):
+            tck.statement(*case)
+        step = tck.statement(*case, containers=True)
+        value = [{"k": "a,b"}, None, [1, 1.0, True], {}]
+        self.assertEqual(tck.encoded(step.request["params"]), tck.encoded({"needle": value}))
+        self.assertEqual(tck.encoded(step.rows), tck.encoded([[value], [value], [True]]))
+        self.assertEqual(tck.Container.read("{a1:['[',']',':', 'a b'], b: -2e2}"),
+                         {"a1": ["[", "]", ":", "a b"], "b": -200.0})
+
+    def test_nonliteral_and_ambiguous_container_cells_stay_unadapted(self):
+        for text in ["[1,]", "[1,,2]", "[1 2]", "[a.b]", "[1+2]", "[NaN]", "[1e400]",
+                     "[1]x", "[01]", "[1}", "{a:null,a:true}", "{'k':1}", "{k 1}",
+                     "{k:}", "{k:1,}", "{1:2}", "{k:'bad\\n'}", "[" * 66 + "]" * 66]:
+            with self.subTest(text=text), self.assertRaises(tck.Skip):
+                tck.Container.read(text)
+
     def test_fail_closed(self):
         for before, after in [
             ("<p>    |", "<missing> |"),
@@ -129,6 +150,27 @@ class Replay(unittest.TestCase):
                 data = replies(self.step.rows)
                 data[index].update(damage)
                 self.assertEqual(self.replay(data), "fail")
+
+    def test_unordered_list_requires_explicit_step_and_preserves_multiplicity(self):
+        body = ['Given any graph', 'When executing query:', '"""',
+                "RETURN [1,1,true] AS marker", '"""', tck.LIST_BAG,
+                "| marker |", "| [1,1,true] |", "And no side effects"]
+        with self.assertRaises(tck.Skip):
+            tck.statement(body, {})
+        self.step = tck.statement(body, {}, containers=True)
+        self.assertIsInstance(self.step, tck.ListBagStep)
+        self.assertEqual(self.replay(replies([[[True, 1, 1]]])), "pass")
+        for rows in [[[[True, 1]]], [[[True, 1, 1.0]]], [[[True, 1, True]]],
+                     [[[1, 1, True]], [[1, 1, True]]], [[None]], []]:
+            with self.subTest(rows=rows):
+                self.assertEqual(self.replay(replies(rows)), "fail")
+        body[7] = "| [[1,2]] |"
+        with self.assertRaises(tck.Skip):
+            tck.statement(body, {}, containers=True)
+        body[7] = "| [1,1,true] |"
+        body[5] = "Then the result should be, in any order:"
+        self.step = tck.statement(body, {}, containers=True)
+        self.assertEqual(self.replay(replies([[[True, 1, 1]]])), "fail")
 
     def test_timeout(self):
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("fake", 1)):

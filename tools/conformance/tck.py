@@ -1,7 +1,7 @@
 """Replay a strictly delimited subset of an external openCypher M23 checkout."""
 import argparse
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-from cases import op, sql
+from cases import Step, op, sql
 from run import compare, encoded, fingerprint
 
 REVISION = "007895aff5f33097d67b2e48a0a2babd6bd18590"
@@ -19,6 +19,14 @@ DIGEST = "86300a5f6b17d814cf2d28304e153f65f2f0f8c9a526cd4551673c176628e37b"
 SCENARIO = re.compile(r"  Scenario( Outline)?: \[(\d+)\] .+")
 ORDER = {"Then the result should be, in any order:": False,
          "Then the result should be, in order:": True}
+LIST_BAG = "Then the result should be (ignoring element order for lists):"
+
+
+@dataclass
+class ListBagStep(Step):
+    # Include this distinction in the fixture digest. Ordinary Step digests
+    # must stay unchanged when running the extended adapter.
+    list_order: str = "unordered"
 
 
 class Skip(Exception):
@@ -121,7 +129,61 @@ def scalar(text):
     raise Skip("non-scalar-or-escaped-value")
 
 
-def statement(body, args):
+class Container:
+    """Read literal list/map cells. Never interpret a cell as an expression."""
+
+    token = re.compile(r"'[^'\\]*'|[A-Za-z_][A-Za-z_0-9]*|"
+                       r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|[][{}:,]")
+
+    def __init__(self, text):
+        self.text, self.position = text, 0
+
+    def take(self):
+        while self.position < len(self.text) and self.text[self.position] in " \t":
+            self.position += 1
+        match = self.token.match(self.text, self.position)
+        if not match:
+            raise Skip("container-encoding")
+        self.position = match.end()
+        return match[0]
+
+    def parse(self, token, depth):
+        if depth > 64:
+            raise Skip("container-depth")
+        if token not in ("[", "{"):
+            return scalar(token)
+        mapping = token == "{"
+        result = {} if mapping else []
+        end = "}" if mapping else "]"
+        token = self.take()
+        if token == end:
+            return result
+        while True:
+            if mapping:
+                if not token.isidentifier() or token in result or self.take() != ":":
+                    raise Skip("container-key")
+                result[token] = self.parse(self.take(), depth + 1)
+            else:
+                result.append(self.parse(token, depth + 1))
+            separator = self.take()
+            if separator == end:
+                return result
+            if separator != ",":
+                raise Skip("container-encoding")
+            token = self.take()
+
+    @classmethod
+    def read(cls, text):
+        if not text.startswith(("[", "{")):
+            return scalar(text)
+        parser = cls(text)
+        value = parser.parse(parser.take(), 0)
+        if parser.position != len(text):
+            raise Skip("container-encoding")
+        return value
+
+
+def statement(body, args, containers=False):
     # Comments and blank lines outside the query are Gherkin trivia.
     # Never drop, split or reinterpret lines inside the doc string.
     marks = [i for i, line in enumerate(body) if line.strip() == '"""']
@@ -135,6 +197,7 @@ def statement(body, args):
             or before[-1] != "When executing query:"):
         raise Skip("initial-state")
     params = {}
+    read = Container.read if containers else scalar
     if len(before) > 2:
         if before[1] != "And parameters are:" or len(before) < 4:
             raise Skip("setup")
@@ -142,8 +205,9 @@ def statement(body, args):
             row = cells(line)
             if len(row) != 2 or not row[0].isidentifier() or row[0] in params:
                 raise Skip("parameter-table")
-            params[row[0]] = scalar(substitute(row[1], args))
-    if not after or after[0] not in ORDER:
+            params[row[0]] = read(substitute(row[1], args))
+    list_bag = bool(containers and after and after[0] == LIST_BAG)
+    if not after or (after[0] not in ORDER and not list_bag):
         raise Skip("error-or-other-result")
     if len(after) < 3 or after[-1] != "And no side effects":
         raise Skip("side-effects")
@@ -152,14 +216,22 @@ def statement(body, args):
     if (not all(cols) or len(set(cols)) != len(cols)
             or any(len(row) != len(cols) for row in matrix)):
         raise Skip("result-shape")
-    rows = [[scalar(value) for value in row] for row in matrix[1:]]
+    rows = [[read(value) for value in row] for row in matrix[1:]]
     indent = body[first].split('"')[0]
     if any(not line.startswith(indent) for line in body[first+1:last]):
         raise Skip("docstring-indent")
     query = "\n".join(line[len(indent):] for line in body[first+1:last])
     if not query or '\\"""' in query:
         raise Skip("docstring-encoding")
-    return sql(substitute(query, args), cols, rows, params=params, ordered=ORDER[after[0]])
+    step = sql(substitute(query, args), cols, rows, params=params, ordered=ORDER.get(after[0], False))
+    if not list_bag:
+        return step
+    # The M23 keys() fixtures have a single flat list. Do not infer the
+    # intended ordering of nested values or other rows from this wording.
+    if (len(rows) != 1 or len(cols) != 1 or not isinstance(rows[0][0], list)
+            or any(isinstance(v, (dict, list)) for v in rows[0][0])):
+        raise Skip("unordered-list-shape")
+    return ListBagStep(**vars(step))
 
 
 def temporal_expected(entry, step):
@@ -216,6 +288,16 @@ def evaluate(runner, step):
         if process.returncode:
             return dict(status="fail", reason="exit", exitCode=process.returncode)
         replies = [json.loads(line, parse_float=floating) for line in process.stdout.splitlines()]
+        if isinstance(step, ListBagStep):
+            def canonical(rows):
+                if (isinstance(rows, (list, tuple)) and len(rows) == 1
+                        and isinstance(rows[0], list) and len(rows[0]) == 1
+                        and isinstance(rows[0][0], list)):
+                    return [[sorted(rows[0][0], key=encoded)]]
+                return rows
+            commands[2] = replace(step, rows=canonical(step.rows))
+            if len(replies) == len(commands) and isinstance(replies[2], dict):
+                replies[2]["rows"] = canonical(replies[2].get("rows"))
         state, reason = compare(commands, replies)
         if state != "pass":
             stage = None
@@ -293,7 +375,7 @@ def compare_baseline(report, previous):
                 regressions=regressions)
 
 
-def inspect(corpus, runner, feature, temporal=False):
+def inspect(corpus, runner, feature, temporal=False, containers=False):
     if feature is not None and feature not in corpus:
         raise ValueError("unknown feature path")
     items = [case for name, source in corpus.items() for case in scenarios(name, source)]
@@ -303,13 +385,15 @@ def inspect(corpus, runner, feature, temporal=False):
     report = dict(format=2, utc=datetime.now(timezone.utc).isoformat(), revision=REVISION,
                   corpusSha256=DIGEST, runnerSha256=fingerprint(runner), feature=feature,
                   valueProfile="temporal-1" if temporal else "scalar", total=len(items), cases=[])
+    if containers:
+        report["containerProfile"] = "lists-maps-1"
     for entry, skip, body, args in items:
         try:
             if feature is not None and entry["feature"] != feature:
                 raise Skip("not-selected")
             if skip:
                 raise Skip(skip)
-            step = statement(body, args)
+            step = statement(body, args, containers)
             if temporal:
                 temporal_expected(entry, step)
             entry["querySha256"] = hashlib.sha256(step.request["query"].encode()).hexdigest()
@@ -338,13 +422,15 @@ def main():
     parser.add_argument("--baseline", type=Path, help="compare against a prior report")
     parser.add_argument("--temporal-values", action="store_true",
                         help="require tagged temporal values instead of untyped ISO text")
+    parser.add_argument("--container-values", action="store_true",
+                        help="also replay literal list/map cells and explicit flat unordered lists")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.report.exists():
             raise ValueError("report already exists")
         report = inspect(checkout(args.checkout), args.runner.resolve(strict=True), args.feature,
-                         args.temporal_values)
+                         args.temporal_values, args.container_values)
         if args.baseline is not None:
             previous = json.loads(args.baseline.read_text(encoding="utf-8"))
             report["baseline"] = compare_baseline(report, previous)
