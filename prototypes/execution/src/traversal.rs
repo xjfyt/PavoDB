@@ -1,5 +1,6 @@
 use super::*;
 
+mod endpoint;
 mod fixed;
 mod paths;
 
@@ -12,24 +13,37 @@ impl Context<'_> {
         patterns: &[Pattern],
         filter: Option<&Expr>,
     ) -> Result<Vec<Row>> {
+        let first_seek = pushdown_from(patterns, filter, self.params);
         let mut output = Vec::new();
         for row in input {
             self.budget.tick(1)?;
             let before = output.len();
             let mut group = Vec::new();
-            let mut remaining = patterns.iter();
-            if let Some(first) = remaining.next() {
-                self.matches(graph, &row, first, filter, &mut group)?;
+            let mut remaining = patterns.iter().enumerate();
+            if let Some((_, pattern)) = remaining.next() {
+                self.matches(
+                    graph,
+                    &row,
+                    pattern,
+                    filter.filter(|_| first_seek == 0),
+                    &mut group,
+                )?;
             } else {
                 group.push(row.clone());
             }
-            for pattern in remaining {
+            for (offset, pattern) in remaining {
                 if group.is_empty() {
                     break;
                 }
                 let mut joined = Vec::new();
                 for partial in group {
-                    self.matches(graph, &partial, pattern, filter, &mut joined)?;
+                    self.matches(
+                        graph,
+                        &partial,
+                        pattern,
+                        filter.filter(|_| offset >= first_seek),
+                        &mut joined,
+                    )?;
                 }
                 group = joined;
             }
@@ -113,6 +127,8 @@ impl Context<'_> {
             for (_, node) in roots {
                 visit(node)?;
             }
+        } else if let Some(plan) = endpoint::plan(graph, pattern, filter, self.params, row) {
+            plan.expand(self, graph, row, &props, output)?;
         } else {
             for node in graph.nodes.values() {
                 visit(node)?;
@@ -278,4 +294,60 @@ pub fn start_operator(
         return "IdentitySeek";
     }
     "Match"
+}
+
+// The WHERE predicate runs after the complete join. A failed seek must not
+// hide errors evaluating later pattern properties, or an expression on the
+// current edge/target. Start properties are evaluated before choosing roots.
+fn pushdown_from(patterns: &[Pattern], filter: Option<&Expr>, params: &Params) -> usize {
+    if filter.is_some() {
+        let dynamic = |(_, expr): &(String, Expr)| fixed::static_value(expr, params).is_none();
+        for (i, pattern) in patterns.iter().enumerate().rev() {
+            if pattern
+                .hops
+                .iter()
+                .any(|(r, n)| r.props.iter().chain(&n.props).any(dynamic))
+            {
+                return i + 1;
+            }
+            if i > 0 && pattern.start.props.iter().any(dynamic) {
+                return i;
+            }
+        }
+    }
+    0
+}
+
+/// Access path for the first pattern in a clause with no outer bindings.
+/// Bound endpoints of subsequent patterns are resolved at execution time.
+pub fn pattern_operator(
+    g: &Graph,
+    patterns: &[Pattern],
+    filter: Option<&Expr>,
+    params: &Params,
+) -> &'static str {
+    let Some(pattern) = patterns.first() else {
+        return "Match";
+    };
+    let filter = filter.filter(|_| pushdown_from(patterns, filter, params) == 0);
+    let left = start_operator(g, &pattern.start, filter, params);
+    if left != "Match" {
+        return left;
+    }
+    // A small IN list may instead use the existing start-side list seek.
+    if let Some(Expr::Binary(lhs, op, _)) = filter
+        && op == "IN"
+        && let Expr::Property(var, key) = lhs.as_ref()
+        && pattern.start.var.as_ref() == Some(var)
+        && pattern
+            .start
+            .label
+            .as_ref()
+            .and_then(|l| g.tables.get(l))
+            .and_then(|s| s.primary_key.as_ref())
+            == Some(key)
+    {
+        return left;
+    }
+    endpoint::plan(g, pattern, filter, params, &Row::new()).map_or(left, |plan| plan.operator())
 }

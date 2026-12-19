@@ -14,9 +14,9 @@
 | [解析](../../prototypes/language/README.md) | UTF-8 偏移、单句边界与有界表达式 |
 | [绑定](../../prototypes/binder/README.md) | 目录、类型、作用域、参数、通配列展开 |
 | [执行](../../prototypes/execution/README.md) | 主键查找、过滤、路径、变更、聚合与结果物化 |
-| [持久化](../../prototypes/storage/README.md) | 写者互斥、读快照、文件锁、同步发布和重开校验 |
+| [持久化](../../prototypes/storage/README.md) | 写者互斥、读快照、文件锁、同步发布、v2 容量校验与按需记录读取 |
 
-[逻辑计划](../10-developer-api/00-overview.md)沿用相同快照绑定，公开扫描、定长扩展、批量连边和分页等算子。[执行器](../../prototypes/execution/README.md)按语句形状选择融合扫描或通用路径。写者按受影响的身份集合校验小事务，目录变化和无法证明来源的批次回退全检。
+[逻辑计划](../10-developer-api/00-overview.md)沿用相同快照绑定，公开过滤扫描、右端定位、定长扩展、批量连边和分页等算子。[执行器](../../prototypes/execution/README.md)按语句形状选择融合扫描或通用路径。写者按受影响的身份集合校验小事务，目录变化和无法证明来源的批次回退全检。
 
 ## 二、隔离的工具
 

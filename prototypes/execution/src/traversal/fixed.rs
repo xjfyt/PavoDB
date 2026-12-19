@@ -87,7 +87,7 @@ fn steps<'p>(
     Ok(Some(steps))
 }
 
-fn bind_ref<'p, 'g>(
+pub(super) fn bind_ref<'p, 'g>(
     row: &Row,
     bindings: &mut Vec<Binding<'p, 'g>>,
     name: &'p Option<String>,
@@ -106,7 +106,7 @@ fn bind_ref<'p, 'g>(
     true
 }
 
-fn emit(
+pub(super) fn emit(
     row: &Row,
     bindings: &[Binding<'_, '_>],
     budget: &Budget,

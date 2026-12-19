@@ -123,16 +123,20 @@ fn describe(out: &mut Output, b: usize, stmt: &Statement, g: &Graph, params: &Pa
                         }
                         for (j, p) in patterns.iter().enumerate() {
                             let op = if i == 0 && j == 0 {
-                                pavodb_execution::start_operator(
+                                pavodb_execution::pattern_operator(
                                     g,
-                                    &p.start,
+                                    patterns,
                                     filter.as_ref(),
                                     params,
                                 )
                             } else {
                                 "Match"
                             };
-                            step(out, b, op, p.start.label.as_deref().unwrap_or("*"));
+                            let root = match op {
+                                "EndpointPrimaryKeySeek" | "EndpointIdentitySeek" => &p.hops[0].1,
+                                _ => &p.start,
+                            };
+                            step(out, b, op, root.label.as_deref().unwrap_or("*"));
                             for (r, _) in &p.hops {
                                 step(
                                     out,
