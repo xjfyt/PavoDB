@@ -50,6 +50,15 @@ echo "$?"
 
 调试构建通过后再跑 `python3 scripts/check-platform.py --release`。最低系统若无法安装构建工具，可先把可信的同架构发布产物及链接所需文件完整放入 `target/release`，执行 `python3 scripts/check-platform.py --release --smoke-only`，单独记录来源提交和原机文件摘要。此模式的 Python 故障夹具仍需要 `rustc`，不影响已构建 SDK 的常规使用。缺失的 C 工具、夹具编译器和未执行的构建检查不能记为通过。
 
+Linux x86_64 需要兼容 glibc 2.28 时，在目标用户空间内编译并运行一遍完整检查。用 [ELF 版本需求检查](../../scripts/check_glibc.py)读取五个本机产物的 `.gnu.version_r`。需安装 GNU `readelf`。切换构建环境时使用独立目标目录，保留每个产物的摘要。
+
+```bash
+python3 scripts/test_check_glibc.py
+python3 scripts/check_glibc.py --bin-dir target/release --maximum 2.28 --report glibc-requirements.json
+```
+
+检查范围为 `pavo`、`pavo-runner`、`pavodb-server`、`pavo-knowledge` 和 `libpavodb_ffi.so`。任一产物引入高于上限的符号版本返回 1。未发现超限但缺失文件、格式未知、读取中断或存在未识别版本需求时返回 2。全部满足返回 0。静态检查不覆盖其他依赖的间接版本要求、CPU 指令、内核和动态加载行为。将同一批产物另放到新系统时，通过 `CARGO_TARGET_DIR` 指向其上层目录，跑 `python3 scripts/check-platform.py --release --smoke-only` 和[知识副本往返](../../tools/semantics/README.md)并核对文件摘要。
+
 ### 3、读报告与重跑
 
 每次在 `artifacts/platform/` 创建新 JSON。末行打印自动检查状态与相对路径。脚本只使用合成的临时数据库。控制台只显示失败诊断的末段，请在返回后检查退出码、是否存在新报告，以及下列字段。
