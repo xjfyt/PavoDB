@@ -20,12 +20,15 @@ pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
 pavo --disk-query DATABASE -c QUERY [--query-bytes N] [OPTIONS]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
+pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties]
 
   --create             Create a new database, failing if the path exists
   --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
   --indexes            Verify all v2 index keys, or exclusively rebuild from records
+  --property T FIELD   Replace the entire optional equality index set (repeatable)
+  --clear-properties   Remove all optional property indexes during rebuild
   --query-bytes N      Cumulative budget for --disk-query (128 MiB) or --indexes (unlimited)
   --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
   -c, --execute QUERY  Execute one Cypher statement

@@ -55,3 +55,59 @@ fn closed_file_maintenance_is_explicit_and_recoverable() -> Result<()> {
     invoke(&db, "verify", &[], true);
     Ok(())
 }
+
+#[test]
+fn property_set_is_explicit_and_statistics_are_bound_to_the_snapshot() -> Result<()> {
+    let dir = support::Temp::new();
+    let db = dir.0.join("增量.pavo");
+    let mut s = Database::create_new(&db)?.session();
+    s.execute(
+        "CREATE NODE TABLE V(id INT64 PRIMARY KEY, name STRING, score INT64)",
+        Params::new(),
+    )?;
+    s.execute(
+        "CREATE (:V {id:1,name:'甲',score:5}),(:V {id:2,score:5}),(:V {id:3,name:'乙'})",
+        Params::new(),
+    )?;
+    drop(s);
+    let stats = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_pavo"))
+            .args(["--records", "info"])
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .parse::<Value>()
+            .unwrap()["propertyIndexes"]
+            .take()
+    };
+    assert_eq!(stats(), json!([]));
+    let both = ["--property", "V", "name", "--property", "V", "score"];
+    invoke(&db, "verify", &both, false);
+    invoke(&db, "rebuild", &both, true);
+    let expected = json!([
+        {"table":"V","field":"name","nonNull":2,"distinct":2},
+        {"table":"V","field":"score","nonNull":2,"distinct":1},
+    ]);
+    assert_eq!(stats(), expected);
+    invoke(&db, "rebuild", &[], true);
+    for flags in [
+        &["--property"][..],
+        &["--property", "V"],
+        &["--property", "V", "id"],
+        &["--property", "V", "name", "--clear-properties"],
+        &["--clear-properties", "--property", "V", "name"],
+        &["--clear-properties", "--clear-properties"],
+    ] {
+        invoke(&db, "rebuild", flags, false);
+    }
+    assert_eq!(stats(), expected);
+    invoke(&db, "rebuild", &both[..3], true);
+    assert_eq!(stats(), json!([expected[0]]));
+    invoke(&db, "rebuild", &["--clear-properties"], true);
+    assert_eq!(stats(), json!([]));
+    invoke(&db, "verify", &[], true);
+    Ok(())
+}

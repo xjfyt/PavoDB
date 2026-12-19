@@ -40,12 +40,16 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
     } else {
         let i = db.info();
+        let fields = db.property_indexes().map(|(table,field,non_null,distinct)| {
+            json!({"table":table,"field":field,"nonNull":non_null,"distinct":distinct})
+        }).collect::<Vec<_>>();
         writeln!(
             out,
             "{}",
             json!({"format":2, "epoch":i.epoch,
             "highWaterMark":i.high_water_mark, "nodes":i.nodes, "edges":i.edges,
-            "hasIndexes":db.has_indexes(), "logicalBytes":i.logical_bytes, "tables":db.schemas().collect::<Vec<_>>() })
+            "hasIndexes":db.has_indexes(), "propertyIndexes":fields,
+            "logicalBytes":i.logical_bytes, "tables":db.schemas().collect::<Vec<_>>() })
         )?;
     }
     out.flush()?;
