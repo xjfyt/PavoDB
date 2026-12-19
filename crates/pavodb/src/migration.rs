@@ -33,12 +33,16 @@ pub struct TableImpact {
     pub converted: Vec<(String, String)>,
 }
 
+mod indexes;
+pub use indexes::{PropertyIndexAction, PropertyIndexImpact};
+
 /// Pins both source and validated candidate. A changed source invalidates publication.
 pub struct MigrationPlan {
     source: Arc<Graph>,
     candidate: Arc<Graph>,
     impact: Vec<TableImpact>,
     invalid_queries: Vec<usize>,
+    indexes: Vec<PropertyIndexImpact>,
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -172,6 +176,24 @@ impl Database {
             nodes,
             edges,
         )?);
+        let mut indexes = Vec::new();
+        for (table, field) in self.0.active_property_indexes()? {
+            budget.tick(1)?;
+            let (label, columns) = match mapping.get(table.as_str()) {
+                Some((name, columns)) => (name, Some(columns)),
+                None => (&table, None),
+            };
+            let schema = candidate
+                .tables
+                .get(label)
+                .ok_or_else(|| invalid("index has no matching source snapshot"))?;
+            let action = indexes::resolve(&field, schema, columns, budget)?;
+            indexes.push(PropertyIndexImpact {
+                table,
+                field,
+                action,
+            });
+        }
         let mut session = self.session();
         session.txn = Some(Transaction::Read(candidate.clone()));
         let mut invalid_queries = Vec::new();
@@ -192,6 +214,7 @@ impl Database {
             candidate,
             impact: impact.into_values().collect(),
             invalid_queries,
+            indexes,
         })
     }
 }
@@ -309,6 +332,20 @@ impl MigrationPlan {
         if !accept_loss && self.impact.iter().any(|i| !i.dropped.is_empty()) {
             return Err(invalid("unacknowledged dropped fields"));
         }
+        if !accept_loss
+            && self
+                .indexes
+                .iter()
+                .any(|i| i.action == PropertyIndexAction::Unmapped)
+        {
+            return Err(invalid("unacknowledged loss of an optional property index"));
+        }
+        if let Some(max) = db.options().max_open_records()
+            && (self.candidate.nodes.len() as u64).saturating_add(self.candidate.edges.len() as u64)
+                > max
+        {
+            return Err(Error::new("budget", "candidate exceeds max_open_records"));
+        }
         let _lease = if db.is_read_only() {
             None
         } else {
@@ -334,7 +371,7 @@ impl MigrationPlan {
                 return Err(invalid("reopened candidate differs"));
             }
         }
-        RecordReader::open_with_options(&stage, db.options())?.verify_indexes(budget)?;
+        self.rebuild_indexes(&stage, db.options(), budget)?;
         budget.check()?;
         // Use no-replace semantics even if a directory entry appeared after create_dir.
         std::fs::hard_link(&stage, &final_path).map_err(io)?;

@@ -185,6 +185,16 @@ impl Store {
             .ok_or_else(|| storage("commit outcome uncertain; reopen the store"))
     }
 
+    /// Current v2 optional index definitions. Reading them does not verify
+    /// every index key. Replacement requires an exclusive offline operation.
+    pub fn active_property_indexes(&self) -> Result<Vec<(String, String)>> {
+        let graph = self.snapshot()?;
+        match &self.0.disk {
+            Some(disk) => disk.active_properties(&graph, self.options()),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// 写者已存在时立即报错。写事务可独立于发起它的 Store 继续存活。
     pub fn begin(&self) -> Result<WriteTxn> {
         if self.is_read_only() {

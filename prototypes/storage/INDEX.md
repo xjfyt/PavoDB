@@ -45,7 +45,7 @@
 
 ## 四、按需增加节点属性索引
 
-默认不维护属性索引。对关闭的 v2 副本，用 `RecordReader::replace_property_indexes(path, options, &[("V", "score"), ("V", "name")], &budget)` 指定完整集合。空切片表示移除全部属性索引。普通 `rebuild_indexes` 保留当前有效配置，若定义本身损坏则显式指定集合。按图内容复制的 `Database::copy_to` 只重建基本索引，需在新副本上重新选择属性。
+默认不维护属性索引。对关闭的 v2 副本，用 `RecordReader::replace_property_indexes(path, options, &[("V", "score"), ("V", "name")], &budget)` 指定完整集合。空切片表示移除全部属性索引。普通 `rebuild_indexes` 保留当前有效配置，若定义本身损坏则显式指定集合。按图内容复制的 `Database::copy_to` 只重建基本索引，需在新副本上重新选择属性。`Store::active_property_indexes()` 读取当前生效的定义，不能代替逐键验证。[模式试迁移](../../docs/10-developer-api/00-overview.md)会评估目标字段，并在发布前重建可明确映射的选定索引。
 
 每库最多选择 16 个非主键节点字段，表名和字段名各不超过 1024 个 UTF-8 字节。按顺序分配属性槽号，值按 STRING 的原始 UTF-8、INT64 大端编码或 BOOLEAN 的 0 和 1 保存。拒绝重复定义、DOUBLE、关系字段。空值不建立索引项。元数据为按槽排列的 JSON 数组，每项依次为表名、字段名、非空记录数和不同值数。增删改与两个计数同步提交，未变化的键不更新。属性表和计数不进入逻辑容量与 `CommitStats`。
 

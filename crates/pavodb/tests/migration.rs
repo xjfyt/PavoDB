@@ -125,3 +125,115 @@ fn stale_cancelled_or_wrong_source_plans_are_rejected() -> Result<()> {
     assert!(!dir.exists());
     Ok(())
 }
+
+#[test]
+fn optional_indexes_follow_unambiguous_renames_and_primary_keys() -> Result<()> {
+    use pavodb::{PropertyIndexAction, RecordReader, StoreOptions};
+    let tmp = support::Temp::new();
+    let path = fixture()?.copy_to(tmp.0.join("original"))?;
+    let b = Budget::default();
+    RecordReader::replace_property_indexes(
+        &path,
+        StoreOptions::default(),
+        &[("V", "code"), ("V", "note")],
+        &b,
+    )?;
+    for readonly in [true, false] {
+        let db = if readonly {
+            Database::open_read_only(&path)?
+        } else {
+            Database::open_existing(&path)?
+        };
+        let mut rename = change();
+        rename.ddl = rename.ddl.replace("note STRING", "comment STRING");
+        rename
+            .columns
+            .insert("comment".into(), ColumnSource::Field("note".into()));
+        let plan = db.plan_migration(&[rename], &[], &b)?;
+        let indexes = plan.index_impact();
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].table, "V");
+        assert_eq!(indexes[0].field, "code");
+        assert_eq!(
+            indexes[0].action,
+            PropertyIndexAction::PrimaryKey {
+                table: "Item".into(),
+                field: "key".into()
+            }
+        );
+        assert_eq!(
+            indexes[1].action,
+            PropertyIndexAction::Rebuild {
+                table: "Item".into(),
+                field: "comment".into()
+            }
+        );
+        let file = plan.publish_copy(&db, tmp.0.join(format!("trial-{readonly}")), false, &b)?;
+        let reader = RecordReader::open(file)?;
+        assert_eq!(
+            reader.property_indexes().collect::<Vec<_>>(),
+            [("Item", "comment", 2, 1)]
+        );
+        reader.verify_indexes(&b)?;
+    }
+    let old = RecordReader::open(path)?;
+    assert_eq!(
+        old.property_indexes().collect::<Vec<_>>(),
+        [("V", "code", 2, 2), ("V", "note", 2, 1)]
+    );
+    old.verify_indexes(&b)
+}
+
+#[test]
+fn optional_index_ambiguity_needs_ack_even_without_a_dropped_field() -> Result<()> {
+    use pavodb::{PropertyIndexAction, RecordReader, StoreOptions};
+    let tmp = support::Temp::new();
+    let path = fixture()?.copy_to(tmp.0.join("original"))?;
+    let b = Budget::default();
+    RecordReader::replace_property_indexes(&path, StoreOptions::default(), &[("V", "note")], &b)?;
+    let db = Database::open_existing(&path)?;
+    let mut rename = change();
+    rename.ddl = rename.ddl.replace("note STRING", "x STRING, y STRING");
+    for to in ["x", "y"] {
+        rename
+            .columns
+            .insert(to.into(), ColumnSource::Field("note".into()));
+    }
+    let plan = db.plan_migration(&[rename], &[], &b)?;
+    assert!(plan.impact().iter().all(|i| i.dropped.is_empty()));
+    assert_eq!(plan.index_impact()[0].action, PropertyIndexAction::Unmapped);
+    let trial = tmp.0.join("unmapped");
+    assert!(plan.publish_copy(&db, &trial, false, &b).is_err());
+    assert!(!trial.exists());
+    let file = plan.publish_copy(&db, &trial, true, &b)?;
+    let reader = RecordReader::open(file)?;
+    assert_eq!(reader.property_indexes().count(), 0);
+    reader.verify_indexes(&b)
+}
+
+#[test]
+fn cancelled_migration_does_not_publish_a_partially_indexed_copy() -> Result<()> {
+    use pavodb::{RecordReader, StoreOptions};
+    let tmp = support::Temp::new();
+    let path = fixture()?.copy_to(tmp.0.join("original"))?;
+    let b = Budget::default();
+    RecordReader::replace_property_indexes(&path, StoreOptions::default(), &[("V", "note")], &b)?;
+    let db = Database::open_read_only(&path)?;
+    let plan = db.plan_migration(&[change()], &[], &b)?;
+    let before = std::fs::read(&path).unwrap();
+    let trial = tmp.0.join("bounded");
+    let error = plan
+        .publish_copy(&db, &trial, false, &Budget::new(1, 1))
+        .unwrap_err();
+    assert_eq!(error.stage, "budget");
+    assert!(!trial.join("graph.pavo").exists());
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    let file = plan.publish_copy(&db, tmp.0.join("retry"), false, &b)?;
+    assert_eq!(
+        RecordReader::open(file)?
+            .property_indexes()
+            .collect::<Vec<_>>(),
+        [("Item", "note", 2, 1)]
+    );
+    Ok(())
+}

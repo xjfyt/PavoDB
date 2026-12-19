@@ -26,7 +26,10 @@ pub(super) enum Mode {
 
 pub(super) enum Disk {
     Writable(Box<Database>),
-    ReadOnly { _handle: ReadOnlyDatabase },
+    ReadOnly {
+        handle: ReadOnlyDatabase,
+        legacy: bool,
+    },
 }
 
 pub(super) fn open_reader(path: &Path) -> Result<ReadOnlyDatabase> {
@@ -86,7 +89,7 @@ impl Disk {
             } else {
                 records::load(&txn, options)?
             };
-            return Ok((Self::ReadOnly { _handle: handle }, graph));
+            return Ok((Self::ReadOnly { handle, legacy }, graph));
         }
         let db = builder.create_with_backend(backend).map_err(storage)?;
         let graph = if fresh {
@@ -98,6 +101,30 @@ impl Disk {
             records::load(&db.begin_read().map_err(storage)?, options)?
         };
         Ok((Self::Writable(Box::new(db)), graph))
+    }
+
+    pub(super) fn active_properties(
+        &self,
+        graph: &Graph,
+        options: StoreOptions,
+    ) -> Result<Vec<(String, String)>> {
+        let txn = match self {
+            Self::ReadOnly { legacy: true, .. } => return Ok(Vec::new()),
+            Self::ReadOnly { handle, .. } => handle.begin_read(),
+            Self::Writable(handle) => handle.begin_read(),
+        }
+        .map_err(storage)?;
+        let stamp = records::read_stamp(&txn, options)?;
+        let tables = super::index::open(&txn, stamp, graph)?;
+        Ok(tables
+            .and_then(|t| t.properties)
+            .map(|index| {
+                index
+                    .statistics()
+                    .map(|(label, field, _, _)| (label.to_owned(), field.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     pub(super) fn is_read_only(&self) -> bool {
