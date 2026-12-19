@@ -135,5 +135,45 @@ class Replay(unittest.TestCase):
             self.assertEqual(tck.evaluate("fake", self.step)["reason"], "timeout")
 
 
+class Tracking(unittest.TestCase):
+    def test_categories_are_disjoint(self):
+        for entry, expected in [
+            (dict(status="skip", reason="setup"), "not-adapted"),
+            (dict(status="pass"), "pass"),
+            (dict(status="fail", stage="parse"), "parse"),
+            (dict(status="fail", stage="bind"), "bind"),
+            (dict(status="fail", stage="execute"), "execute"),
+            (dict(status="fail", stage="constraint"), "execute"),
+            (dict(status="fail", stage="unsupported"), "unsupported"),
+            (dict(status="fail", stage="budget"), "resource"),
+            (dict(status="fail", reason="exit"), "exit"),
+            (dict(status="fail", reason="timeout"), "timeout"),
+            (dict(status="fail", detail="step 3 row mismatch"), "wrong-result"),
+            (dict(status="fail", detail="step 3 column mismatch"), "wrong-result"),
+            (dict(status="fail", detail="step 5 row mismatch"), "side-effects"),
+            (dict(status="fail", detail="malformed or incomplete table at 3"), "protocol"),
+        ]:
+            self.assertEqual(tck.category(entry), expected)
+
+    def test_baseline_requires_identical_inputs_and_flags_regressions(self):
+        one = dict(feature="test", line=8, exampleLine=None, status="pass", querySha256="x")
+        two = dict(one, line=9, status="skip")
+        previous = dict(revision="r", corpusSha256="c", runnerSha256="p",
+                        feature=None, total=2, cases=[one, two])
+        new = dict(previous, cases=[dict(two, status="pass", querySha256="y"),
+                                    dict(one, status="fail", stage="bind")])
+        result = tck.compare_baseline(new, previous)
+        self.assertEqual(result["transitions"], {"not-adapted->pass": 1, "pass->bind": 1})
+        self.assertEqual(result["regressions"], [dict(feature="test", line=8, exampleLine=None)])
+        with self.assertRaisesRegex(ValueError, "parameters or assertion changed"):
+            tck.compare_baseline(new, dict(previous, cases=[dict(one, fixtureSha256="z"), two]))
+        for bad in [dict(new, revision="q"), dict(new, total=3), dict(new, cases=[one]),
+                    dict(new, cases=[one, one]), dict(new, cases=[dict(one, line=7), two]),
+                    dict(new, cases=[dict(one, status="skip"), two]),
+                    dict(new, cases=[dict(one, querySha256="z"), two])]:
+            with self.assertRaises(ValueError):
+                tck.compare_baseline(bad, previous)
+
+
 if __name__ == "__main__":
     unittest.main()

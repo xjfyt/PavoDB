@@ -31,6 +31,8 @@ python3 tools/conformance/tck.py --checkout "$work/openCypher" --runner target/r
 - 退出 0 表示实际执行至少一项且执行项全部通过，仍需查看 `counts.skip`。退出 1 表示至少一项失败。退出 2 表示缺环境、来源验证失败、没有可运行的场景或报告不可写。检查是否产生新报告，保留先前失败证据。
 - 用 `revision`、`corpusSha256`、`runnerSha256` 区分语料和二进制。按 `feature`、`line` 和 `exampleLine` 回查原文件，行号从 1 开始。普通场景的 `exampleLine` 为 `null`。已执行项记录展开后原查询的 `querySha256`。运行器在执行前后摘要不一致时终止。
 - `total` 为完整分母，`executed` 为实际尝试数，`counts` 分列通过、失败、跳过。`skipReasons` 只记录每项首先遇到的限制，包括单文件复查时未选择的其他特性。失败项的 `stage` 对应主体查询的引擎阶段，返回表差异、进程退出、超时及协议问题见 `reason` 和可用的 `detail`。引擎拒绝查询也算失败。
+- 格式 2 的 `categories` 按互斥原因分桶。`parse`、`bind`、`execute`、`resource`、`unsupported` 记录引擎拒绝。`wrong-result` 表示主体结果列或行与断言不符。`side-effects`、`protocol`、`exit`、`timeout` 分别记录目录核对、协议或事务状态、进程退出和超时问题。`not-adapted` 为适配器跳过，`pass` 为通过。
+- 使用 `--baseline 旧报告.json` 逐位置核对修订、清单、特性筛选与查询摘要，格式 2 的 `fixtureSha256` 还覆盖参数、列名和期望结果。已尝试场景被跳过或输入断言变化时拒绝比较。报告中的 `baseline.transitions` 记录每类迁移，`baseline.regressions` 列出由通过变为失败的场景。
 
 ## 三、适配范围
 

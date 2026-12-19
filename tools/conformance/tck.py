@@ -1,6 +1,7 @@
 """Replay a strictly delimited subset of an external openCypher M23 checkout."""
 import argparse
 from collections import Counter
+from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -176,7 +177,8 @@ def evaluate(runner, step):
         state, reason = compare(commands, replies)
         if state != "pass":
             stage = None
-            if len(replies) == len(commands) and isinstance(replies[2], dict):
+            if (len(replies) == len(commands) and isinstance(replies[2], dict)
+                    and replies[2].get("ok") is False):
                 stage = replies[2].get("stage")
             return dict(status="fail", reason=state, stage=stage, detail=reason[:240])
         if any(reply.get("inTransaction") is not expected for reply, expected
@@ -189,6 +191,64 @@ def evaluate(runner, step):
         return dict(status="fail", reason="malformed-response")
 
 
+def category(entry):
+    """Keep engine rejections, bad answers and adapter omissions disjoint."""
+    if entry["status"] == "skip":
+        return "not-adapted"
+    if entry["status"] == "pass":
+        return "pass"
+    reason = entry.get("reason")
+    if reason in ("exit", "timeout"):
+        return reason
+    stage = entry.get("stage")
+    if stage in ("parse", "bind", "execute", "unsupported"):
+        return stage
+    if stage in ("budget", "cancelled"):
+        return "resource"
+    if stage in ("constraint", "storage", "transaction"):
+        return "execute"
+    detail = entry.get("detail")
+    if detail in ("step 3 column mismatch", "step 3 row mismatch"):
+        return "wrong-result"
+    if detail in ("step 5 column mismatch", "step 5 row mismatch"):
+        return "side-effects"
+    return "protocol"
+
+
+def compare_baseline(report, previous):
+    """Compare exact locations. Never trade a prior attempt for an adapter skip."""
+    if any(previous.get(key) != report[key]
+           for key in ("revision", "corpusSha256", "feature", "total")):
+        raise ValueError("report inventory does not match baseline")
+
+    def by_location(data):
+        records = {(s["feature"], s["line"], s["exampleLine"]): s
+                   for s in data["cases"]}
+        if len(records) != data["total"] or len(records) != len(data["cases"]):
+            raise ValueError("incomplete or duplicate case locations")
+        return records
+
+    old, new = by_location(previous), by_location(report)
+    if old.keys() != new.keys():
+        raise ValueError("case locations do not match baseline")
+    transitions = Counter()
+    regressions = []
+    for key, before in old.items():
+        after = new[key]
+        if before["status"] != "skip":
+            if after["status"] == "skip":
+                raise ValueError("previously attempted case skipped: " + str(key))
+            if not before.get("querySha256") or before["querySha256"] != after.get("querySha256"):
+                raise ValueError("query changed: " + str(key))
+            if "fixtureSha256" in before and before["fixtureSha256"] != after.get("fixtureSha256"):
+                raise ValueError("parameters or assertion changed: " + str(key))
+        transitions[category(before) + "->" + category(after)] += 1
+        if before["status"] == "pass" and after["status"] != "pass":
+            regressions.append(dict(feature=key[0], line=key[1], exampleLine=key[2]))
+    return dict(runnerSha256=previous["runnerSha256"], transitions=transitions,
+                regressions=regressions)
+
+
 def inspect(corpus, runner, feature):
     if feature is not None and feature not in corpus:
         raise ValueError("unknown feature path")
@@ -196,7 +256,7 @@ def inspect(corpus, runner, feature):
     if len(items) != 3897 or len({(s["feature"], s["line"], s["exampleLine"])
                                   for s, *_ in items}) != 3897:
         raise ValueError("incomplete M23 inventory")
-    report = dict(format=1, utc=datetime.now(timezone.utc).isoformat(), revision=REVISION,
+    report = dict(format=2, utc=datetime.now(timezone.utc).isoformat(), revision=REVISION,
                   corpusSha256=DIGEST, runnerSha256=fingerprint(runner), feature=feature,
                   total=len(items), cases=[])
     for entry, skip, body, args in items:
@@ -207,15 +267,18 @@ def inspect(corpus, runner, feature):
                 raise Skip(skip)
             step = statement(body, args)
             entry["querySha256"] = hashlib.sha256(step.request["query"].encode()).hexdigest()
+            entry["fixtureSha256"] = hashlib.sha256(encoded(asdict(step)).encode()).hexdigest()
             entry.update(evaluate(runner, step))
         except Skip as exc:
             entry.update(status="skip", reason=str(exc))
+        entry["category"] = category(entry)
         report["cases"].append(entry)
     if fingerprint(runner) != report["runnerSha256"]:
         raise ValueError("runner changed during replay")
     counts = Counter(case["status"] for case in report["cases"])
     report["counts"] = {key: counts[key] for key in ("pass", "fail", "skip")}
     report["executed"] = counts["pass"] + counts["fail"]
+    report["categories"] = Counter(case["category"] for case in report["cases"])
     report["skipReasons"] = Counter(case["reason"] for case in report["cases"]
                                     if case["status"] == "skip")
     return report
@@ -226,19 +289,23 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--feature", help="one exact features/.../*.feature path")
+    parser.add_argument("--baseline", type=Path, help="compare against a prior report")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.report.exists():
             raise ValueError("report already exists")
         report = inspect(checkout(args.checkout), args.runner.resolve(strict=True), args.feature)
+        if args.baseline is not None:
+            previous = json.loads(args.baseline.read_text(encoding="utf-8"))
+            report["baseline"] = compare_baseline(report, previous)
         with args.report.open("x", encoding="utf-8") as output:
             json.dump(report, output, ensure_ascii=False, indent=2)
             output.write("\n")
-    except (OSError, ValueError, Skip, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, Skip, subprocess.SubprocessError) as exc:
         print(f"TCK unavailable: {exc}", file=sys.stderr)
         return 2
-    print(report["counts"], args.report)
+    print(report["counts"], dict(report["categories"]), args.report)
     if not report["executed"]:
         return 2
     return int(report["counts"]["fail"] > 0)
