@@ -4,6 +4,7 @@ use pavodb_contracts::*;
 mod projection;
 pub use projection::{ArcEdge, Projection};
 
+pub mod communities;
 pub mod paths;
 pub mod rank;
 
@@ -11,6 +12,7 @@ type Handler = fn(&str, &Projection<'_>, &Props, &Budget) -> Result<Output>;
 const FAMILIES: &[(&[&str], Handler)] = &[
     (paths::NAMES, paths::run),
     (rank::NAMES, rank::run),
+    (communities::NAMES, communities::run),
 ];
 
 /// List only compiled procedures.
