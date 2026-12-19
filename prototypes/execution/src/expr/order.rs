@@ -126,6 +126,7 @@ pub(crate) fn node_page<'g>(
     skip: usize,
     take: usize,
     budget: &Budget,
+    accepts: impl Fn(&Value) -> Result<bool>,
 ) -> Result<impl Iterator<Item = &'g Value>> {
     type Entry<'g> = (usize, &'g Value, &'g Value);
     let (first, desc) = keys[0];
@@ -147,7 +148,7 @@ pub(crate) fn node_page<'g>(
     if take != 0 && skip < graph.node_count(label) {
         for (ordinal, node) in graph.nodes.values().enumerate() {
             budget.tick(1)?;
-            if label.is_some_and(|name| node["_label"].as_str() != Some(name)) {
+            if label.is_some_and(|name| node["_label"].as_str() != Some(name)) || !accepts(node)? {
                 continue;
             }
             // Charge only allocated candidate slots. Selection reuses the

@@ -3,18 +3,41 @@
 use super::*;
 use expr::order;
 
+mod predicate;
+use predicate::Predicate;
+
+struct Plan<'a> {
+    projection: &'a Projection,
+    scan: Scan<'a>,
+    predicate: Option<Predicate<'a>>,
+}
+
+impl Plan<'_> {
+    fn name(&self) -> &'static str {
+        match (&self.scan, self.predicate.is_some()) {
+            (Scan::Nodes(_), true) => "FilteredNodeCount",
+            (Scan::Nodes(_), false) => "NodeCount",
+            (Scan::NonNull(..), true) => "FilteredNonNullCount",
+            (Scan::NonNull(..), false) => "NonNullCount",
+            (Scan::Edges(_), _) => "EdgeCount",
+            (Scan::Project(..), true) => "FilteredNodeProjection",
+            (Scan::Project(..), false) => "NodeProjection",
+        }
+    }
+}
+
 enum Scan<'a> {
     Nodes(Option<&'a str>),
     NonNull(Option<&'a str>, &'a str),
     Edges(&'a Pattern),
     Project(Option<&'a str>, Vec<(&'a str, bool)>),
 }
-fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
+fn select<'a>(clauses: &'a [Clause], context: Option<(&Graph, &'a Params)>) -> Option<Plan<'a>> {
     let [
         Clause::Match {
             patterns,
             optional: false,
-            filter: None,
+            filter,
         },
         Clause::Return(p),
     ] = clauses
@@ -28,6 +51,24 @@ fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
     if pat.var.is_some() || !start.props.is_empty() || p.distinct || p.filter.is_some() {
         return None;
     }
+    let predicate = if let Some(filter) = filter {
+        // Leave exact lookups with the traversal planner. IN and id() are
+        // also outside the supported predicate grammar, regardless of label.
+        let (graph, params) = context?;
+        if !pat.hops.is_empty() || start_operator(graph, start, Some(filter), params) != "Match" {
+            return None;
+        }
+        Some(Predicate::compile(filter, start, params)?)
+    } else {
+        None
+    };
+    let plan = |scan| {
+        Some(Plan {
+            projection: p,
+            scan,
+            predicate,
+        })
+    };
     let label = start.label.as_deref();
     if let [(Expr::Call(name, args), _)] = p.items.as_slice()
         && name.eq_ignore_ascii_case("count")
@@ -62,7 +103,7 @@ fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
             }
             _ => return None,
         };
-        return Some((p, scan));
+        return plan(scan);
     }
     let var = start.var.as_ref()?;
     if !pat.hops.is_empty()
@@ -102,16 +143,21 @@ fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
         };
         keys.push((key.as_str(), *desc));
     }
-    Some((p, Scan::Project(label, keys)))
+    plan(Scan::Project(label, keys))
 }
 
+/// Context-free recognizer. Filtered scans require checking for an
+/// alternative index access path on the actual bound snapshot.
 pub fn scan_operator(clauses: &[Clause]) -> Option<&'static str> {
-    Some(match select(clauses)?.1 {
-        Scan::Nodes(_) => "NodeCount",
-        Scan::NonNull(..) => "NonNullCount",
-        Scan::Edges(_) => "EdgeCount",
-        Scan::Project(..) => "NodeProjection",
-    })
+    Some(select(clauses, None)?.name())
+}
+
+pub fn scan_operator_with_context(
+    clauses: &[Clause],
+    graph: &Graph,
+    params: &Params,
+) -> Option<&'static str> {
+    Some(select(clauses, Some((graph, params)))?.name())
 }
 
 fn has_label(entity: &Value, label: Option<&str>) -> bool {
@@ -180,27 +226,38 @@ pub(super) fn execute(
     params: &Params,
     budget: &Budget,
 ) -> Result<Option<Output>> {
-    let Some((proj, scan)) = select(clauses) else {
+    let Some(Plan {
+        projection: proj,
+        scan,
+        predicate,
+    }) = select(clauses, Some((g, params)))
+    else {
         return Ok(None);
     };
     budget.tick(1)?;
     let columns: Vec<_> = proj.items.iter().map(|(_, k)| k.clone()).collect();
-    let count = match scan {
-        Scan::Nodes(label) => g.node_count(label),
-        Scan::NonNull(label, key) => {
-            let mut n = 0;
-            for v in g.nodes.values() {
-                budget.tick(1)?;
-                if has_label(v, label) && !v[key].is_null() {
-                    n += 1
-                }
+    let accepts = |node: &Value| match &predicate {
+        Some(p) => Ok(p.evaluate(node, budget)? == Some(true)),
+        None => Ok(true),
+    };
+    let count_matching = |label: Option<&str>, key: Option<&str>| -> Result<usize> {
+        let mut n = 0;
+        for node in g.nodes.values() {
+            budget.tick(1)?;
+            if has_label(node, label) && accepts(node)? && key.is_none_or(|k| !node[k].is_null()) {
+                n += 1;
             }
-            n
         }
+        Ok(n)
+    };
+    let count = match scan {
+        Scan::Nodes(label) if predicate.is_none() => g.node_count(label),
+        Scan::Nodes(label) => count_matching(label, None)?,
+        Scan::NonNull(label, key) => count_matching(label, Some(key))?,
         Scan::Edges(pat) => edge_count(g, pat, budget)?,
         Scan::Project(label, keys) => {
-            // The binder guarantees row-independent bounds. With no predicates
-            // or computed projections, discarded rows cannot raise errors.
+            // The binder guarantees row-independent bounds. Only total predicates
+            // and direct projections can skip evaluating discarded rows.
             let (skip, take) = order::bounds(proj, params, budget)?;
             let mut rows = Vec::new();
             let mut emit = |node: &Value| -> Result<()> {
@@ -225,7 +282,7 @@ pub(super) fn execute(
                         break;
                     }
                     budget.tick(1)?;
-                    if !has_label(node, label) {
+                    if !has_label(node, label) || !accepts(node)? {
                         continue;
                     }
                     if skip > 0 {
@@ -236,7 +293,7 @@ pub(super) fn execute(
                     take -= 1;
                 }
             } else {
-                for node in order::node_page(g, label, &keys, skip, take, budget)? {
+                for node in order::node_page(g, label, &keys, skip, take, budget, accepts)? {
                     emit(node)?;
                 }
             }

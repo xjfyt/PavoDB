@@ -13,7 +13,7 @@ fn float(x: f64) -> Result<Value> {
 fn integer(x: Option<i64>) -> Result<Value> {
     x.map(Value::from).ok_or_else(invalid)
 }
-fn compare(a: &Value, b: &Value) -> Ordering {
+pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
     use Value::*;
     let rank = |v: &Value| match v {
         Object(_) => 0,

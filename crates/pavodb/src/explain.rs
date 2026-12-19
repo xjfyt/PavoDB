@@ -104,7 +104,7 @@ fn describe(out: &mut Output, b: usize, stmt: &Statement, g: &Graph, params: &Pa
                 step(out, b, "PrimaryKeyLink", "");
                 return;
             }
-            if let Some(op) = pavodb_execution::scan_operator(cs) {
+            if let Some(op) = pavodb_execution::scan_operator_with_context(cs, g, params) {
                 step(out, b, op, "");
                 if let Some(Clause::Return(p)) = cs.last() {
                     page(out, b, p)

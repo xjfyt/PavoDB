@@ -7,7 +7,7 @@ pub use link::operator as link_operator;
 mod traversal;
 pub use traversal::start_operator;
 mod scan;
-pub use scan::scan_operator;
+pub use scan::{scan_operator, scan_operator_with_context};
 mod updates;
 mod writes;
 
