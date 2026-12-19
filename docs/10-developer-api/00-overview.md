@@ -28,6 +28,8 @@ fn main() -> Result<()> {
 
 ## 二、事务与失败
 
+需要按表、行和字段建立只读事务时，见[按可见范围读取](01-projected-reads.md)。宿主还需按已解析的调用名授权，并在权限变化后废弃旧事务。
+
 - `Database::open(path)` 打开或创建。`create_new` 仅排他新建，`open_existing` 仅独占打开已有库，`is_read_only` 报告句柄是否禁止写入。旧版 v1 始终只读。读事务 `begin(true)` 固定快照。写事务 `begin(false)` 可读己写，已有写者时立即报错。不可嵌套。
 - `execute` 和 `run` 默认自动提交。显式事务中执行失败后只能 `rollback` 或放弃会话。执行出错会立即丢弃未提交数据并释放快照或写者，`in_transaction()` 仍为真，直至 `rollback`。宿主在提交前遇到结果编码等外部失败时可调用 `session.mark_rollback_only()` 达到同一效果。它可以重复调用，事务外无副作用。单独调用 `prepare` 只解析文本。显式事务的 `commit` 同步发布，放弃会话丢弃未提交数据。
 - `run_with_budget` 接受 `&Budget`。可将克隆传给其他线程调用 `cancel`。执行在检查点停止，提交开始后不支持中断。预算按次新建，克隆共享计数。

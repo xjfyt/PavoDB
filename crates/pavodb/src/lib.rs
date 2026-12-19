@@ -21,6 +21,8 @@ pub use disk_query::DiskQuery;
 mod explain;
 mod parameters;
 mod procedures;
+mod projection;
+pub use projection::ProjectedTable;
 mod unions;
 pub use pavodb_contracts::{Budget, Direction, Error, Output, Params, Result, Value, json};
 use pavodb_contracts::{Expr, Graph, Statement};
