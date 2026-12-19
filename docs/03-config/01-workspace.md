@@ -2,13 +2,15 @@
 
 > **对应代码** — `rust-toolchain.toml`、`Cargo.toml` 与 `crates/pavodb/Cargo.toml`
 > **维护提示** — 工具链、默认特性、依赖和发布策略改变时更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、版本和发布边界
 
 Rust 工具链固定为 1.98.1，edition 2024，resolver 3。工作区成员继承 rust-version 1.98。当前只验证了 1.98.1。嵌入库默认启用 `analytics`，依赖设置 `default-features = false` 可仅保留查询与目录过程，`publish = false` 阻止意外发布。
 
 工作区默认成员只有 `pavodb`。`pavodb-ffi` 和 `pavodb-server` 分别生成动态库与 HTTP 服务，单独构建时也可关闭默认特性。HTTP、Tokio 和令牌比较依赖只进入服务。Unix 存储打开标志使用 libc。参见[服务参数](../11-hosts/01-http.md)。
+
+[知识图谱扩展](../../crates/pavodb-knowledge/Cargo.toml)是单独的工作区成员 `pavodb-knowledge`。用 `-p pavodb-knowledge` 选择。类型和词项校验使用 OxRDF 0.3.6，交换使用 oxttl 0.2.6，提交摘要使用 sha2 0.10.9。均为 Rust 依赖，许可证可选 MIT 或 Apache-2.0，关闭默认特性。常规 `cargo build -p pavodb` 不包含这些依赖。扩展只用于可信进程的独立库。
 
 ## 二、数据边界
 
