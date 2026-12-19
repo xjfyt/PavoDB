@@ -46,6 +46,12 @@ class DocChecks(unittest.TestCase):
         (self.root / "docs/01-test.md").write_text(self.header, encoding="utf-8")
         self.check("", "根入口无法到达")
 
+    def test_crate_readme_links(self):
+        crate = self.root / "crates/example"
+        crate.mkdir(parents=True)
+        (crate / "README.md").write_text(self.header + "[Header](include/missing.h)", encoding="utf-8")
+        self.check("[API](../crates/example/README.md)", "无效本地链接")
+
     def test_archive_status(self):
         plans = self.root / "docs/09-archive/plans"
         plans.mkdir(parents=True)

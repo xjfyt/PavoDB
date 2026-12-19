@@ -3,11 +3,11 @@
 > **维护提示** — 当前能力、限制和运行命令变化时更新
 > **最后验证** — 2026-12-19
 
-**PavoDB is an experimental embedded property graph database written in Rust.** Run a subset of Cypher in-process, reopen a local graph, or browse a read-only snapshot.
+**PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or an optional HTTP transaction server.
 
-PavoDB 面向本地应用与知识图谱。当前为 **M2 开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
+PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **M2 开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [实测与差异](docs/08-progress/04-m2-integration.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
+[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
 
 ## 一、运行一个图
 
@@ -26,6 +26,14 @@ work=$(mktemp -d)
 target/debug/pavo "$work/demo.pavo" < examples/knowledge.cypher
 echo 'MATCH (p:Paper)-[:Cites]->(q:Paper) RETURN p.name, q.name' | target/debug/pavo "$work/demo.pavo"
 python3 prototypes/hosts/viewer.py --ui viewer --runner target/debug/pavo-runner --database "$work/demo.pavo"
+```
+
+需要独立运行时，可将多行语句存为分号分隔的脚本，用 `pavo --atomic -f script.cypher database.pavo` 执行。下例只读重开上面的示例库。使用相同文件前请先结束浏览器示例。
+
+```bash
+target/debug/pavo --read-only "$work/demo.pavo" --format table -c ':tables'
+target/debug/pavo --read-only "$work/demo.pavo" -c ':explain MATCH (p:Paper) RETURN count(*)'
+cargo build --locked --release -p pavodb-ffi -p pavodb-server
 ```
 
 ## 二、分析与应用接入
@@ -59,5 +67,5 @@ fi
 
 - 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值总计 256 MiB，运行时仍在内存加载全图。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
-- [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，暂未提供容器或线上服务。
+- [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，独立 HTTP 服务默认只监听回环地址，暂不提供生产部署和集群保证。
 - 版本 `0.0.0` 尚未发行。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。

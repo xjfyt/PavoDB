@@ -10,7 +10,7 @@ NUMBERS = "一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十四 �
 errors = []
 links = {}
 pages = [ROOT / "README.md", ROOT / "AGENTS.md", *sorted(DOCS.rglob("*.md"))]
-for group in ("prototypes", "tools"):
+for group in ("prototypes", "tools", "crates"):
     pages.extend(sorted((ROOT / group).glob("*/README.md")))
 
 

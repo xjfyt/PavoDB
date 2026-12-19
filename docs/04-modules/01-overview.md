@@ -16,7 +16,11 @@
 | [执行](../../prototypes/execution/README.md) | 主键查找、过滤、路径、变更、聚合与结果物化 |
 | [持久化](../../prototypes/storage/README.md) | 写者互斥、读快照、文件锁、同步发布和重开校验 |
 
+[逻辑计划](../10-developer-api/00-overview.md)沿用相同快照绑定，公开扫描、定长扩展、批量连边和分页等算子。[执行器](../../prototypes/execution/README.md)按语句形状选择融合扫描或通用路径。写者按受影响的身份集合校验小事务，目录变化和无法证明来源的批次回退全检。
+
 ## 二、隔离的工具
+
+[C 动态库](../../crates/pavodb-ffi/README.md)管理跨语言句柄。[HTTP 服务](../11-hosts/01-http.md)持有一个数据库，每个请求单独创建会话，批次成功编码后提交。两者都复用相同的 Rust 事务实现。
 
 [JSONL 运行器](../../prototypes/runner/README.md) 和 [Relate 对照](../../prototypes/adapter/README.md) 各自独占数据库。[差分验证](../../tools/conformance/README.md)、[迁移](../../tools/migration/README.md)、[故障和基准](../../tools/bench/README.md) 通过子进程调用。[可视化](../../prototypes/hosts/README.md) 只在启动时加载一次快照。工具均不进入 Rust 嵌入库的正常依赖图。
 
