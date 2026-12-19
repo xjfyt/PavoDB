@@ -1,9 +1,9 @@
-//! PavoDB 专属文件头位于 redb 地址空间之前。所有磁盘偏移均相对有效载荷。
-use super::storage;
+//! The redb address space starts after the versioned PavoDB header.
+use super::{CommitStats, records, storage};
 use pavodb_contracts::{Graph, Result};
 use redb::{
-    BackendError, Database, Durability, ReadableDatabase, ReadableTable, StorageBackend,
-    TableDefinition,
+    BackendError, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, StorageBackend,
+    TableDefinition, WriteTransaction,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -11,103 +11,117 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 const MAGIC: &[u8; 8] = b"PavoDB\r\n";
-const VERSION: u64 = 1;
-const HEADER_SIZE: u64 = 16;
+const VERSION: u64 = 2;
+// Prevent a flipped version number on a v1 snapshot from reaching a writable redb handle.
+const RECORDS: &[u8; 8] = b"RECORDS\0";
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pavodb");
-const ROOT: &str = "graph";
-const MAX_GRAPH: usize = 64 * 1024 * 1024;
 
-pub(super) struct Disk(Database);
-
-pub(super) fn encode(graph: &Graph) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(graph).map_err(storage)?;
-    if bytes.len() > MAX_GRAPH {
-        return Err(storage("M1 graph exceeds 64 MiB serialized size"));
-    }
-    Ok(bytes)
+pub(super) enum Disk {
+    Writable(Box<Database>),
+    ReadOnly { _handle: ReadOnlyDatabase },
 }
 
 impl Disk {
-    pub(super) fn open(path: &Path) -> Result<(Self, Graph)> {
-        let (backend, fresh) = Payload::open(path)?;
-        let db = Database::builder()
+    pub(super) fn open(path: &Path, read_only: bool) -> Result<(Self, Graph)> {
+        let (backend, fresh) = Payload::open(path, read_only)?;
+        let mut builder = Database::builder();
+        builder
             .set_cache_size(16 * 1024 * 1024)
-            .set_check_integrity_on_open(true)
-            .create_with_backend(backend)
-            .map_err(storage)?;
-        let disk = Self(db);
+            .set_check_integrity_on_open(true);
+        let legacy = backend.header_size == 16;
+        if read_only || legacy {
+            let handle = builder
+                .open_read_only_with_backend(backend)
+                .map_err(storage)?;
+            let txn = handle.begin_read().map_err(storage)?;
+            let graph = if legacy {
+                let table = txn.open_table(TABLE).map_err(storage)?;
+                let payload = table
+                    .get("graph")
+                    .map_err(storage)?
+                    .ok_or_else(|| storage("missing legacy graph"))?;
+                if payload.value().len() > 64 * 1024 * 1024 {
+                    return Err(storage("oversized legacy graph"));
+                }
+                let mut graph: Graph = serde_json::from_slice(payload.value()).map_err(storage)?;
+                graph.rebuild().map_err(storage)?;
+                graph
+            } else {
+                records::load(&txn)?
+            };
+            return Ok((Self::ReadOnly { _handle: handle }, graph));
+        }
+        let db = builder.create_with_backend(backend).map_err(storage)?;
         let graph = if fresh {
             let graph = Graph::default();
-            disk.save(&encode(&graph)?)?;
+            let (txn, _) = records::stage(&db, None, &graph)?;
+            txn.commit().map_err(storage)?;
             graph
         } else {
-            disk.load()?
+            records::load(&db.begin_read().map_err(storage)?)?
         };
-        Ok((disk, graph))
+        Ok((Self::Writable(Box::new(db)), graph))
     }
 
-    fn load(&self) -> Result<Graph> {
-        let tx = self.0.begin_read().map_err(storage)?;
-        let table = tx.open_table(TABLE).map_err(storage)?;
-        let payload = table
-            .get(ROOT)
-            .map_err(storage)?
-            .ok_or_else(|| storage("missing graph snapshot"))?;
-        let bytes = payload.value();
-        if bytes.len() > MAX_GRAPH {
-            return Err(storage("oversized graph snapshot"));
-        }
-        let mut graph: Graph = serde_json::from_slice(bytes).map_err(storage)?;
-        graph.rebuild().map_err(storage)?;
-        graph.validate().map_err(storage)?;
-        Ok(graph)
+    pub(super) fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly { .. })
     }
 
-    pub(super) fn save(&self, bytes: &[u8]) -> Result<()> {
-        let mut tx = self.0.begin_write().map_err(storage)?;
-        tx.set_durability(Durability::Immediate).map_err(storage)?;
-        {
-            let mut table = tx.open_table(TABLE).map_err(storage)?;
-            table.insert(ROOT, bytes).map_err(storage)?;
-        }
-        tx.commit().map_err(storage)
+    pub(super) fn stage(
+        &self,
+        before: &Graph,
+        after: &Graph,
+    ) -> Result<(WriteTransaction, CommitStats)> {
+        let Self::Writable(db) = self else {
+            return Err(storage("read-only database"));
+        };
+        records::stage(db, Some(before), after)
     }
 }
 
 #[derive(Debug)]
-struct Payload(Mutex<File>);
+struct Payload {
+    file: Mutex<File>,
+    header_size: u64,
+}
 
 impl Payload {
-    fn open(path: &Path) -> Result<(Self, bool)> {
-        let (mut file, fresh) = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(file) => (file, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(path).map_err(storage)?.is_file() {
-                    return Err(storage("expected a regular PavoDB file"));
-                }
-                (
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(path)
-                        .map_err(storage)?,
-                    false,
-                )
+    fn open(path: &Path, read_only: bool) -> Result<(Self, bool)> {
+        let created = if read_only {
+            None
+        } else {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e) => return Err(storage(e)),
             }
-            Err(e) => return Err(storage(e)),
         };
-        // 先获得整文件独占锁，再验证同一描述符。redb 只获知去掉 16 字节前缀的视图。
-        file.try_lock().map_err(storage)?;
-        if fresh {
+        let (file, fresh, header_size) = if let Some(mut file) = created {
+            file.try_lock().map_err(storage)?;
             file.write_all(MAGIC).map_err(storage)?;
             file.write_all(&VERSION.to_le_bytes()).map_err(storage)?;
+            file.write_all(RECORDS).map_err(storage)?;
             file.sync_all().map_err(storage)?;
+            (file, true, 24)
         } else {
+            if !fs::symlink_metadata(path).map_err(storage)?.is_file() {
+                return Err(storage("expected a regular PavoDB file"));
+            }
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(!read_only)
+                .open(path)
+                .map_err(storage)?;
+            if read_only {
+                file.try_lock_shared().map_err(storage)?;
+            } else {
+                file.try_lock().map_err(storage)?;
+            }
             let mut magic = [0; 8];
             let mut version = [0; 8];
             file.read_exact(&mut magic).map_err(storage)?;
@@ -115,55 +129,69 @@ impl Payload {
             if &magic != MAGIC {
                 return Err(storage("not a PavoDB file"));
             }
-            if u64::from_le_bytes(version) != VERSION {
-                return Err(storage("unsupported PavoDB format version"));
-            }
-            if file.metadata().map_err(storage)?.len() <= HEADER_SIZE {
+            let size = match u64::from_le_bytes(version) {
+                1 => 16,
+                VERSION => {
+                    let mut marker = [0; 8];
+                    file.read_exact(&mut marker).map_err(storage)?;
+                    if &marker != RECORDS {
+                        return Err(storage("invalid v2 format marker"));
+                    }
+                    24
+                }
+                _ => return Err(storage("unsupported PavoDB format version")),
+            };
+            if file.metadata().map_err(storage)?.len() <= size {
                 return Err(storage("missing redb payload"));
             }
-        }
-        Ok((Self(Mutex::new(file)), fresh))
+            (file, false, size)
+        };
+        Ok((
+            Self {
+                file: Mutex::new(file),
+                header_size,
+            },
+            fresh,
+        ))
     }
 
     fn file(&self) -> io::Result<MutexGuard<'_, File>> {
-        self.0
+        self.file
             .lock()
             .map_err(|_| io::Error::other("file lock poisoned"))
     }
 
-    fn offset(n: u64) -> io::Result<u64> {
-        HEADER_SIZE
+    fn offset(&self, n: u64) -> io::Result<u64> {
+        self.header_size
             .checked_add(n)
             .ok_or_else(|| io::Error::other("file offset overflow"))
     }
 }
 
-// redb 默认 ExclusiveWriter 模式允许后端自行保证单进程独占。
-// 同一个 File 持有 OS 锁直至析构，互斥锁保护跨平台 seek + I/O。
 impl StorageBackend for Payload {
     fn len(&self) -> redb::Result<u64, BackendError> {
         self.file()?
             .metadata()?
             .len()
-            .checked_sub(HEADER_SIZE)
+            .checked_sub(self.header_size)
             .ok_or_else(|| io::Error::other("truncated file header").into())
     }
 
     fn set_len(&self, len: u64) -> redb::Result<(), BackendError> {
-        self.file()?.set_len(Self::offset(len)?)?;
+        self.file()?.set_len(self.offset(len)?)?;
         Ok(())
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> redb::Result<(), BackendError> {
         let mut file = self.file()?;
-        file.seek(SeekFrom::Start(Self::offset(offset)?))?;
+        file.seek(SeekFrom::Start(self.offset(offset)?))?;
         file.read_exact(out)?;
         Ok(())
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> redb::Result<(), BackendError> {
         let mut file = self.file()?;
-        file.seek(SeekFrom::Start(Self::offset(offset)?))?;
+        file.seek(SeekFrom::Start(self.offset(offset)?))?;
         file.write_all(data)?;
         Ok(())
     }
@@ -172,4 +200,24 @@ impl StorageBackend for Payload {
         self.file()?.sync_all()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn make_legacy(path: &Path, graph: &Graph) -> Result<()> {
+    let mut file = File::create_new(path).map_err(storage)?;
+    file.write_all(MAGIC).map_err(storage)?;
+    file.write_all(&1u64.to_le_bytes()).map_err(storage)?;
+    let db = Database::builder()
+        .create_with_backend(Payload {
+            file: Mutex::new(file),
+            header_size: 16,
+        })
+        .map_err(storage)?;
+    let txn = db.begin_write().map_err(storage)?;
+    let bytes = serde_json::to_vec(graph).map_err(storage)?;
+    txn.open_table(TABLE)
+        .map_err(storage)?
+        .insert("graph", bytes.as_slice())
+        .map_err(storage)?;
+    txn.commit().map_err(storage)
 }

@@ -1,6 +1,6 @@
 [package]
 name = "pavodb-storage"
-description = "PavoDB M1 single-writer snapshots and redb persistence"
+description = "PavoDB single-writer snapshots and incremental redb persistence"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

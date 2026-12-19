@@ -1,7 +1,8 @@
-//! 单写者与不可变读快照。M1 使用整图写时复制，所有索引和目录共享一个提交点。
+//! 单写者与不可变读快照。内存写时复制，磁盘按记录增量提交。
 #![forbid(unsafe_code)]
 
 mod disk;
+mod records;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,10 +30,20 @@ impl Store {
         Self::new(Graph::default(), None)
     }
 
-    /// 独占本地文件。只在路径不存在时初始化，已有文件必须匹配本版本。
+    /// 新建 v2 或打开现有本地文件。v1 只读，不自动升级。
     pub fn open(path: &Path) -> Result<Self> {
-        let (disk, graph) = Disk::open(path)?;
+        let (disk, graph) = Disk::open(path, false)?;
         Ok(Self::new(graph, Some(disk)))
+    }
+
+    /// Open an existing file without creation, recovery, or write access.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let (disk, graph) = Disk::open(path, true)?;
+        Ok(Self::new(graph, Some(disk)))
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.0.disk.as_ref().is_some_and(Disk::is_read_only)
     }
 
     fn new(graph: Graph, disk: Option<Disk>) -> Self {
@@ -55,6 +66,9 @@ impl Store {
 
     /// 写者已存在时立即报错。写事务可独立于发起它的 Store 继续存活。
     pub fn begin(&self) -> Result<WriteTxn> {
+        if self.is_read_only() {
+            return Err(Error::new("transaction", "read-only database"));
+        }
         self.0
             .writing
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -80,6 +94,15 @@ pub struct WriteTxn {
     graph: Arc<Graph>,
 }
 
+/// Logical data changes in a v2 disk commit. Excludes metadata, keys and storage overhead.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CommitStats {
+    /// Count of inserted, replaced or deleted schema/entity records.
+    pub changed_records: usize,
+    /// JSON value bytes written. Deletions contribute zero.
+    pub encoded_bytes: usize,
+}
+
 impl WriteTxn {
     pub fn view(&self) -> &Graph {
         &self.graph
@@ -91,12 +114,30 @@ impl WriteTxn {
 
     /// 校验和序列化失败时直接回滚。同步写入阶段失败时封存句柄。
     pub fn commit(self) -> Result<()> {
+        self.commit_with_stats().map(drop)
+    }
+
+    pub fn commit_with_stats(self) -> Result<CommitStats> {
+        // The writer lease makes this baseline stable until publication.
+        let baseline = self
+            .lease
+            .0
+            .current
+            .read()
+            .map_err(storage)?
+            .clone()
+            .ok_or_else(|| storage("commit outcome uncertain; reopen the store"))?;
+        if Arc::ptr_eq(&baseline, &self.graph) {
+            return Ok(CommitStats::default());
+        }
         self.graph.validate()?;
         if let Some(disk) = &self.lease.0.disk {
-            let payload = disk::encode(&self.graph)?;
-            self.publish(|| disk.save(&payload))
+            let (txn, stats) = disk.stage(&baseline, &self.graph)?;
+            self.publish(|| txn.commit().map_err(storage))?;
+            Ok(stats)
         } else {
-            self.publish(|| Ok(()))
+            self.publish(|| Ok(()))?;
+            Ok(CommitStats::default())
         }
     }
 

@@ -34,6 +34,31 @@ fn corrupt() -> Error {
 }
 
 impl Graph {
+    /// Largest allocated identity, including deleted records. Never infer this from live keys.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Assemble an untrusted record stream and validate it before handing out a graph.
+    pub fn from_records(
+        epoch: u64,
+        next_id: u64,
+        tables: BTreeMap<String, Schema>,
+        nodes: BTreeMap<u64, Value>,
+        edges: BTreeMap<u64, Value>,
+    ) -> Result<Self> {
+        let mut graph = Self {
+            epoch,
+            next_id,
+            tables,
+            nodes,
+            edges,
+            indexes: Indexes::default(),
+        };
+        graph.rebuild()?;
+        Ok(graph)
+    }
+
     pub fn check_schema(&self, s: &Schema, if_not_exists: bool) -> Result<()> {
         if let Some(old) = self.tables.get(&s.name) {
             return if if_not_exists && s == old {
@@ -101,7 +126,7 @@ impl Graph {
             .filter(|s| s.is_node() == node)
             .ok_or_else(|| bind(format!("wrong or missing table {name}")))
     }
-    fn entity(&self, s: &Schema, mut props: Props) -> Result<Props> {
+    pub(crate) fn entity(&self, s: &Schema, mut props: Props) -> Result<Props> {
         if let Some(k) = props
             .keys()
             .find(|k| !s.fields.iter().any(|f| f.name == **k))

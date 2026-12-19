@@ -164,9 +164,180 @@ fn unsupported_header_over_real_database_never_reaches_redb() -> Result<()> {
     seed(tx.graph())?;
     tx.commit()?;
     let mut original = fs::read(&fixture.0).unwrap();
-    original[8..16].copy_from_slice(&2_u64.to_le_bytes());
+    original[8..16].copy_from_slice(&3_u64.to_le_bytes());
     fs::write(&fixture.0, &original).unwrap();
     assert!(matches!(Store::open(&fixture.0), Err(e) if e.stage == "storage"));
     assert_eq!(fs::read(&fixture.0).unwrap(), original);
+    Ok(())
+}
+
+#[test]
+fn delta_counts_changes_and_preserves_deleted_watermark() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0)?;
+    let mut tx = store.begin()?;
+    let (a, b) = seed(tx.graph())?;
+    assert_eq!(tx.commit_with_stats()?.changed_records, 7);
+    let pinned = store.snapshot()?;
+    let mut tx = store.begin()?;
+    tx.graph().delete(b, true)?;
+    let stats = tx.commit_with_stats()?;
+    assert_eq!(stats.changed_records, 3);
+    assert_eq!(stats.encoded_bytes, 0);
+    let mut tx = store.begin()?;
+    let new = tx
+        .graph()
+        .insert_node("V", Props::from_iter([("id".to_owned(), json!(17))]))?;
+    let deleted = new["_id"].as_u64().unwrap();
+    tx.graph().delete(deleted, false)?;
+    assert_eq!(tx.commit_with_stats()?, super::CommitStats::default());
+    assert_eq!(pinned.edges.len(), 3);
+    drop(store);
+    let store = Store::open(&fixture.0)?;
+    assert_eq!(store.snapshot()?.edges.len(), 1);
+    let mut tx = store.begin()?;
+    let edge = tx.graph().insert_edge("E", a, a, Props::new())?;
+    assert_eq!(edge["_id"], deleted + 1);
+    let stats = tx.commit_with_stats()?;
+    assert_eq!(stats.changed_records, 1);
+    assert_eq!(
+        stats.encoded_bytes,
+        serde_json::to_vec(&edge).unwrap().len()
+    );
+    drop(store);
+    assert_eq!(
+        Store::open_read_only(&fixture.0)?.snapshot()?.edges.len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn read_only_never_creates_and_prevents_writers() -> Result<()> {
+    let fixture = Fixture::new();
+    assert!(Store::open_read_only(&fixture.0).is_err());
+    assert!(!fixture.0.exists());
+    let store = Store::open(&fixture.0)?;
+    assert!(!store.is_read_only());
+    assert!(Store::open_read_only(&fixture.0).is_err());
+    drop(store);
+    let bytes = fs::read(&fixture.0).unwrap();
+    assert_eq!(&bytes[8..16], &2u64.to_le_bytes());
+    let ro = Store::open_read_only(&fixture.0)?;
+    assert!(ro.is_read_only());
+    assert!(matches!(ro.begin(),Err(e) if e.stage=="transaction"));
+    assert!(Store::open(&fixture.0).is_err());
+    let another = Store::open_read_only(&fixture.0)?;
+    assert!(another.snapshot()?.nodes.is_empty());
+    drop((ro, another));
+    assert_eq!(fs::read(&fixture.0).unwrap(), bytes);
+    Ok(())
+}
+
+#[test]
+fn legacy_is_read_only_and_never_promoted_in_place() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut graph = Graph::default();
+    seed(&mut graph)?;
+    super::disk::make_legacy(&fixture.0, &graph)?;
+    let bytes = fs::read(&fixture.0).unwrap();
+    for read_only in [true, false] {
+        let legacy = if read_only {
+            Store::open_read_only(&fixture.0)?
+        } else {
+            Store::open(&fixture.0)?
+        };
+        assert!(legacy.is_read_only());
+        assert_eq!(*legacy.snapshot()?, graph);
+        assert!(matches!(legacy.begin(),Err(e) if e.stage=="transaction"));
+        drop(legacy);
+        assert_eq!(fs::read(&fixture.0).unwrap(), bytes);
+    }
+    let mut bad = bytes;
+    bad[8..16].copy_from_slice(&2u64.to_le_bytes());
+    fs::write(&fixture.0, &bad).unwrap();
+    assert!(Store::open(&fixture.0).is_err());
+    assert_eq!(fs::read(&fixture.0).unwrap(), bad);
+    Ok(())
+}
+
+fn properties_table(graph: &mut Graph) -> Result<()> {
+    graph.create_table(
+        Schema {
+            name: "P".into(),
+            fields: vec![
+                Field {
+                    name: "id".into(),
+                    ty: "INT64".into(),
+                },
+                Field {
+                    name: "value".into(),
+                    ty: "DOUBLE".into(),
+                },
+                Field {
+                    name: "text".into(),
+                    ty: "STRING".into(),
+                },
+            ],
+            primary_key: Some("id".into()),
+            endpoints: vec![],
+        },
+        false,
+    )
+}
+
+#[test]
+fn property_only_update_is_persisted_without_other_records() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut tx = Store::open(&fixture.0)?.begin()?;
+    properties_table(tx.graph())?;
+    for i in 1..=200 {
+        tx.graph().insert_node(
+            "P",
+            Props::from_iter([("id".into(), json!(i)), ("value".into(), json!(0.0))]),
+        )?;
+    }
+    tx.commit()?;
+    let mut tx = Store::open(&fixture.0)?.begin()?;
+    tx.graph().nodes.get_mut(&137).unwrap()["value"] = json!(-0.0);
+    tx.graph().nodes.get_mut(&56).unwrap()["text"] = json!("🦚");
+    assert_eq!(tx.commit_with_stats()?.changed_records, 2);
+    let view = Store::open_read_only(&fixture.0)?.snapshot()?;
+    assert!(
+        view.nodes[&137]["value"]
+            .as_f64()
+            .unwrap()
+            .is_sign_negative()
+    );
+    assert_eq!(view.nodes[&56]["text"], json!("🦚"));
+    assert_eq!(view.nodes.len(), 200);
+    Ok(())
+}
+
+#[test]
+fn failed_staging_aborts_partial_catalog_and_data_writes() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0)?;
+    let mut tx = store.begin()?;
+    properties_table(tx.graph())?;
+    tx.graph()
+        .insert_node("P", Props::from_iter([("id".into(), json!(1))]))?;
+    tx.graph().insert_node(
+        "P",
+        Props::from_iter([
+            ("id".into(), json!(2)),
+            ("text".into(), json!("x".repeat(8 * 1024 * 1024))),
+        ]),
+    )?;
+    assert!(matches!(tx.commit(),Err(e) if e.stage=="storage" && e.message.contains("8 MiB")));
+    assert!(store.snapshot()?.tables.is_empty());
+    let mut tx = store.begin()?;
+    seed(tx.graph())?;
+    tx.commit()?;
+    drop(store);
+    let view = Store::open_read_only(&fixture.0)?.snapshot()?;
+    assert_eq!(view.tables.len(), 2);
+    assert!(!view.tables.contains_key("P"));
+    assert_eq!(view.nodes.len(), 2);
     Ok(())
 }
