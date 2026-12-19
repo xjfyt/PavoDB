@@ -37,4 +37,5 @@
 | 找社区、连接分量和关系候选 | [社区与结构分析](04-communities.md) |
 | 混合召回、提取来源与路径 | [GraphRAG 检索](05-rag.md) |
 | 类型继承、关系闭包与规则校验 | [本体](06-ontology.md) · [RDF 导入与导出](../../tools/rdf/README.md) |
+| 身份、修订、双时间与可恢复变更流 | [知识图谱独立扩展](08-knowledge-journal.md) |
 | 固定表的重复检索 | [全文与向量索引](07-indexed-search.md) |

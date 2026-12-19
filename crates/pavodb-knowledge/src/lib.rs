@@ -3,7 +3,9 @@
 //! The handle, raw file, backup and change feed are for trusted owners only.
 #![forbid(unsafe_code)]
 
+mod ledger;
 mod model;
+pub use ledger::{Checkpoint, Commit, Knowledge, Receipt};
 pub use model::*;
 pub use pavodb::{Budget, Error, Result};
 
