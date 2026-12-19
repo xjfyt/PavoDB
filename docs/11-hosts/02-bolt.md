@@ -54,4 +54,4 @@ target/debug/pavodb-server bolt --create --database "$dir/demo.pavo" --policy "$
 - `--workers` 取 1 至 16，默认 8 个并发连接槽。连接排队最多 8 条消息，每条最多 1,024 个非空分块。握手和单次收发各限 5 秒，认证后两条消息间允许空闲 300 秒。超出容量或传输时间上限直接断开。
 - 从事务首条请求起按授权的 `timeoutMs` 限时，含消费结果和等待后续请求；客户端 `tx_timeout` 正数只可缩短期限。空闲事务到期释放写者，后续请求须重置。执行中收到 `RESET`、断连、进程正常退出或超时时协作取消。进入磁盘提交后不再打断，响应丢失时按业务主键核验，禁止盲目重放。
 - 运维以递增的 `revision` 原子替换策略文件。每条消息、写提交和分段发送前复核，空闲连接约每 100 毫秒检查。任何文件内容变化都会作废旧连接。文件缺失、不可解析、修订未递增、变更库名或向只读进程新增写者都拒绝服务。使用相同库名和更高的有效修订恢复，或关闭进程后按需重开。已经发给操作系统的字节无法撤回。
-- `cargo test --locked -p pavodb-server` 覆盖状态机、值类型和专用库拒绝。运行 `python3 crates/pavodb-server/tests/bolt_smoke.py target/debug/pavodb-server` 做[真实消息回放](../../crates/pavodb-server/tests/bolt_smoke.py)。Windows 指定 `.exe` 并保留真实控制台。单独的驱动验证不计入原始消息测试。
+- `cargo test --locked -p pavodb-server` 覆盖状态机、值类型和专用库拒绝。运行 `python3 crates/pavodb-server/tests/bolt_smoke.py target/debug/pavodb-server` 做[真实消息回放](../../crates/pavodb-server/tests/bolt_smoke.py)。Windows 指定 `.exe` 并保留真实控制台。单独的[驱动验证](../../tools/conformance/BOLT.md)不计入原始消息测试。

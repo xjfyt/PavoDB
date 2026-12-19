@@ -34,7 +34,7 @@ def observe(port, password):
 
 def inspect(port, password):
     report = dict(format=1, utc=datetime.now(timezone.utc).isoformat(),
-                  workerSha256=fingerprint(WORKER), pavodb=dict(status="unsupported"))
+                  workerSha256=fingerprint(WORKER), pavodb=dict(status="not-run"))
     ref = report["neo4j"] = observe(port, password)
     cases = ref.get("cases")
     report["referencePassed"] = (
@@ -57,7 +57,7 @@ def main():
     with args.report.open("x", encoding="utf-8") as output:
         report = inspect(args.neo4j_port, password)
         json.dump(report, output, indent=2, allow_nan=False)
-    print("Neo4j reference passed:", report["referencePassed"], "PavoDB Bolt: unsupported")
+    print("Neo4j reference passed:", report["referencePassed"], "PavoDB Bolt: not-run")
     return int(not report["referencePassed"])
 
 

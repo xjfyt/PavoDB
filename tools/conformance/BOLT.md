@@ -1,12 +1,12 @@
 # Neo4j 官方驱动与 Bolt 行为基线
 
-> **对应代码** — [运行入口](bolt.py) · [隔离参考进程](bolt_reference.py) · [离线回归](test_bolt.py)
+> **对应代码** — [参考入口](bolt.py) · [隔离参考进程](bolt_reference.py) · [离线回归](test_bolt.py) · [PavoDB 进程验证](bolt_candidate.py)
 > **维护提示** — 驱动版本、协议、事务边界、验证目标或证据字段变化时复核
 > **最后验证** — 2026-12-20
 
 ## 一、验证目的
 
-本工具用 Neo4j 官方 Python 驱动记录一个本机 Neo4j 实例的行为。PavoDB 尚未提供 Bolt 服务，报告始终明确写入 `pavodb.status=unsupported`。检查 Cypher 返回值的一致性另见[双端语义对照](README.md)。两组结果单独计数。
+参考入口用 Neo4j 官方 Python 驱动记录一个本机 Neo4j 实例的行为，报告写入 `pavodb.status=not-run`。[PavoDB 服务](../../docs/11-hosts/02-bolt.md)使用单独的候选进程和判据。检查 Cypher 返回值的一致性另见[双端语义对照](README.md)。各组结果单独计数。
 
 ## 二、隔离与执行
 
@@ -42,3 +42,24 @@ python3 tools/conformance/bolt.py --neo4j-local --neo4j-port 7687 --report bolt-
 报告记录 UTC 时间、参考脚本摘要、驱动版本、服务器版本、协商的协议版本和逐项状态。退出 0 要求 `referencePassed=true`，表示上述五项参考行为均通过。非零时查看 `blocked`、`difference`、`timeout` 和 `not-run`。工具不保存密码、书签内容、数据库名称核对时获取的其他名称或驱动原始诊断。
 
 证据限于驱动可观察的结果。新事务可能使用另一条连接，未逐帧验证 [Bolt 消息](https://neo4j.com/docs/bolt/current/bolt/message/)或 RESET。净零提交不证明持久写入在重启后可见。未覆盖路由、TLS、认证负例、故障切换、集群因果一致性或其他语言驱动。
+
+## 四、PavoDB 真实驱动验证
+
+在新虚拟环境准备 [neo4j 6.0.3](https://pypi.org/project/neo4j/6.0.3/)。候选脚本只启动传入的本地可执行文件，使用临时目录、随机测试凭据、回环随机端口和新报告。不得传入共享数据库。Windows 用 `.exe` 路径并保留真实控制台以便子进程接收 Ctrl+Break。
+
+```bash
+python3 -m pip install neo4j==6.0.3
+cargo build --locked -p pavodb-server
+python3 tools/conformance/bolt_candidate.py --server target/debug/pavodb-server --report bolt-client.json
+```
+
+| 项目 | PavoDB 5.4 直连判据 |
+|---|---|
+| 版本和认证 | 必须识别为 PavoDB，精确协商 Bolt 5.4，错凭据和不同逻辑库拒绝 |
+| 参数和分页 | 同一驱动保留有符号整数边界、有限浮点、布尔、空值、嵌套值、UTF-8、跨块字符串、顺序和重复行。字节数组及非有限浮点必须明确拒绝。显式事务可交错读取两个结果 |
+| 事务 | 先按 PavoDB 方言建表。验证丢弃余行仍提交、主动回滚、缺参及冲突后恢复、只读请求拒写、执行和编码预算、超时释放写者、提交后重开。书签为空，传入非空书签必须报错 |
+| 可见范围 | 单连接池切换身份，校验实体和字段、关系、统计、过程、算法、检索和证明。变更筛选字段后旧分页不能继续交付。换策略后撤销旧身份 |
+
+完整构建验证 23 项。使用 `cargo build --locked -p pavodb-server --no-default-features` 后，脚本追加 `--no-analytics`，只执行 20 项，另外三项保持 `not-run`。报告含平台、脚本摘要、服务二进制摘要、驱动与协议版本。失败后未执行项保持 `not-run`，错误信息仅保留固定判据或错误类型。两种模式的 `passed` 只适用于已选模式。
+
+Windows 11 x64、Python 3.13.7、官方驱动 6.0.3 的 K2 独立验证中，默认功能 debug 和 release 各 23 项通过，无默认功能 debug 20 项通过、3 项未运行。与[独立参考](../../docs/08-progress/08-disk-cypher.md)相同的排序、回滚效果与缺参错误码得到验证。字节数组、书签、写入计数、原生图值和免建表语法与参考端有差异。原始消息和连接中断另跑[协议脚本](../../crates/pavodb-server/tests/bolt_smoke.py)。本验证不代表完整 Neo4j、Bolt 5.8 或其他驱动兼容。

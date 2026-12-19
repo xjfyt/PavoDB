@@ -81,7 +81,7 @@ class BoltTests(unittest.TestCase):
         with patch.object(bolt, "observe", return_value=evidence):
             report = bolt.inspect(7688, "synthetic")
             self.assertTrue(report["referencePassed"])
-            self.assertEqual(report["pavodb"]["status"], "unsupported")
+            self.assertEqual(report["pavodb"]["status"], "not-run")
             del evidence["cases"]["commit-bookmark"]
             self.assertFalse(bolt.inspect(7688, "synthetic")["referencePassed"])
 
