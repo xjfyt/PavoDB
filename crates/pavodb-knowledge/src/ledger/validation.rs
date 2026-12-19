@@ -79,7 +79,8 @@ impl Knowledge {
         mut changed: bool,
         b: &Budget,
     ) -> Result<Option<State>> {
-        let old = self.validation_policy();
+        let prior_policy = state.policy;
+        let old = prior_policy.and_then(|index| self.commits[index].batch.validation.as_ref());
         let mut policy = old;
         if let Some(update) = &batch.validation
             && Some(update) != old
@@ -132,8 +133,8 @@ impl Knowledge {
             let (_, closure) = inference::derive(facts, rules, b)?;
             facts = closure.into_iter().map(|c| c.fact).collect();
         }
-        let result = if state.policy == self.state.policy {
-            self.state
+        let result = if state.policy == prior_policy {
+            state
                 .checked
                 .as_ref()
                 .ok_or_else(data_error)?

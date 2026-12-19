@@ -6,7 +6,8 @@ use super::*;
 pub(super) struct State {
     entities: BTreeMap<String, (usize, usize)>,
     pub(super) history: BTreeMap<Origin, Vec<(usize, usize)>>,
-    pub(super) access: BTreeMap<Origin, (u64, Audience)>,
+    // Store grant positions rather than cloning all audience sets per append.
+    pub(super) access: BTreeMap<Origin, (usize, usize)>,
     pub(super) policy: Option<usize>,
     pub(super) checked: Option<std::sync::Arc<ValidatedGraph>>,
     pub(super) enforce: bool,
@@ -57,6 +58,35 @@ impl Document {
 
 impl Knowledge {
     pub(super) fn prepare(&self, batch: &Batch, budget: &Budget) -> Result<Option<State>> {
+        let previous = &self.state;
+        let count = previous.entities.len() + previous.history.len() + previous.access.len();
+        budget.tick(count)?;
+        budget.charge(count.saturating_mul(176))?;
+        for key in previous.entities.keys() {
+            budget.charge(key.len())?;
+        }
+        for (source, versions) in &previous.history {
+            budget.charge(source.dataset.len() + source.system.len() + source.document.len())?;
+            budget.charge(
+                versions
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            )?;
+        }
+        for source in previous.access.keys() {
+            budget.charge(source.dataset.len() + source.system.len() + source.document.len())?;
+        }
+        self.stage(previous.clone(), batch, budget)
+    }
+
+    /// During load the owner has not escaped. Failure discards the entire
+    /// candidate, so the private state can be staged in place without a copy.
+    pub(super) fn stage(
+        &self,
+        mut state: State,
+        batch: &Batch,
+        budget: &Budget,
+    ) -> Result<Option<State>> {
         name(&batch.id)?;
         if self
             .commits
@@ -67,11 +97,6 @@ impl Knowledge {
         }
         let n = self.commits.len();
         let mut changed = false;
-        let previous = &self.state;
-        let count = previous.entities.len() + previous.history.len() + previous.access.len();
-        budget.tick(count)?;
-        budget.charge(count.saturating_mul(176))?;
-        let mut state = previous.clone();
         let mut seen = BTreeSet::new();
         for (i, item) in batch.identities.iter().enumerate() {
             budget.tick(1)?;
@@ -79,7 +104,7 @@ impl Knowledge {
             if !seen.insert(&item.id) {
                 return Err(invalid("multiple updates for one external id"));
             }
-            if let Some(&(p, j)) = previous.entities.get(&item.id) {
+            if let Some(&(p, j)) = state.entities.get(&item.id) {
                 let old = &self.commits[p].batch.identities[j];
                 if old == item {
                     continue;
@@ -147,7 +172,7 @@ impl Knowledge {
             changed = true;
         }
         let mut grants = BTreeSet::new();
-        for access in &batch.access {
+        for (i, access) in batch.access.iter().enumerate() {
             budget.tick(1)?;
             if !grants.insert(&access.origin) || !state.history.contains_key(&access.origin) {
                 return Err(invalid("duplicate or unknown grant target"));
@@ -158,20 +183,18 @@ impl Knowledge {
                     name(user)?;
                 }
             }
-            if let Some((old, audience)) = state.access.get(&access.origin) {
-                if *old == access.revision && *audience == access.audience {
+            if let Some(&(p, j)) = state.access.get(&access.origin) {
+                let previous = &self.commits[p].batch.access[j];
+                if previous == access {
                     continue;
                 }
-                if old.checked_add(1) != Some(access.revision) {
+                if previous.revision.checked_add(1) != Some(access.revision) {
                     return Err(invalid("grant revision conflict"));
                 }
             } else if access.revision != 1 {
                 return Err(invalid("grant requires revision 1"));
             }
-            state.access.insert(
-                access.origin.clone(),
-                (access.revision, access.audience.clone()),
-            );
+            state.access.insert(access.origin.clone(), (n, i));
             changed = true;
         }
         budget.check()?;

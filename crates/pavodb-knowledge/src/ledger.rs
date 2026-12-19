@@ -123,9 +123,11 @@ impl Knowledge {
         }
     }
     pub fn open_existing(path: impl AsRef<Path>, budget: &Budget) -> Result<Self> {
+        budget.check()?;
         Self::load(Database::open_existing(path)?, budget)
     }
     pub fn open_read_only(path: impl AsRef<Path>, budget: &Budget) -> Result<Self> {
+        budget.check()?;
         Self::load(Database::open_read_only(path)?, budget)
     }
     fn load(db: Database, budget: &Budget) -> Result<Self> {
@@ -191,7 +193,10 @@ impl Knowledge {
             {
                 return Err(data_error());
             }
-            let state = owner.prepare(&batch, budget)?.ok_or_else(data_error)?;
+            let staging = std::mem::take(&mut owner.state);
+            let state = owner
+                .stage(staging, &batch, budget)?
+                .ok_or_else(data_error)?;
             if !state.accepted() {
                 return Err(data_error());
             }
@@ -370,12 +375,11 @@ impl Knowledge {
             .history
             .iter()
             .filter_map(move |(origin, positions)| {
-                if !self
-                    .state
-                    .access
-                    .get(origin)
-                    .is_some_and(|(_, a)| a.allows(&view.principal))
-                {
+                if !self.state.access.get(origin).is_some_and(|&(p, j)| {
+                    self.commits[p].batch.access[j]
+                        .audience
+                        .allows(&view.principal)
+                }) {
                     return None;
                 }
                 let i = positions
