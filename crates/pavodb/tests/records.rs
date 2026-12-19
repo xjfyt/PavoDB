@@ -5,21 +5,11 @@ use pavodb::{
 };
 use std::{fs, path::PathBuf, process::Command};
 
-struct Temp(PathBuf);
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod support;
+use support::Temp;
 
 fn fixture() -> Result<(Temp, PathBuf)> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = std::process::id();
-    let root = Temp(std::env::temp_dir().join(format!("pavo-reader-{id}-{nonce}")));
-    fs::create_dir(&root.0).unwrap();
+    let root = Temp::new();
     let path = root.0.join("sample.pavo");
     let opts = StoreOptions::new(4096)?;
     let db = Database::create_new_with_options(&path, opts)?;
@@ -77,7 +67,7 @@ fn bounded_reads_preserve_gaps_endpoints_and_errors() -> Result<()> {
     }
     assert!(RecordReader::open_with_options(&path, StoreOptions::new(1)?).is_err());
     assert_eq!(original, fs::read(&path).unwrap());
-    assert!(Database::open_existing(&path).is_ok());
+    drop(Database::open_existing(&path)?);
     Ok(())
 }
 

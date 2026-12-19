@@ -1,34 +1,31 @@
 use pavodb::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+mod support;
+use support::Temp;
 
 const SETUP: &str =
     ":begin\nCREATE NODE TABLE V(id INT64, PRIMARY KEY(id))\nCREATE (:V {id:1})\n:commit\n";
 const QUERY: &str = "MATCH (v:V) RETURN v.id AS id";
 
-struct Temp(PathBuf);
 impl Temp {
-    fn new() -> Self {
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("pavo-cli-{}-{time}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
     fn path(&self, name: &str) -> String {
         self.0.join(name).into_os_string().into_string().unwrap()
     }
 }
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+
+#[test]
+fn concurrent_fixtures_keep_distinct_directories() {
+    let dirs: Vec<_> = (0..16)
+        .map(|_| std::thread::spawn(Temp::new))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|child| child.join().unwrap())
+        .collect();
+    let paths: std::collections::BTreeSet<_> = dirs.iter().map(|d| &d.0).collect();
+    assert_eq!(paths.len(), dirs.len());
+    assert!(dirs.iter().all(|d| d.0.is_dir()));
 }
 
 fn invoke(args: &[&str], input: &str, success: bool) -> String {

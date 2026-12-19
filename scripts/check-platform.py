@@ -234,7 +234,7 @@ def run(args, work):
             row.update(status="FAIL", reason=clean(str(error), replacements))
         row["seconds"] = round(time.monotonic() - start, 3)
         checks.append(row)
-        print(row["status"], row.get("reason", "")[:300].encode("ascii", "backslashreplace").decode())
+        print(row["status"], row.get("reason", "")[-600:].encode("ascii", "backslashreplace").decode())
         return row["status"] == "PASS"
 
     built = True
