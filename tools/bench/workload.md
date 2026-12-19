@@ -1,0 +1,67 @@
+# K0 固定图负载与分阶段测量
+
+> **对应代码** — [驱动](workload.py) · [报告复核](workload_report.py) · [进程计数](workload_process.py) · [生成规则](workload_graph.rs) · [进程内测量](../../crates/pavodb/examples/workload.rs) · [旧版夹具](../../prototypes/storage/examples/workload_seed.rs)
+> **维护提示** — 修改生成规则、测量分母、查询形状或计费时同步更新版本、语义核对和命令
+> **最后验证** — 2026-12-20
+
+## 一、在本机复验
+
+使用同一源码、工具链和锁文件，在仓库根目录运行。Windows 支持相同命令，可将 `python3` 换成指向 Python 3.9 以上版本的 `python`。
+
+```bash
+cargo build --release --locked -j 2 -p pavodb --bin pavo --example workload
+cargo build --release --locked -j 2 -p pavodb-storage --example workload_seed
+cargo test --locked -p pavodb --example workload
+cargo test --locked -p pavodb-storage --example workload_seed
+python3 -m unittest discover -s tools/bench -p test_workload.py
+python3 tools/bench/workload.py --samples 5 --report smoke.json
+```
+
+默认 `--scale small --distribution uniform --stage all --samples 1000`。未指定工作目录时，默认小图和中图运行完毕即清理独立临时目录。`--report` 指向新文件，写入完整 JSON，运行中保留已结束阶段和待测请求数。省略时完整报告写到标准输出。每个子进程默认超时 7200 秒，可用 `--timeout` 调整。默认可执行文件位于 Cargo 的 release 输出目录，可单独指定 `--worker`、`--seed-worker` 和 `--cli`。直接使用可执行文件，勿传启动器。源码打包后不含 Git 元数据时用 `--revision` 记录已核实的提交。
+
+长尾小图的独立工作目录与报告均须事先不存在。更换分布或规模时另建工作目录。临时文件不得与生产数据混用。
+
+```bash
+python3 tools/bench/workload.py --distribution long-tail --workspace run-tail --report tail.json
+```
+
+## 二、隔离上限与阶段
+
+`--workspace` 在 `all`、`prepare` 或 `seed` 时独占新建目录。后续阶段从同一目录读取 `graph.pavo`，按输入参数和文件摘要核对。表中所有写入使用同步提交。中图和大图应在可丢弃、已设置硬限额的环境串行测量。磁盘还需给重建事务、临时夹具、长读版本和写入副本留空间。大图建议至少预留 8 GiB。
+
+| 规模 | 节点 | 关系 | 准备路径 |
+|---|---:|---:|---|
+| small | 10,000 | 100,000 | 常规会话 `bulk_insert` |
+| medium | 100,000 | 1,000,000 | 常规会话 `bulk_insert`，完整加载常驻图 |
+| large | 1,000,000 | 10,000,000 | 64 位环境，旧版夹具生成后离线重建 |
+
+先在外部给每个阶段单独施加内存上限，再用 `--external-limit-bytes N --limit-context LABEL` 记录对应的字节数和限额方式。两个参数只用于报告。查询累计计费、每个 redb 句柄的 16 MiB 缓存、v2 文件逻辑容量、进程峰值和系统硬限制分开核算。平台对进程提交量、驻留量、进程组和文件缓存的计量不同。只在报告核对外部限额确实生效后，比较 `verify` 阶段记录的逻辑字节和该上限。
+
+以下命令展示阶段参数，示例本身未设置操作系统限额。每个进程的限额需要按实际负载分别决定。常驻并发会完整加载图库，大图可能需要十余 GiB，资源不足时务必放在单独的硬限额内，并保留限制器对退出原因的证据。不得用高于宿主可用内存的无限制运行探测极限。
+
+```bash
+python3 tools/bench/workload.py --workspace graph-big --scale large --stage seed --report seed.json
+python3 tools/bench/workload.py --workspace graph-big --scale large --stage rebuild --report rebuild.json
+python3 tools/bench/workload.py --workspace graph-big --scale large --stage verify --report verify.json
+python3 tools/bench/workload.py --workspace graph-big --scale large --stage read --report read.json
+python3 tools/bench/workload.py --workspace graph-big --scale large --stage reopen --report reopen.json
+python3 tools/bench/workload.py --workspace graph-big --scale large --stage concurrent --report concurrent.json
+```
+
+- `prepare` 对小中图按 10,000 条一批建点、建边，包含同步提交。记录事务数和节点、关系各自每秒吞吐。大图的 `prepare` 依次执行 `seed` 和 `rebuild`。大图的 `all` 保留工作目录，将常驻并发标为跳过和 `partial`，须另跑 `concurrent`。
+- `seed` 用固定格式写出旧版 v2 合成夹具，分批生成 redb 临时内容，再加上版本头封装新文件。空间峰值包括这两份文件。该阶段的时间与写入量仅用于准备夹具。产品导入吞吐只看常规 `bulk_insert`。
+- `rebuild` 调用产品 CLI 的 `--indexes rebuild`，从实体重建主键和双向邻接。独占副本，一次同步事务。核对全部索引使用下一阶段。
+- `verify` 按序逐个核对类型、值、物理身份和端点，再运行逐键索引校验。原始全图扫描和完整校验分别计时。重开后不改变文件摘要。
+- `read` 在同一进程先打开记录读取器，再释放并打开磁盘查询句柄，分别计时。全节点计数仅跑一次，单列 `fullNodeCountMs`。全扫描和完整校验的查询累计限额为平台 `usize::MAX`，仍受外部系统限额约束。
+- `reopen` 每次新开只读记录句柄、核对元数据并关闭。包含 redb 页完整性检查，累计进程读取量可达到图大小的数百倍以上。重复前置摘要和读操作可能命中系统页缓存。驱动不刷新系统缓存，不宣称磁盘冷启动。
+- `concurrent` 独占新建 `.writer` 副本。常驻打开，固定一个只读事务，用两个线程同步发起读和短写。每次写入后，新会话视图须读到最新值，固定读事务直到释放前始终读到原值。结束后关闭写者，再按需重开核对最后一次提交。小图还独立枚举两跳可达集并核验最短路径。副本在成功后删除，中断时可能留在工作目录。正常关闭后的重开耗时不能当成断电或异常退出恢复时间。
+
+## 三、输入与观测口径
+
+生成器 `splitmix64-spokes-v1` 用固定种子 42 和边序号计算端点。节点主键及物理身份从 1 至 N，`score` 等于主键加 1,000,000。第 i 条关系的物理身份是 N+i。节点 N 孤立，1 号节点的出度 D 为 N/10。前两条关系是从 1 到 2 的平行边，第 3 至 101 条从 1 到对应序号，第 102 条为自环。其余至 D 条的目标按分布生成。第 D+1 至 D+100 条分别是 2 至 101 号节点的唯一出边。其他端点从 102 至 N−1 选取。随机秩 x 的范围为 0 至 N−103，均匀分布用 x，长尾分布用 x² 除以 N−102 向下取整。详细位运算见[生成规则](workload_graph.rs)。
+
+每项先热身 5 次，再计入请求分母。少于 1,000 次标为 `smokeOnly`。正常读查询使用每次 10,000 步和 4 MiB 累计计费。计时从进程内发起调用至接收并核对结果，另记首行。点查和固定读一次只返回一行。高度节点页从上一页边身份之后读 100 条，轮转页码，核对顺序和端点。两跳从主键 1 出发，每批 1 行，返回 100 条，按构造只需展开 100 条首跳和 100 条次跳关系。该值为图结构推导，并非存储访问计数器。另测不存在的主键、10 步超限和首批 16 行后请求取消。预期错误必须返回正确错误阶段才计为成功。
+
+`latencyNs` 与 `firstRowNs` 对成功请求保留原始纳秒数组、最近秩 p50、p95、p99 和最大值。无有效结果返回空统计。短写延迟只计预编译语句执行至同步提交，另行检查新快照。`planned`、`reportedAttempts`、`successful`、`reportedFailures`、`unreported` 和 `notSuccessful` 分列。进程被终止而无报告时，未回报样本仍计入计划分母和未成功数，不猜测实际执行条数。阶段失败退出非零。缺少进程计数或跳过阶段的报告会显示 `partial`，须单看 `status`。
+
+Windows 进程字节用 `GetProcessIoCounters`，峰值用工作集。Linux 进程字节按 `ioSource` 标注的 `rchar/wchar` 口径，峰值用 `wait4` 的 RSS。进程计数包括输出和工作副本，并发副本大小单列 `writerCopyBytes`。系统页缓存、文件系统和统计对象的差异会影响数值。Linux 可用时另列内核记账的存储层读写量。跨平台比较需保留各自计数来源，不把进程写入量等同于设备实际写入量。

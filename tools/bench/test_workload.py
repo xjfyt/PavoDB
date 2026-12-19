@@ -1,0 +1,97 @@
+"""Guard workload parameters, timing recomputation and process failure accounting."""
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from bench import Failure
+import workload
+from workload_report import check_counts, distribution_ns, signature
+
+
+class Reports(unittest.TestCase):
+    def test_fixture_and_schedule(self):
+        spec = signature("small", "uniform")
+        self.assertEqual(spec["firstRandomEdge"], [1, 1459])
+        self.assertEqual(spec["lastEdge"], [846, 8099])
+        self.assertNotEqual(spec["lastEdge"], signature("small", "long-tail")["lastEdge"])
+        self.assertEqual(workload.plan("all", "small"),
+                         ["prepare", "verify", "read", "reopen", "concurrent"])
+        self.assertEqual(workload.plan("all", "large"),
+                         ["seed", "rebuild", "verify", "read", "reopen"])
+        self.assertEqual(workload.plan("concurrent", "large"), ["concurrent"])
+
+    def test_check_denominator_even_when_a_request_fails(self):
+        timing = {"raw": [2, 1, 3], "p50": 2, "p95": 3, "p99": 3, "max": 3}
+        series = {"attempted": 4, "successful": 3, "failed": 1, "warmup": 5,
+                  "warmupFailed": 0, "failureExamples": [{"stage": "budget"}],
+                  "latencyNs": timing, "firstRowNs": None}
+        row = {"measurements": {"reopen": series}, "failed": 1}
+        counts = check_counts("reopen", row, 4)
+        self.assertEqual((counts["successful"], counts["notSuccessful"]), (3, 1))
+        self.assertEqual(counts["unreported"], 0)
+        for key, bad in (("successful", 4), ("failed", True), ("warmup", 4),
+                         ("firstRowNs", timing), ("failureExamples", [])):
+            broken = deepcopy(row)
+            broken["measurements"]["reopen"][key] = bad
+            with self.subTest(key=key), self.assertRaises(Failure):
+                check_counts("reopen", broken, 4)
+        for key, bad in (("p50", 3), ("max", 1), ("raw", [True, 2, 3])):
+            with self.subTest(key=key), self.assertRaises(Failure):
+                distribution_ns(dict(timing, **{key: bad}), 3)
+        with self.assertRaises(Failure):
+            distribution_ns(timing, 0)
+
+    def test_first_row_cannot_follow_completion(self):
+        t = {"raw": [1], "p50": 1, "p95": 1, "p99": 1, "max": 1}
+        series = {"attempted": 1, "successful": 1, "failed": 0, "warmup": 5,
+                  "warmupFailed": 0, "failureExamples": [], "latencyNs": t,
+                  "firstRowNs": None}
+        first = {"raw": [2], "p50": 2, "p95": 2, "p99": 2, "max": 2}
+        row = {"measurements": {"pinnedRead": dict(series, firstRowNs=first),
+                                "shortWrite": series}, "failed": 0}
+        with self.assertRaises(Failure):
+            check_counts("concurrent", row, 1)
+
+    def test_killed_worker_leaves_requested_denominator_and_incomplete_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / "graph.pavo"
+            db.write_bytes(b"fake")
+            marker = workload.state(db, signature("small", "uniform"))
+            (root / "workload-input.json").write_text(json.dumps(marker), encoding="utf-8")
+            args = SimpleNamespace(scale="small", distribution="uniform", stage="read",
+                                   worker=Path(sys.executable), revision="fixture",
+                                   external_limit_bytes=1 << 28, limit_context="test",
+                                   timeout=5, samples=1000)
+            states = []
+            killed = ({"exit": -9}, b"", "worker terminated")
+            with patch.object(workload, "execute", return_value=killed) as execute:
+                report = workload.exercise(args, root, lambda data: states.append(data["status"]))
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(states[0], "running")
+                self.assertEqual(report["stages"]["read"]["process"]["exit"], -9)
+                self.assertEqual(report["totals"]["planned"], 6000)
+                self.assertEqual(report["totals"]["reportedAttempts"], 0)
+                self.assertEqual(report["totals"]["unreported"], 6000)
+                self.assertEqual(report["totals"]["notSuccessful"], 6000)
+                db.write_bytes(b"changed")
+                report = workload.exercise(args, root, lambda _: None)
+                self.assertIn("digest", report["stages"]["read"]["error"])
+                self.assertEqual(execute.call_count, 1)
+
+    def test_existing_workspace_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as root:
+            original = Path(root) / "graph.pavo"
+            original.write_bytes(b"existing")
+            with self.assertRaises(FileExistsError):
+                workload.main(["--workspace", root, "--stage", "seed"])
+            self.assertEqual(original.read_bytes(), b"existing")
+
+
+if __name__ == "__main__":
+    unittest.main()

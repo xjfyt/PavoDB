@@ -1,0 +1,117 @@
+"""Recompute the fixture signature, request denominators and nearest-rank quantiles."""
+import json
+
+from bench import require
+
+SIZES = {"small": 10_000, "medium": 100_000, "large": 1_000_000}
+REQUESTS = {
+    "reopen": {"reopen"},
+    "read": {"point", "missing", "hubPage", "twoHop", "expectedBudgetError",
+             "expectedCancellation"},
+    "concurrent": {"pinnedRead", "shortWrite"},
+}
+FIRST_ROW = {"point", "twoHop", "hubPage", "pinnedRead"}
+
+
+def signature(scale, distribution):
+    nodes = SIZES[scale]
+    mask = (1 << 64) - 1
+
+    def endpoint(index):
+        x = (42 + index * 0x9e3779b97f4a7c15) & mask
+        x = ((x ^ (x >> 30)) * 0xbf58476d1ce4e5b9) & mask
+        x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & mask
+        rank = (x ^ (x >> 31)) % (nodes - 102)
+        if distribution == "long-tail":
+            rank = rank * rank // (nodes - 102)
+        return 102 + rank
+
+    return {"generator": "splitmix64-spokes-v1", "seed": 42, "nodes": nodes,
+            "edges": nodes * 10, "batchSize": 10_000, "distribution": distribution,
+            "isolatedNode": nodes, "hubOutDegree": nodes // 10, "parallelEdges": [1, 2],
+            "selfLoop": 102, "firstRandomEdge": [1, endpoint(206)],
+            "lastEdge": [endpoint(nodes * 20), endpoint(nodes * 20 + 1)]}
+
+
+def exact(actual, expected, context):
+    require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            f"unexpected {context}")
+
+
+def distribution_ns(summary, expected):
+    if not expected:
+        require(summary is None, "empty population must not report latency")
+        return []
+    raw = summary["raw"]
+    require(isinstance(raw, list) and len(raw) == expected and
+            all(type(n) is int and n >= 0 for n in raw), "invalid sample population")
+    ordered = sorted(raw)
+    for field, rank in (("p50", 50), ("p95", 95), ("p99", 99), ("max", 100)):
+        exact(summary[field], ordered[(len(raw) * rank + 99) // 100 - 1], field)
+    return raw
+
+
+def empty_counts(stage, samples):
+    count = samples * len(REQUESTS.get(stage, ()))
+    return {"planned": count, "reportedAttempts": 0, "successful": 0, "reportedFailures": 0,
+            "unreported": count, "notSuccessful": count, "warmupFailures": 0}
+
+
+def check_counts(stage, result, samples):
+    measures = result["measurements"]
+    exact(sorted(measures), sorted(REQUESTS[stage]), "operation names")
+    counts = empty_counts(stage, samples)
+    for op, series in measures.items():
+        for name in ("failed", "successful", "warmupFailed"):
+            require(type(series[name]) is int and series[name] >= 0, "invalid request count")
+        exact(series["attempted"], samples, "attempted requests")
+        exact(series["successful"] + series["failed"], samples, "success/failure denominator")
+        exact(series["warmup"], 5, "warmup count")
+        require(series["warmupFailed"] <= 5, "invalid warmup failures")
+        require(bool(series["failureExamples"]) == bool(series["failed"] + series["warmupFailed"]),
+                "missing or unexpected failure diagnostics")
+        latency = distribution_ns(series["latencyNs"], series["successful"])
+        first = distribution_ns(series["firstRowNs"], series["successful"] if op in FIRST_ROW else 0)
+        require(all(a <= b for a, b in zip(first, latency)), "first row arrived after completion")
+        counts["reportedAttempts"] += samples
+        counts["successful"] += series["successful"]
+        counts["reportedFailures"] += series["failed"]
+        counts["warmupFailures"] += series["warmupFailed"]
+    counts["unreported"] = counts["planned"] - counts["reportedAttempts"]
+    counts["notSuccessful"] = counts["planned"] - counts["successful"]
+    exact(result["failed"], counts["reportedFailures"] + counts["warmupFailures"], "stage failures")
+    return counts
+
+
+def validate(stage, payload, expected, samples, file_size):
+    if stage == "rebuild":
+        exact(payload, {"ok": True, "operation": "rebuild"}, "rebuild status")
+        return empty_counts(stage, samples)
+    exact(payload["input"], expected, "generator input")
+    exact(payload["stage"], "legacy-seed" if stage == "seed" else stage, "worker stage")
+    if stage == "seed":
+        require(payload["hasIndexes"] is False and payload["logicalBytes"] > 0,
+                "legacy fixture already indexed or empty")
+        return empty_counts(stage, samples)
+    exact(payload["requestedSamples"], samples, "sample count")
+    result = payload["result"]
+    if stage == "prepare":
+        exact(result["nodeTransactions"], expected["nodes"] // 10_000, "node batches")
+        exact(result["edgeTransactions"], expected["edges"] // 10_000, "edge batches")
+        exact(result["durability"], "immediate", "durability")
+        require(result["nodesPerSecond"] > 0 and result["edgesPerSecond"] > 0,
+                "missing import rates")
+    elif stage == "verify":
+        require(result["hasIndexes"] is True and 0 < result["logicalBytes"] <= file_size,
+                "invalid verification or logical size")
+    elif stage == "read":
+        exact(result["twoHop"], {"expectedEdgeVisits": 200, "limit": 100, "batch": 1},
+              "bounded two-hop workload")
+        require(result["queryBudget"]["steps"] <= 10_000, "unexpected query budget")
+    elif stage == "concurrent":
+        exact(result["writerCopyBytes"], file_size, "private writer copy size")
+        if expected["nodes"] == SIZES["small"]:
+            require(result["smallShortest"]["targets"] > 0, "missing shortest path check")
+    if stage in REQUESTS:
+        return check_counts(stage, result, samples)
+    return empty_counts(stage, samples)
