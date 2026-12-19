@@ -71,7 +71,7 @@ python3 tools/bench/commit_crash.py --runner target/debug/pavo-runner --nodes 20
 
 ```bash
 base=$(mktemp -d)
-git archive d30d406 | tar -x -C "$base"
+git archive dabc6bb | tar -x -C "$base"
 (cd "$base" && cargo build --release --locked -p pavodb-runner)
 cargo build --release --locked -p pavodb-runner -p pavodb -p pavodb-ffi -p pavodb-server
 python3 tools/bench/v2_roundtrip.py --baseline "$base/target/release/pavo-runner" \
@@ -81,6 +81,7 @@ python3 tools/bench/engine.py --baseline "$base/target/release/pavo-runner" \
   --runner target/release/pavo-runner --rounds 4 --samples 12 --report artifacts/engine.json
 ```
 
+- [社区问题回归](review.py)可独立运行 `python3 tools/bench/review.py --baseline "$base/target/release/pavo-runner" --runner target/release/pavo-runner`。本轮基线为 `dabc6bb`。每侧建立 128 个含 16 KiB 文本的节点和一个自环，按未投影键选一行，校验末行标记。另测 8192 跳 WALK、聚合再展开和 MERGE 两个分支。基线拒绝的语句记录错误阶段，候选拒绝或任一侧返回错误行会导致失败。每项预热一次，宽列与遍历分别采集 31 次与 7 次，另外两项只校验功能。可追加 `--paired`，用两个常驻进程对同一批随机起点逐对交替查询，预热一对后比较 4000 对一跳查询，逐次验证邻居多重集。
 - [v2 跨构建验证](v2_roundtrip.py)在临时目录用基线建库，候选执行回滚与增删改，再让两个进程逐一只读重开，检查身份、重边、自环和文件摘要。仅适用于同为 PavoDB v2 的可信构建。
 - 默认 2000 点、10000 边、均匀随机种子 42，含自环、平行边及孤点。每轮交替先后顺序，每个进程使用独立临时目录。建表单独提交，装载通过每批 512 条的参数化 UNWIND 与 MATCH 创建关系，在同一写事务完成。`bulkLoad` 含提交，`bulkCommit` 只计该次提交。此项没有调用 Rust 直接导入接口。
 - 每种读查询预热一次。`--lookups` 控制点查、一跳、两跳采样，`--samples` 控制属性扫描、节点与边计数、双键 Top 20、单行属性更新采样。查询和更新计时包括 JSONL 传输和解码。`updateTxn` 从开始事务到写入并提交，`updateCommit` 单独计提交。`reopen` 含新进程启动与索引重建。
