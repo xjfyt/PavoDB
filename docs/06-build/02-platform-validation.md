@@ -78,7 +78,19 @@ echo "$?"
 
 此外按需复验[动态库共存](../../crates/pavodb-ffi/README.md)的 `--wheels`，不要用它代替两个上游静态库一起链接的验证。
 
-## 四、交接记录模板
+## 四、隔离掉电与空间耗尽
+
+Linux x86_64 可在普通用户下运行[虚拟机脚本](../../tools/bench/guest_recovery.py)，只使用可信的本地内核、静态 BusyBox 和同平台候选二进制。内核须内建 ext4、devtmpfs、virtio-blk。要求 QEMU TCG、mkfs.ext4 和 ldd。若发行版未配置默认固件路径，传入 `--bios` 和 `--qemu-data`。示例中所有路径由操作者指定。
+
+```bash
+python3 tools/bench/guest_recovery.py --qemu "$(command -v qemu-system-x86_64)" \
+  --kernel "$kernel" --busybox "$busybox" --cli target/release/pavo \
+  --runner target/release/pavo-runner --report "$work/power.json"
+```
+
+每项独占全新 96 MiB ext4 文件。虚拟机无网络、共享文件系统或物理磁盘透传。提交前、提交请求已发但未读答复、已读成功答复时，由父进程分别强制结束虚拟机，再从同一磁盘重启。未读答复不证明特定同步点已经执行。另在虚拟机内写满测试盘，要求出现 ENOSPC，释放填充文件后重开。逐项核对节点版本、端点、自环、平行边、索引、再次写入和磁盘点查。报告的启动与重启耗时含虚拟机启动及脚本执行。这项证据不涵盖宿主掉电、设备缓存故障或其他系统。
+
+## 五、交接记录模板
 
 每个系统和架构分别记录。首次失败的日志与修复后的报告分开保存，无法执行写明原因。
 
