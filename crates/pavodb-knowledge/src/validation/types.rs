@@ -32,14 +32,15 @@ pub(super) fn numeric(term: &Term) -> bool {
     number(term).is_some()
 }
 pub(super) fn compare(left: &Term, right: &Term) -> Option<Ordering> {
-    let (neg, a, b) = number(left)?;
-    let (other, c, d) = number(right)?;
+    Some(decimal_order(number(left)?, number(right)?))
+}
+fn decimal_order((neg, a, b): (bool, &str, &str), (other, c, d): (bool, &str, &str)) -> Ordering {
     let abs = a
         .len()
         .cmp(&c.len())
         .then_with(|| a.cmp(c))
         .then_with(|| b.cmp(d));
-    Some(other.cmp(&neg).then(if neg { abs.reverse() } else { abs }))
+    other.cmp(&neg).then(if neg { abs.reverse() } else { abs })
 }
 pub(super) fn count(raw: &str) -> Result<usize> {
     if let Term::Literal(l) = model::term(raw, true)?
@@ -50,17 +51,75 @@ pub(super) fn count(raw: &str) -> Result<usize> {
     }
     Err(invalid("expected nonnegative xsd:integer"))
 }
+fn truth(text: &str) -> Option<bool> {
+    match text {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
 pub(super) fn boolean(raw: &str) -> Result<bool> {
     if let Term::Literal(l) = model::term(raw, true)?
         && l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
+        && let Some(value) = truth(l.value())
     {
-        match l.value() {
-            "true" | "1" => return Ok(true),
-            "false" | "0" => return Ok(false),
-            _ => {}
-        }
+        return Ok(value);
     }
     Err(invalid("expected xsd:boolean"))
+}
+
+/// The supported SPARQL comparison domains. No total ordering on RDF terms.
+pub(super) enum Operand {
+    Number(bool, String, String),
+    Text(String),
+    Boolean(bool),
+    Incomparable,
+}
+impl Operand {
+    pub(super) fn parse(raw: &str, b: &Budget) -> Result<Self> {
+        b.tick(1)?;
+        b.charge(256usize.saturating_add(raw.len().saturating_mul(3)))?;
+        let value = model::term(raw, true)?;
+        let Term::Literal(l) = &value else {
+            return Ok(Self::Incomparable);
+        };
+        if l.language().is_some() {
+            return Ok(Self::Incomparable);
+        }
+        let text = l.value();
+        let parts = match l.datatype().as_str().strip_prefix(XSD) {
+            Some("integer" | "decimal") => number(&value),
+            Some("byte") => text.parse::<i8>().ok().and_then(|_| pieces(text)),
+            Some("string") => return Ok(Self::Text(text.into())),
+            Some("boolean") => return Ok(truth(text).map_or(Self::Incomparable, Self::Boolean)),
+            // A datatype such as dateTime can be ordered in SPARQL, but this
+            // implementation cannot safely compare it. Reject the check.
+            _ => return Err(invalid("unsupported SHACL property comparison datatype")),
+        };
+        Ok(match parts {
+            Some((sign, integer, fraction)) => Self::Number(sign, integer.into(), fraction.into()),
+            None => Self::Incomparable,
+        })
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Number(_, integer, fraction) => integer.len() + fraction.len(),
+            _ => 0,
+        }
+    }
+    pub(super) fn compare(&self, rhs: &Self, b: &Budget) -> Result<Option<Ordering>> {
+        // Include the possible common prefix in the cost of every pair.
+        b.tick(1 + self.len().min(rhs.len()) / 64)?;
+        Ok(match (self, rhs) {
+            (Self::Text(a), Self::Text(c)) => Some(a.cmp(c)),
+            (Self::Boolean(a), Self::Boolean(c)) => Some(a.cmp(c)),
+            (Self::Number(neg, a, f), Self::Number(other, c, d)) => {
+                Some(decimal_order((*neg, a, f), (*other, c, d)))
+            }
+            _ => None,
+        })
+    }
 }
 fn valid_date(s: &str) -> bool {
     // Explicitly bounded calendar profile. Reject unsupported spellings at

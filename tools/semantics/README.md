@@ -34,7 +34,7 @@ python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli ta
 python tools/semantics/shacl_extended.py --checkout "$fixtures/data-shapes" --cli target/release/pavo-knowledge --java "$JAVA_HOME/bin/java" --jena "$JENA_HOME" --report "$reports/shacl-extended.json"
 ```
 
-检查器保留嵌套路径、列表次序、重复项与空白节点共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。已支持的 8 项覆盖未引用的路径、封闭节点形状、属性值集合比较和 `xsd:byte`。这些项目退回拒绝会按错误处理。其余 43 项的明确拒绝单列为 `unsupported`。Jena 在 51 项中有 50 项符合 W3C 预期，`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。
+检查器保留嵌套路径、列表次序、重复项与空白节点共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。已支持的 11 项覆盖未引用的路径、封闭节点形状、属性值的集合与大小比较以及 `xsd:byte`。这些项目退回拒绝会按错误处理。其余 40 项的明确拒绝单列为 `unsupported`。Jena 在 51 项中有 50 项符合 W3C 预期，`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。
 
 退出码 1 表示存在差异、执行错误或清单不完整，当前三方对照会因上述路径差异返回 1。以 `--candidate-only` 替代 `--jena` 时只检查 W3C，当前返回 2，表示仍有未支持项且没有其他差异。只有所选对照的 51 项全部匹配才返回 0。
 

@@ -18,6 +18,7 @@ REQUIRED = {
     "path/path-unused-001",
     "node/closed-001", "node/closed-002", "node/disjoint-001", "node/equals-001",
     "property/disjoint-001", "property/equals-001", "property/datatype-ill-formed",
+    "property/lessThan-001", "property/lessThan-002", "property/lessThanOrEquals-001",
 }
 UNSUPPORTED = (
     "unsupported SHACL predicate <", "unsupported SHACL property path",

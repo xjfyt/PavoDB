@@ -92,6 +92,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     | "hasValue"
                     | "equals"
                     | "disjoint"
+                    | "lessThan"
+                    | "lessThanOrEquals"
                     | "message"
                     | "name"
                     | "description"
@@ -176,6 +178,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                 "hasValue" => Test::Contains(external(v)?),
                 "equals" => Test::Pair(Pair::Equals, iri(v)?),
                 "disjoint" => Test::Pair(Pair::Disjoint, iri(v)?),
+                "lessThan" => Test::Pair(Pair::LessThan, iri(v)?),
+                "lessThanOrEquals" => Test::Pair(Pair::LessThanOrEquals, iri(v)?),
                 // W3C uniqueLang-002 requires the literal true, not its
                 // value-equivalent lexical variant "1"^^xsd:boolean.
                 "uniqueLang" => Test::UniqueLang(types::boolean(v)? && v.starts_with("\"true\"")),
@@ -220,9 +224,12 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
         || (typed_property && property.is_none())
         || (property.is_some() && !links.is_empty())
         || (property.is_none()
-            && constraints
-                .iter()
-                .any(|c| matches!(c.field.as_str(), "minCount" | "maxCount" | "uniqueLang")))
+            && constraints.iter().any(|c| {
+                matches!(
+                    c.field.as_str(),
+                    "minCount" | "maxCount" | "uniqueLang" | "lessThan" | "lessThanOrEquals"
+                )
+            }))
     {
         return Err(invalid("incompatible node and property shape parameters"));
     }
