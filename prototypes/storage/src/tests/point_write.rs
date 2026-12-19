@@ -124,6 +124,8 @@ fn pinned_cursors_and_indexed_properties_span_commits_and_full_reopen() -> Resul
     drop(cursor);
     let current = writer.snapshot()?;
     assert_eq!(old_info, current.info());
+    assert!(std::ptr::eq(pinned.catalogue(), current.catalogue()));
+    assert!(!Arc::ptr_eq(&pinned.version, &current.version));
     assert_eq!(
         current
             .checked_neighbors(1, Direction::Out, 4, &b)?
@@ -374,5 +376,147 @@ fn point_process_exit_before_or_after_durable_commit_recovers_whole_record() -> 
         drop(recovered);
         reopen(&f.0, expected)?;
     }
+    Ok(())
+}
+
+#[test]
+fn integer_primary_key_cannot_be_disguised_as_a_same_width_field() -> Result<()> {
+    let f = Fixture::new();
+    let mut tx = Store::create_new(&f.0)?.begin()?;
+    crate::tests::seed(tx.graph())?;
+    tx.commit()?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&f.0, &b)?;
+    let key = json!(i64::MAX);
+    let err = writer
+        .set_i64("V", &key, "id", i64::MAX - 1, &b)
+        .unwrap_err();
+    assert_eq!(err.stage, "unsupported");
+    let pinned = writer.snapshot()?;
+    assert_eq!(pinned.get_by_primary_key("V", &key, &b)?.unwrap()["_id"], 1);
+    pinned.verify_indexes(&b)
+}
+
+#[test]
+fn reject_large_catalogue_before_parsing_schemas_or_building_a_graph() -> Result<()> {
+    let f = fixture()?;
+    edit(&f, |tx| {
+        let oversized = vec![b' '; (1 << 20) + 1];
+        tx.open_table(records::CATALOG)
+            .map_err(storage)?
+            .insert("V", oversized.as_slice())
+            .map_err(storage)?;
+        Ok(())
+    })?;
+    assert!(matches!(PointWriter::open(&f.0, &Budget::default()),
+        Err(e) if e.stage=="unsupported" && e.message.contains("1 MiB")));
+    Ok(())
+}
+
+const SEAL: TableDefinition<u8, &[u8]> = TableDefinition::new("ix1_stamp");
+
+fn replace_stamp(tx: &WriteTransaction, stamp: &[u8]) -> Result<()> {
+    tx.open_table(records::META)
+        .map_err(storage)?
+        .insert(records::KEY, stamp)
+        .map_err(storage)?;
+    tx.open_table(SEAL)
+        .map_err(storage)?
+        .insert(0, stamp)
+        .map_err(storage)?;
+    Ok(())
+}
+
+#[test]
+fn prior_index_writer_leaving_inactive_postings_requires_explicit_clear() -> Result<()> {
+    let f = fixture()?;
+    edit(&f, |tx| {
+        let mut stamp = tx
+            .open_table(records::META)
+            .map_err(storage)?
+            .get(records::KEY)
+            .map_err(storage)?
+            .unwrap()
+            .value()
+            .to_vec();
+        // Older indexed writers issue a bare LF. Their seal may still carry
+        // old property definitions, and a table of obsolete postings remains.
+        assert_eq!(stamp.pop(), Some(b' '));
+        assert_eq!(stamp.last(), Some(&b'\n'));
+        replace_stamp(tx, &stamp)
+    })?;
+    let b = Budget::default();
+    let reader = RecordReader::open(&f.0)?;
+    assert!(reader.has_indexes());
+    assert!(reader.property_indexes().next().is_none());
+    reader.verify_indexes(&b)?;
+    drop(reader);
+    assert!(PointWriter::open(&f.0, &b).is_err());
+    RecordReader::replace_property_indexes(&f.0, StoreOptions::default(), &[], &b)?;
+    let writer = PointWriter::open(&f.0, &b)?;
+    writer.set_i64("V", &json!("b"), "score", 25, &b)?;
+    drop(writer);
+    reopen(&f.0, 25)
+}
+
+#[test]
+fn valid_noncanonical_row_cannot_be_normalized_by_a_point_write() -> Result<()> {
+    let f = fixture()?;
+    edit(&f, |tx| {
+        let stamp = tx
+            .open_table(records::META)
+            .map_err(storage)?
+            .get(records::KEY)
+            .map_err(storage)?
+            .unwrap()
+            .value()
+            .to_vec();
+        let mut totals = records::decode(&stamp, StoreOptions::default())?;
+        totals[5] += 1;
+        let mut encoded = index::encode(totals)?;
+        encoded.push(b' ');
+        replace_stamp(tx, &encoded)?;
+        let mut nodes = tx.open_table(records::NODES).map_err(storage)?;
+        let mut row = nodes.get(2).map_err(storage)?.unwrap().value().to_vec();
+        row.push(b' ');
+        nodes.insert(2, row.as_slice()).map_err(storage)?;
+        Ok(())
+    })?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&f.0, &b)?;
+    let err = writer
+        .set_i64("V", &json!("b"), "score", 25, &b)
+        .unwrap_err();
+    assert_eq!(err.stage, "unsupported");
+    assert!(err.message.contains("canonical"));
+    drop(writer);
+    reopen(&f.0, 20)
+}
+
+#[test]
+fn same_width_catalogue_change_cannot_reuse_the_audited_schema() -> Result<()> {
+    let f = fixture()?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&f.0, &b)?;
+    let pinned = writer.snapshot()?;
+    let tx = writer.db.begin_write().map_err(storage)?;
+    {
+        let mut table = tx.open_table(records::CATALOG).map_err(storage)?;
+        let old = table.get("V").map_err(storage)?.unwrap().value().to_vec();
+        let mut schema: Schema = serde_json::from_slice(&old).unwrap();
+        schema.fields[1].name = "other".into();
+        let new = serde_json::to_vec(&schema).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(new.len(), old.len());
+        table.insert("V", new.as_slice()).map_err(storage)?;
+    }
+    let err = publish_after_commit(&writer.current, || {
+        tx.commit().map_err(storage)?;
+        pinned.version.refresh(&writer.db, writer.options)
+    })
+    .unwrap_err();
+    assert!(err.message.contains("commit outcome uncertain"));
+    assert!(writer.snapshot().is_err());
+    assert_eq!(score(&pinned, "b")?, 20);
     Ok(())
 }

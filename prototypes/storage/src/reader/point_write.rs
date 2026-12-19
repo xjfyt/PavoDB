@@ -4,7 +4,8 @@ use super::{RecordReader, inconsistent};
 use crate::{CommitStats, StoreOptions, disk, index, publish_after_commit, records, storage};
 use pavodb_contracts::{Budget, Error, Result, Value};
 use redb::{
-    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction,
+    Database, Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, WriteTransaction,
 };
 use std::ops::Deref;
 use std::path::Path;
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock, TryLockError};
 /// a complete streaming audit. There is no fallback to a resident Store.
 pub struct PointWriter {
     // Drop all pinned redb tables before the database.
-    current: RwLock<Option<Arc<RecordReader>>>,
+    current: RwLock<Option<Arc<Version>>>,
     writer: Mutex<()>,
     options: StoreOptions,
     db: Database,
@@ -24,7 +25,7 @@ pub struct PointWriter {
 /// Dereferences to RecordReader, including the scan and adjacency cursors.
 /// Drop promptly: long-lived versions delay reuse of superseded disk pages.
 pub struct PointSnapshot<'owner> {
-    reader: Arc<RecordReader>,
+    version: Arc<Version>,
     _owner: &'owner PointWriter,
 }
 
@@ -32,14 +33,20 @@ impl Deref for PointSnapshot<'_> {
     type Target = RecordReader;
 
     fn deref(&self) -> &Self::Target {
-        &self.reader
+        &self.version.reader
     }
+}
+
+type Catalogue = ReadOnlyTable<&'static str, &'static [u8]>;
+
+struct Version {
+    reader: RecordReader,
+    raw_catalogue: Catalogue,
 }
 
 // The catalogue is the only graph-wide structure held by a point snapshot.
 // Bound it before decoding untrusted definitions or collecting them in memory.
-fn check_catalogue(tx: &redb::ReadTransaction, budget: &Budget) -> Result<()> {
-    let catalogue = tx.open_table(records::CATALOG).map_err(storage)?;
+fn check_catalogue(catalogue: &Catalogue, budget: &Budget) -> Result<()> {
     if catalogue.len().map_err(storage)? > 1024 {
         return Err(unsupported("point writer supports at most 1024 tables"));
     }
@@ -61,29 +68,81 @@ fn unsupported(message: &'static str) -> Error {
     Error::new("unsupported", message)
 }
 
-fn committed(
-    db: &Database,
-    options: StoreOptions,
-    opening: Option<&Budget>,
-) -> Result<Arc<RecordReader>> {
-    let tx = db.begin_read().map_err(storage)?;
-    if let Some(budget) = opening {
-        check_catalogue(&tx, budget)?;
+impl Version {
+    fn indexed(
+        tx: &ReadTransaction,
+        mut reader: RecordReader,
+        raw_catalogue: Catalogue,
+    ) -> Result<Self> {
+        let tables = index::open(tx, reader.stamp(), &reader.catalogue)?
+            .ok_or_else(|| storage("point writer requires current v2 indexes; rebuild offline"))?;
+        index::check_point_layout(tx, &tables)?;
+        reader.indexes = Some(tables);
+        Ok(Self {
+            reader,
+            raw_catalogue,
+        })
     }
-    let mut reader = RecordReader::from_records(&tx, options)?;
-    if reader.schemas().any(|s| !s.constraints.is_empty()) {
-        return Err(unsupported(
-            "point writer does not accept constrained catalogues",
-        ));
+
+    fn audited(db: &Database, options: StoreOptions, budget: &Budget) -> Result<Self> {
+        let tx = db.begin_read().map_err(storage)?;
+        let catalogue = tx.open_table(records::CATALOG).map_err(storage)?;
+        check_catalogue(&catalogue, budget)?;
+        let reader = RecordReader::from_records(&tx, options)?;
+        if reader.schemas().any(|s| !s.constraints.is_empty()) {
+            return Err(unsupported(
+                "point writer does not accept constrained catalogues",
+            ));
+        }
+        let version = Self::indexed(&tx, reader, catalogue)?;
+        version.reader.verify_indexes(budget)?;
+        Ok(version)
     }
-    let tables = index::open(&tx, reader.stamp(), &reader.catalogue)?
-        .ok_or_else(|| storage("point writer requires current v2 indexes; rebuild offline"))?;
-    index::check_point_layout(&tx, &tables)?;
-    reader.indexes = Some(tables);
-    if let Some(budget) = opening {
-        reader.verify_indexes(budget)?;
+
+    // Only the immutable, decoded catalogue can be shared across versions.
+    // Reopen every redb table on the new read transaction, even if its bytes
+    // did not change: retaining an old table would pin that entire version.
+    fn refresh(&self, db: &Database, options: StoreOptions) -> Result<Arc<Self>> {
+        let tx = db.begin_read().map_err(storage)?;
+        let catalogue = tx.open_table(records::CATALOG).map_err(storage)?;
+        let nodes = tx.open_table(records::NODES).map_err(storage)?;
+        let edges = tx.open_table(records::EDGES).map_err(storage)?;
+        let prior = &self.reader;
+        if records::read_stamp(&tx, options)? != prior.stamp()
+            || nodes.len().map_err(storage)? != prior.info.nodes
+            || edges.len().map_err(storage)? != prior.info.edges
+            || catalogue.len().map_err(storage)? != self.raw_catalogue.len().map_err(storage)?
+        {
+            return Err(inconsistent());
+        }
+        for item in self.raw_catalogue.iter().map_err(storage)? {
+            let (k, raw) = item.map_err(storage)?;
+            let found = catalogue
+                .get(k.value())
+                .map_err(storage)?
+                .ok_or_else(inconsistent)?;
+            if found.value() != raw.value() {
+                return Err(inconsistent());
+            }
+        }
+        let next = Self::indexed(
+            &tx,
+            RecordReader {
+                catalogue: prior.catalogue.clone(),
+                info: prior.info,
+                entity_bytes: prior.entity_bytes,
+                nodes,
+                edges,
+                indexes: None,
+                _db: None,
+            },
+            catalogue,
+        )?;
+        if !next.reader.property_indexes().eq(prior.property_indexes()) {
+            return Err(inconsistent());
+        }
+        Ok(Arc::new(next))
     }
-    Ok(Arc::new(reader))
 }
 
 impl PointWriter {
@@ -101,9 +160,9 @@ impl PointWriter {
     ) -> Result<Self> {
         budget.check()?;
         let db = disk::open_maintenance(path.as_ref())?;
-        let reader = committed(&db, options, Some(budget))?;
+        let version = Version::audited(&db, options, budget)?;
         Ok(Self {
-            current: RwLock::new(Some(reader)),
+            current: RwLock::new(Some(Arc::new(version))),
             writer: Mutex::new(()),
             options,
             db,
@@ -112,14 +171,14 @@ impl PointWriter {
 
     /// Pin the last published version. Reads never wait for a disk flush.
     pub fn snapshot(&self) -> Result<PointSnapshot<'_>> {
-        let reader = self
+        let version = self
             .current
             .read()
             .map_err(storage)?
             .clone()
             .ok_or_else(|| storage("commit outcome uncertain; reopen the point writer"))?;
         Ok(PointSnapshot {
-            reader,
+            version,
             _owner: self,
         })
     }
@@ -143,10 +202,11 @@ impl PointWriter {
         let Some((tx, stats)) = self.stage(label, key, field, value, budget)? else {
             return Ok(CommitStats::default());
         };
+        let previous = self.snapshot()?;
         budget.tick(1)?;
         publish_after_commit(&self.current, || {
             tx.commit().map_err(storage)?;
-            committed(&self.db, self.options, None)
+            previous.version.refresh(&self.db, self.options)
         })?;
         Ok(stats)
     }
@@ -187,6 +247,9 @@ impl PointWriter {
         let old = row[field]
             .as_i64()
             .ok_or_else(|| unsupported("point update requires a non-null INT64"))?;
+        if old.to_string().len() != value.to_string().len() {
+            return Err(unsupported("point update changes encoded record length"));
+        }
         let raw = reader
             .nodes
             .get(id)
@@ -194,7 +257,8 @@ impl PointWriter {
             .ok_or_else(inconsistent)?;
         let len = raw.value().len();
         budget.charge(len)?;
-        let mut encoded = serde_json::to_vec(&row).map_err(storage)?;
+        let mut encoded = Vec::with_capacity(len);
+        serde_json::to_writer(&mut encoded, &row).map_err(storage)?;
         if encoded != raw.value() {
             return Err(unsupported(
                 "point update requires canonical record encoding",

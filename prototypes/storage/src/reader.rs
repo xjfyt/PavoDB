@@ -7,6 +7,7 @@ use redb::{
     ReadOnlyDatabase, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 mod maintenance;
 mod point_write;
@@ -47,7 +48,7 @@ pub struct RecordInfo {
 /// Does not prove global primary key uniqueness or inspect unread rows. Use
 /// Store::open_read_only to validate the complete graph before import.
 pub struct RecordReader {
-    catalogue: Graph,
+    catalogue: Arc<Graph>,
     info: RecordInfo,
     entity_bytes: u64,
     nodes: Table,
@@ -100,7 +101,7 @@ impl RecordReader {
         )
         .map_err(storage)?;
         Ok(Self {
-            catalogue,
+            catalogue: Arc::new(catalogue),
             info: RecordInfo {
                 epoch,
                 high_water_mark,
