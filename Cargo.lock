@@ -408,6 +408,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pavodb-analytics"
+version = "0.0.0"
+dependencies = [
+ "pavodb-contracts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pavodb-binder"
 version = "0.0.0"
 dependencies = [
