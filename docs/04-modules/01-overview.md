@@ -39,4 +39,5 @@
 | 类型继承、关系闭包与规则校验 | [本体](06-ontology.md) · [RDF 导入与导出](../../tools/rdf/README.md) |
 | 身份、修订、双时间与可恢复变更流 | [知识图谱独立扩展](08-knowledge-journal.md) |
 | 命名图、双语词表与投影损失 | [RDF 与 SKOS](09-rdf-skos.md) |
+| 多条独立证明和撤回重算 | [可见证据推理](10-inference.md) |
 | 固定表的重复检索 | [全文与向量索引](07-indexed-search.md) |

@@ -28,6 +28,7 @@
 | `changes`、`replay` | 指定已消费游标 `after` 和 `limit` 返回一页完整事件。目标库逐个提交 `change` |
 | `backup` | `directory` 为备份目录，返回一致副本路径 |
 | `evidence`、`vocabulary` | 指定 `view`。词表另可传单个 `graph` 词项，缺省读默认图 |
+| `infer` | 指定 `view` 和 `rules`，如 `{"version":1,"enabled":["subClass","subProperty","domain","range"]}`。返回带来源的[证明图](../../docs/04-modules/10-inference.md) |
 | `export` | 先按 `view`、`format` 返回投影报告，接受损失后增加 `acceptProjection:true` 获取文本 |
 
 若在接收答复时中断，先检查游标。用相同批号和内容重试可核实已提交的事件。若查询预算不足，缩短变更页或使用 Rust API 选择预算。

@@ -55,6 +55,11 @@ enum Request {
         path: PathBuf,
         directory: PathBuf,
     },
+    Infer {
+        path: PathBuf,
+        view: View,
+        rules: RuleSet,
+    },
     Evidence {
         path: PathBuf,
         view: View,
@@ -135,6 +140,7 @@ fn execute(req: Request, b: &Budget) -> Result<Value> {
             json!(page)
         }
         Request::Replay { path, change } => json!(write(path)?.replay(&change, b)?),
+        Request::Infer { path, view, rules } => json!(read(path)?.infer(&view, &rules, b)?),
         Request::Evidence { path, view } => json!(read(path)?.evidence(&view, b)?),
         Request::Vocabulary { path, view, graph } => {
             json!(read(path)?.vocabulary(&view, graph.as_deref(), b)?)
