@@ -1,0 +1,34 @@
+# PavoDB 进程运行器
+
+> **维护提示** — 改动请求字段、错误阶段、事务语义或预算时同步调整示例和用例
+> **最后验证** — 2026-12-19
+
+## 一、启动与输入
+
+从仓库根目录运行 `cargo run --locked -p pavodb-runner --bin pavo-runner`。向标准输入逐行发送 UTF-8 JSON，每行收到一个响应。该工具供可信本地测试进程使用，调用者能选择可读写文件路径。每次只打开一个库，使用新建的隔离目录或 `:memory:`。
+
+```jsonl
+{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"prepare","query":"UNWIND $ids AS x RETURN x"}
+{"id":3,"op":"begin","readOnly":true}
+{"id":4,"op":"execute","handle":1,"params":{"ids":[3,1,1]},"pageSize":1}
+{"id":5,"op":"fetch","pageSize":2}
+{"id":6,"op":"commit"}
+{"id":7,"op":"close"}
+```
+
+成功响应包含 `id`、`ok`、`columns`、`rows`、`more` 和 `inTransaction`。第一个 `prepare` 成功时另返回 `handle: 1`，后续句柄由响应读取。失败响应包含 `id`、`ok: false`、`stage` 和 `error`。请求 ID 为整数或至多 128 字节的字符串，无法解析或缺少 ID 时返回空值。
+
+## 二、事务和分页
+
+- `execute` 传字符串 `query` 或整数 `handle`，二选一。`params` 默认空对象。可选字段省略时取默认值，参数对象内部可以包含空值。
+- `begin` 默认打开写事务，`readOnly: true` 打开只读事务。显式事务的写入要在 `commit` 成功后才算提交。`execute` 返回引擎错误时，尚未结束的事务只能回滚或关闭。
+- `pageSize` 为正整数，默认一次返回全部行。`more` 为真时继续 `fetch`，可传新的页大小。未读完前禁止提交或执行下一条查询。分页基于已物化结果。
+- `cancel` 丢弃未取完的结果并回滚当前显式事务。`rollback` 要求存在事务。`close` 可重复，清空句柄和未提交状态。进程内新连接不会复用旧句柄。
+- 请求同步处理。`cancel` 仅在上一条请求结束后生效，无法打断正在执行的查询，也无法撤销已提交的写入。提交时连接丢失须先核查落盘状态。
+
+## 三、边界与复核
+
+请求行含换行最多 4 MiB，每连接最多 64 个预编译句柄，文本总计最多 4 MiB。所有页合计按 `[columns,rows]` 的紧凑 JSON 计量，上限 16 MiB。自动提交写入在提交前检查该上限。此限额只约束协议结果，不保证查询期间进程内存峰值。
+
+集中验证时运行 `cargo test --locked -p pavodb-runner`。用例覆盖分页与句柄隔离、取消回滚、非法协议、超长请求恢复和结果转义开销。

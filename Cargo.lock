@@ -63,6 +63,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pavodb-runner"
+version = "0.0.0"
+dependencies = [
+ "pavodb",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pavodb-storage"
 version = "0.0.0"
 dependencies = [

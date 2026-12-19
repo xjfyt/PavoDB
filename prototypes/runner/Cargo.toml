@@ -1,0 +1,17 @@
+[package]
+name = "pavodb-runner"
+description = "Synchronous JSON Lines runner for the PavoDB experiment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pavo-runner"
+path = "src/main.rs"
+
+[dependencies]
+pavodb = { path = "../../crates/pavodb" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

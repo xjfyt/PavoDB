@@ -1,0 +1,357 @@
+//! M1 process boundary. One session and at most one outstanding result.
+//! All output on stdout is protocol traffic.
+
+use pavodb::{Database, Error, Output, Params, Prepared, Result, Session};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read, Write};
+use std::num::NonZeroUsize;
+
+const MAX_LINE: usize = 4 * 1024 * 1024;
+const MAX_RESULT: usize = 16 * 1024 * 1024;
+const MAX_PLANS: usize = 64;
+
+fn protocol(message: &str) -> Error {
+    Error::new("protocol", message)
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "op",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Command {
+    Open {
+        path: String,
+    },
+    Begin {
+        #[serde(default)]
+        read_only: bool,
+    },
+    Commit {},
+    Rollback {},
+    Prepare {
+        query: String,
+    },
+    Execute {
+        query: Option<String>,
+        handle: Option<u64>,
+        #[serde(default)]
+        params: Params,
+        page_size: Option<NonZeroUsize>,
+    },
+    Fetch {
+        page_size: Option<NonZeroUsize>,
+    },
+    Cancel {},
+    Close {},
+}
+
+#[derive(Default, Serialize)]
+struct Page {
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+    more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<u64>,
+}
+
+struct Cursor {
+    columns: Vec<String>,
+    rows: std::vec::IntoIter<Vec<Value>>,
+    size: usize,
+}
+
+impl Cursor {
+    fn page(&mut self) -> Page {
+        let rows = self.rows.by_ref().take(self.size).collect();
+        Page {
+            columns: self.columns.clone(),
+            rows,
+            more: !self.rows.as_slice().is_empty(),
+            handle: None,
+        }
+    }
+}
+
+// Count encoded bytes without allocating another copy of a materialized result.
+struct Limit(usize);
+
+impl Write for Limit {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("result too large"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bounded(output: Output) -> Result<Output> {
+    serde_json::to_writer(Limit(MAX_RESULT), &(&output.columns, &output.rows))
+        .map_err(|_| Error::new("budget", "encoded result exceeds 16 MiB"))?;
+    Ok(output)
+}
+
+struct Connection {
+    session: Session,
+    plans: BTreeMap<u64, Prepared>,
+    prepared_bytes: usize,
+    pending: Option<Cursor>,
+    rollback_only: bool,
+}
+
+impl Connection {
+    fn open(path: String) -> Result<Self> {
+        if path.is_empty() {
+            return Err(protocol("empty database path"));
+        }
+        let database = if path == ":memory:" {
+            Database::memory()
+        } else {
+            Database::open(path)?
+        };
+        Ok(Self {
+            session: database.session(),
+            plans: BTreeMap::new(),
+            prepared_bytes: 0,
+            pending: None,
+            rollback_only: false,
+        })
+    }
+
+    fn fetch(&mut self, size: Option<NonZeroUsize>) -> Result<Page> {
+        let cursor = self
+            .pending
+            .as_mut()
+            .ok_or_else(|| protocol("no pending result"))?;
+        if let Some(size) = size {
+            cursor.size = size.get();
+        }
+        let page = cursor.page();
+        if !page.more {
+            self.pending = None;
+        }
+        Ok(page)
+    }
+
+    fn execute(
+        &mut self,
+        query: Option<String>,
+        handle: Option<u64>,
+        params: Params,
+        page_size: Option<NonZeroUsize>,
+    ) -> Result<Page> {
+        let temp;
+        let plan = match (query, handle) {
+            (Some(text), None) => {
+                temp = self.session.prepare(&text)?;
+                &temp
+            }
+            (None, Some(id)) => self
+                .plans
+                .get(&id)
+                .ok_or_else(|| protocol("unknown prepared handle"))?,
+            _ => return Err(protocol("execute requires exactly one of query and handle")),
+        };
+        // Check the entire encoded result before autocommit, including later pages.
+        let auto_write = plan.is_write() && !self.session.in_transaction();
+        if auto_write {
+            self.session.begin(false)?;
+        }
+        let output = match self.session.run(plan, params).and_then(bounded) {
+            Ok(output) => output,
+            Err(error) => {
+                if auto_write && self.session.in_transaction() {
+                    self.session.rollback()?;
+                }
+                return Err(error);
+            }
+        };
+        if auto_write {
+            self.session.commit()?;
+        }
+        self.pending = Some(Cursor {
+            columns: output.columns,
+            rows: output.rows.into_iter(),
+            size: page_size.map_or(usize::MAX, NonZeroUsize::get),
+        });
+        self.fetch(None)
+    }
+
+    fn dispatch(&mut self, cmd: Command, last_handle: &mut u64) -> Result<Page> {
+        if self.rollback_only && !matches!(cmd, Command::Rollback {} | Command::Cancel {}) {
+            return Err(Error::new("transaction", "rollback required"));
+        }
+        if self.pending.is_some()
+            && !matches!(
+                cmd,
+                Command::Fetch { .. } | Command::Cancel {} | Command::Rollback {}
+            )
+        {
+            return Err(protocol("fetch or cancel the pending result first"));
+        }
+        match cmd {
+            Command::Open { .. } => return Err(protocol("database already open")),
+            Command::Close {} => unreachable!("handled by Runner"),
+            Command::Begin { read_only } => self.session.begin(read_only)?,
+            Command::Commit {} => self.session.commit()?,
+            Command::Cancel {} | Command::Rollback {} => {
+                if matches!(cmd, Command::Rollback {}) || self.session.in_transaction() {
+                    self.session.rollback()?;
+                }
+                self.rollback_only = false;
+                self.pending = None;
+            }
+            Command::Prepare { query } => {
+                if self.plans.len() >= MAX_PLANS || self.prepared_bytes + query.len() > MAX_LINE {
+                    return Err(Error::new("budget", "prepared statement limit reached"));
+                }
+                let handle = last_handle
+                    .checked_add(1)
+                    .ok_or_else(|| protocol("handle space exhausted"))?;
+                self.plans.insert(handle, self.session.prepare(&query)?);
+                *last_handle = handle;
+                self.prepared_bytes += query.len();
+                return Ok(Page {
+                    handle: Some(handle),
+                    ..Page::default()
+                });
+            }
+            Command::Execute {
+                query,
+                handle,
+                params,
+                page_size,
+            } => {
+                let result = self.execute(query, handle, params, page_size);
+                if let Err(err) = &result
+                    && err.stage != "protocol"
+                    && self.session.in_transaction()
+                {
+                    self.rollback_only = true;
+                }
+                return result;
+            }
+            Command::Fetch { page_size } => return self.fetch(page_size),
+        }
+        Ok(Page::default())
+    }
+}
+
+#[derive(Default)]
+struct Runner {
+    connection: Option<Connection>,
+    last_handle: u64,
+}
+
+impl Runner {
+    fn dispatch(&mut self, cmd: Command) -> Result<Page> {
+        match cmd {
+            Command::Close {} => {
+                self.connection = None;
+                Ok(Page::default())
+            }
+            Command::Open { path } if self.connection.is_none() => {
+                self.connection = Some(Connection::open(path)?);
+                Ok(Page::default())
+            }
+            op => self
+                .connection
+                .as_mut()
+                .ok_or_else(|| protocol("open a database first"))?
+                .dispatch(op, &mut self.last_handle),
+        }
+    }
+
+    fn request(&mut self, line: &[u8], id: &mut Value) -> Result<Page> {
+        let mut value: Value =
+            serde_json::from_slice(line).map_err(|_| protocol("invalid JSON"))?;
+        let fields = value
+            .as_object_mut()
+            .ok_or_else(|| protocol("expected JSON object"))?;
+        let token = fields.remove("id").ok_or_else(|| protocol("missing id"))?;
+        if !token.is_i64() && !token.is_u64() && token.as_str().is_none_or(|s| s.len() > 128) {
+            return Err(protocol("invalid id"));
+        }
+        *id = token;
+        if fields.values().any(Value::is_null) {
+            return Err(protocol("omit optional fields instead of passing null"));
+        }
+        let cmd = serde_json::from_value(value)
+            .map_err(|_| protocol("invalid operation or arguments"))?;
+        self.dispatch(cmd)
+    }
+}
+
+#[derive(Serialize)]
+struct Success<'a> {
+    id: &'a Value,
+    ok: bool,
+    #[serde(flatten)]
+    page: Page,
+    #[serde(rename = "inTransaction")]
+    in_transaction: bool,
+}
+
+fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut runner = Runner::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = input
+            .by_ref()
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut id = Value::Null;
+        let result = if n > MAX_LINE {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            Err(protocol("request line exceeds 4 MiB"))
+        } else {
+            runner.request(&line, &mut id)
+        };
+        match result {
+            Ok(page) => {
+                let in_transaction = runner
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.session.in_transaction());
+                serde_json::to_writer(
+                    &mut output,
+                    &Success {
+                        id: &id,
+                        ok: true,
+                        page,
+                        in_transaction,
+                    },
+                )?;
+            }
+            Err(err) => {
+                let end = err.message.floor_char_boundary(4096);
+                let failure = serde_json::json!({"id":id,"ok":false,"stage":err.stage,"error":&err.message[..end]});
+                serde_json::to_writer(&mut output, &failure)?;
+            }
+        }
+        output.write_all(b"\n")?;
+        output.flush()?;
+    }
+}
+
+fn main() -> io::Result<()> {
+    serve(io::stdin().lock(), io::stdout().lock())
+}
+
+#[cfg(test)]
+mod tests;
