@@ -602,6 +602,7 @@ fn no_op_writes_preserve_the_snapshot_but_not_an_advanced_watermark() -> Result<
 }
 
 mod capacity;
+mod concurrency;
 
 #[test]
 fn record_reader_is_lazy_and_rejects_invalid_visited_records() -> Result<()> {

@@ -263,16 +263,42 @@ impl WriteTxn {
     }
 
     fn publish(&self, persist: impl FnOnce() -> Result<()>) -> Result<()> {
-        // 只在同步提交与指针替换期间阻塞新读者。已发放的快照始终可访问。
-        let mut current = self.lease.0.current.write().map_err(storage)?;
-        if let Err(err) = persist() {
-            *current = None;
-            return Err(storage(format!(
-                "commit outcome uncertain; reopen the store: {err}"
-            )));
-        }
-        *current = Some(self.graph.clone());
+        // The lease excludes other writers. Readers can keep pinning the
+        // last committed graph while redb flushes the new one.
+        let mut pending = PendingCommit {
+            current: &self.lease.0.current,
+            published: false,
+        };
+        persist()
+            .map_err(|err| storage(format!("commit outcome uncertain; reopen the store: {err}")))?;
+        // Exchange only the pointer under the lock. Release the retired
+        // snapshot after dropping the write guard.
+        let _retired = pending
+            .current
+            .write()
+            .map_err(storage)?
+            .replace(self.graph.clone());
+        pending.published = true;
         Ok(())
+    }
+}
+
+// Once the durable commit starts, an error or unwind leaves its outcome
+// unknown. Seal the handle before the writer lease can be released.
+struct PendingCommit<'a> {
+    current: &'a RwLock<Option<Arc<Graph>>>,
+    published: bool,
+}
+
+impl Drop for PendingCommit<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _retired = self
+                .current
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+        }
     }
 }
 
