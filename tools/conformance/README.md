@@ -60,6 +60,8 @@ python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-lo
 
 ## 五、独立协议与官方语料
 
+[K0 查询语义与差分复验](K0.md)汇总默认与时态运行器的 M23 原口径、容器扩展及 13 个专用套件共 115 项断言，列出实测差异和复验方法。
+
 [语言探针](k0_cases.py)由 `expressions.py --suite language` 和 `cypher.py --suite language` 共用。前者需分别指定 Kuzu 和 Ladybug，后者可选独立回环 Neo4j。均需提供 `--runner` 和新建的 `--report` 路径。量词短路、NULL、映射和切片等断言独立于 40 项主矩阵和默认 13 组对照。差异仍产生非零退出码。
 
 `--suite lists` 覆盖列表推导、拼接、排序和采样。采样只比较每个值均处于 [0, 1) 区间的断言。`--suite numeric` 验证八进制、十六进制和乘方结合顺序。
