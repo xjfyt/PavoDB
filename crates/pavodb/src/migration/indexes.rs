@@ -24,7 +24,8 @@ pub(super) fn resolve(
     columns: Option<&BTreeMap<String, ColumnSource>>,
     budget: &Budget,
 ) -> Result<PropertyIndexAction> {
-    let mut matches = Vec::new();
+    let mut target = None;
+    let mut ambiguous = false;
     for f in &schema.fields {
         budget.tick(1)?;
         let source = match columns.and_then(|c| c.get(&f.name)) {
@@ -32,25 +33,31 @@ pub(super) fn resolve(
             Some(ColumnSource::Field(old)) => old,
             Some(ColumnSource::Constant(_)) => continue,
         };
-        if source == field && matches!(f.ty.as_str(), "STRING" | "INT64" | "BOOLEAN") {
-            matches.push(&f.name);
+        // Apply the storage name limit before resolving aliases. The primary
+        // key has its own index and is not subject to the optional slot limit.
+        if source != field
+            || !matches!(f.ty.as_str(), "STRING" | "INT64" | "BOOLEAN")
+            || (schema.primary_key.as_ref() != Some(&f.name)
+                && schema.name.len().max(f.name.len()) > 1024)
+        {
+            continue;
         }
+        // Prefer the original spelling only when it still refers to this field.
+        if f.name == field {
+            target = Some(&f.name);
+            ambiguous = false;
+            break;
+        }
+        ambiguous |= target.replace(&f.name).is_some();
     }
-    // Prefer the original spelling only when it still refers to this field.
-    let target = match matches.as_slice() {
-        [only] => *only,
-        _ => match matches.into_iter().find(|name| *name == field) {
-            Some(original) => original,
-            None => return Ok(PropertyIndexAction::Unmapped),
-        },
+    let Some(target) = target.filter(|_| !ambiguous) else {
+        return Ok(PropertyIndexAction::Unmapped);
     };
     budget.charge(192 + schema.name.len() + target.len())?;
     let table = schema.name.clone();
     let field = target.clone();
     if schema.primary_key.as_ref() == Some(&field) {
         Ok(PropertyIndexAction::PrimaryKey { table, field })
-    } else if table.len().max(field.len()) > 1024 {
-        Ok(PropertyIndexAction::Unmapped)
     } else {
         Ok(PropertyIndexAction::Rebuild { table, field })
     }
