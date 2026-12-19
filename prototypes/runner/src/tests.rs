@@ -352,3 +352,127 @@ fn cache_hit_over_result_budget_rolls_back_every_page_before_commit() {
     assert_eq!(replies[4]["inTransaction"], false);
     assert_eq!(replies[5]["rows"][0][3], 1);
 }
+
+#[test]
+fn duplicate_fields_and_trailing_objects_cannot_change_transaction_state() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"begin","readOnly":true,"readOnly":false}
+{"id":3,"op":"begin"}
+{"id":4,"op":"rollback","\u006fp":"commit"}
+{"id":5,"op":"commit"} {"id":6,"op":"commit"}
+{"id":7,"op":"execute","query":"RETURN 1"}
+{"id":8,"op":"rollback"}"#);
+    for i in [1, 3, 4] {
+        assert_eq!(replies[i]["stage"], "protocol");
+        assert!(replies[i]["id"].is_null());
+    }
+    assert_eq!(replies[2]["ok"], true);
+    assert_eq!(replies[5]["inTransaction"], true);
+    assert_eq!(replies[6]["inTransaction"], false);
+}
+
+#[test]
+fn failed_explicit_statement_releases_writer_before_rollback_acknowledgement() {
+    let db = Database::memory();
+    let mut observer = db.session();
+    observer
+        .execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())
+        .unwrap();
+    let mut conn = Connection::open(":memory:".into(), false, false, true).unwrap();
+    conn.session = db.session();
+    let mut last = 0;
+    let prepare = Command::Prepare {
+        query: "CREATE (:V {id:$id})".into(),
+    };
+    let handle = conn.dispatch(prepare, &mut last).unwrap().handle.unwrap();
+    let create = |id| Command::Execute {
+        query: None,
+        handle: Some(handle),
+        params: Params::from_iter([("id".to_owned(), json!(id))]),
+        page_size: None,
+    };
+    for failure in [
+        Command::Prepare {
+            query: "RETURN (".into(),
+        },
+        create(1),
+    ] {
+        conn.dispatch(Command::Begin { read_only: false }, &mut last)
+            .unwrap();
+        conn.dispatch(create(1), &mut last).unwrap();
+        assert!(observer.begin(false).is_err());
+        assert!(conn.dispatch(failure, &mut last).is_err());
+        assert!(conn.session.in_transaction());
+        assert!(conn.pending.is_none());
+        assert!(conn.dispatch(Command::Commit {}, &mut last).is_err());
+        // Recovery must not depend on the failed client sending another frame.
+        observer.begin(false).unwrap();
+        let rows = observer
+            .execute("MATCH (n:V) RETURN n.id", Params::new())
+            .unwrap()
+            .rows;
+        assert!(rows.is_empty());
+        observer.rollback().unwrap();
+        conn.dispatch(Command::Rollback {}, &mut last).unwrap();
+    }
+    conn.dispatch(create(1), &mut last).unwrap();
+    assert!(!conn.session.in_transaction());
+}
+
+#[test]
+fn partial_cursor_releases_delivered_capacity_and_moves_the_final_page() {
+    let mut cursor = Cursor {
+        columns: vec!["x".to_owned()],
+        rows: (0..8192).map(|i| vec![json!(i)]).collect(),
+        size: 7168,
+    };
+    let original = cursor.rows.capacity();
+    let first = cursor.page();
+    assert!(first.more);
+    assert_eq!(first.rows.len(), 7168);
+    assert_eq!(first.rows.last().unwrap()[0], 7167);
+    assert!(cursor.rows.capacity() < original);
+    let last = cursor.page();
+    assert!(!last.more);
+    assert_eq!(last.columns, first.columns);
+    assert_eq!(last.rows[0][0], 7168);
+    assert_eq!(last.rows.len(), 1024);
+    assert_eq!(cursor.rows.capacity(), 0);
+    assert!(cursor.columns.is_empty());
+}
+
+#[test]
+fn close_releases_all_plans_while_a_prepared_page_is_still_pending() {
+    let mut runner = Runner::default();
+    let mut id = Value::Null;
+    let requests = [
+        r#"{"id":1,"op":"open","path":":memory:"}"#,
+        r#"{"id":2,"op":"prepare","query":"UNWIND $xs AS x RETURN x"}"#,
+        r#"{"id":3,"op":"execute","query":"RETURN 1"}"#,
+        r#"{"id":4,"op":"begin"}"#,
+        r#"{"id":5,"op":"execute","handle":1,"params":{"xs":[1,2]},"pageSize":1}"#,
+    ];
+    for req in requests {
+        runner.request(req.as_bytes(), &mut id).unwrap();
+    }
+    let conn = runner.connection.as_mut().unwrap();
+    assert!(conn.pending.is_some());
+    let prepared = Arc::downgrade(&conn.plans[&1].plan);
+    let cached = Arc::downgrade(&conn.cache.plan(&conn.session, "RETURN 1".into()).unwrap());
+    assert!(cached.upgrade().is_some());
+    runner.dispatch(Command::Close {}).unwrap();
+    assert!(runner.connection.is_none());
+    assert!(prepared.upgrade().is_none());
+    assert!(cached.upgrade().is_none());
+}
+
+#[test]
+fn memory_sentinel_never_opens_a_file() {
+    for (existing, read_only) in [(true, false), (false, true), (true, true)] {
+        let error = Connection::open(":memory:".into(), existing, read_only, true)
+            .err()
+            .unwrap();
+        assert_eq!(error.stage, "storage");
+        assert_eq!(error.message, "existing regular file required");
+    }
+}

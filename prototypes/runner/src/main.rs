@@ -5,14 +5,16 @@ mod cache;
 
 use cache::Cache;
 use pavodb::{Database, Error, Output, Params, Prepared, Result, Session};
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
+const REUSABLE_LINE: usize = 64 * 1024;
 const MAX_RESULT: usize = 16 * 1024 * 1024;
 const MAX_PLANS: usize = 64;
 
@@ -77,17 +79,31 @@ struct Page {
 
 struct Cursor {
     columns: Vec<String>,
-    rows: std::vec::IntoIter<Vec<Value>>,
+    rows: VecDeque<Vec<Value>>,
     size: usize,
 }
 
 impl Cursor {
     fn page(&mut self) -> Page {
-        let rows = self.rows.by_ref().take(self.size).collect();
+        if self.size >= self.rows.len() {
+            // Also the common, unpaged case. Move both containers into
+            // the reply instead of collecting a second vector of rows.
+            return Page {
+                columns: std::mem::take(&mut self.columns),
+                rows: std::mem::take(&mut self.rows).into(),
+                ..Page::default()
+            };
+        }
+        let rows = self.rows.drain(..self.size).collect();
+        // Release the backing allocation of delivered row slots between
+        // requests. Shrinking geometrically keeps total copying linear.
+        if self.rows.capacity() > 4096 && self.rows.len() <= self.rows.capacity() / 4 {
+            self.rows.shrink_to_fit();
+        }
         Page {
             columns: self.columns.clone(),
             rows,
-            more: !self.rows.as_slice().is_empty(),
+            more: true,
             handle: None,
         }
     }
@@ -135,7 +151,7 @@ impl Connection {
         if path.is_empty() {
             return Err(protocol("empty database path"));
         }
-        if existing && path == ":memory:" {
+        if (existing || read_only) && path == ":memory:" {
             return Err(Error::new("storage", "existing regular file required"));
         }
         let database = if read_only {
@@ -207,7 +223,7 @@ impl Connection {
         }
         self.pending = Some(Cursor {
             columns: output.columns,
-            rows: output.rows.into_iter(),
+            rows: output.rows.into(),
             size: page_size.map_or(usize::MAX, NonZeroUsize::get),
         });
         self.fetch(None)
@@ -238,6 +254,9 @@ impl Connection {
             && err.stage != "protocol"
             && self.session.in_transaction()
         {
+            // Keep the protocol state, not the private graph or snapshot.
+            // In particular, prepare and encoding may fail outside run().
+            self.session.mark_rollback_only();
             self.rollback_only = true;
         }
         result
@@ -297,6 +316,30 @@ impl Connection {
     }
 }
 
+// Parsing directly to Value would silently overwrite duplicate command
+// fields, including op, readOnly or query, before dispatch validates them.
+struct Envelope;
+impl<'de> Visitor<'de> for Envelope {
+    type Value = serde_json::Map<String, Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object with unique fields")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            if fields.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom("duplicate field"));
+            }
+        }
+        Ok(fields)
+    }
+}
+
 #[derive(Default)]
 struct Runner {
     connection: Option<Connection>,
@@ -333,11 +376,11 @@ impl Runner {
     }
 
     fn request(&mut self, line: &[u8], id: &mut Value) -> Result<Page> {
-        let mut value: Value =
-            serde_json::from_slice(line).map_err(|_| protocol("invalid JSON"))?;
-        let fields = value
-            .as_object_mut()
-            .ok_or_else(|| protocol("expected JSON object"))?;
+        let mut decoder = serde_json::Deserializer::from_slice(line);
+        let mut fields = decoder
+            .deserialize_map(Envelope)
+            .map_err(|_| protocol("expected one JSON object with unique fields"))?;
+        decoder.end().map_err(|_| protocol("invalid JSON"))?;
         let token = fields.remove("id").ok_or_else(|| protocol("missing id"))?;
         if !token.is_i64() && !token.is_u64() && token.as_str().is_none_or(|s| s.len() > 128) {
             return Err(protocol("invalid id"));
@@ -346,7 +389,7 @@ impl Runner {
         if fields.values().any(Value::is_null) {
             return Err(protocol("omit optional fields instead of passing null"));
         }
-        let cmd = serde_json::from_value(value)
+        let cmd = serde_json::from_value(Value::Object(fields))
             .map_err(|_| protocol("invalid operation or arguments"))?;
         self.dispatch(cmd)
     }
@@ -366,7 +409,6 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut runner = Runner::default();
     let mut line = Vec::new();
     loop {
-        line.clear();
         let n = input
             .by_ref()
             .take(MAX_LINE as u64 + 1)
@@ -383,6 +425,13 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         } else {
             runner.request(&line, &mut id)
         };
+        // Avoid carrying a multi-MiB frame into the next connection or
+        // retaining it indefinitely while waiting for another request.
+        if line.capacity() > REUSABLE_LINE || runner.connection.is_none() {
+            line = Vec::new();
+        } else {
+            line.clear();
+        }
         match result {
             Ok(page) => {
                 let in_transaction = runner

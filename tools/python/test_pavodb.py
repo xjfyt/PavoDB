@@ -154,13 +154,16 @@ class Client(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "test fixture uses a POSIX executable")
     def test_stalled_and_malformed_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
-            runner = Path(tmp) / "runner"
-            for script, expected in [("exec sleep 5", "timeout"),
-                                     ("""echo '{"id":2,"ok":true}'""", "transport")]:
+            for script, expected, timeout in [
+                ("exec sleep 5", "timeout", 0.5),
+                ("""echo '{"id":2,"ok":true}'""", "transport", 5.0),
+            ]:
+                # Keep the protocol assertion independent of process startup latency.
+                runner = Path(tmp) / expected
                 runner.write_text("#!/bin/sh\nread -r line\n" + script + "\n", encoding="utf-8")
                 runner.chmod(0o700)
                 with self.assertRaises(PavoError) as error:
-                    Session(runner=runner, timeout=0.5)
+                    Session(runner=runner, timeout=timeout)
                 self.assertEqual(error.exception.stage, expected)
 
 
