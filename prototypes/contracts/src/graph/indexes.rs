@@ -87,6 +87,16 @@ impl Indexes {
         self.outgoing.get(&id).is_some() || self.incoming.get(&id).is_some()
     }
 
+    /// Use index keys directly. A malformed payload must never redirect
+    /// deletion to another ID, including back to the node being detached.
+    pub(super) fn incident_ids(&self, id: u64) -> Vec<u64> {
+        match (self.outgoing.get(&id), self.incoming.get(&id)) {
+            (Some(out), Some(input)) => out.union(input).copied().collect(),
+            (Some(set), None) | (None, Some(set)) => set.iter().copied().collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+
     pub(super) fn find(&self, label: &str, key: &Value) -> Option<u64> {
         let keys = self.primary.get(label)?;
         if let Some(s) = key.as_str() {

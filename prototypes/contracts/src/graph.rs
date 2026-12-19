@@ -230,22 +230,30 @@ impl Graph {
     pub fn lookup(&self, label: &str, key: &Value) -> Option<&Value> {
         self.nodes.get(&self.lookup_id(label, key)?)
     }
+    fn delete_edge(&mut self, id: u64) -> Result<()> {
+        let edge = self.edges.get(&id).ok_or_else(corrupt)?;
+        if edge["_id"] != id {
+            return Err(corrupt());
+        }
+        self.indexes.unlink(id, edge)?;
+        self.edges.remove(&id);
+        Ok(())
+    }
+
     pub fn delete(&mut self, id: u64, detach: bool) -> Result<()> {
-        if let Some(edge) = self.edges.remove(&id) {
-            return self.indexes.unlink(id, &edge);
+        if self.edges.get(&id).is_some() {
+            return self.delete_edge(id);
         }
         if self.nodes.get(&id).is_none() {
             return Ok(());
         }
-        let incident = self
-            .neighbors(id, Direction::Both)
-            .map(|(e, _)| e["_id"].as_u64().ok_or_else(corrupt))
-            .collect::<Result<Vec<_>>>()?;
-        if !detach && !incident.is_empty() {
-            return Err(constraint("node has relationships"));
-        }
-        for edge in incident {
-            self.delete(edge, false)?;
+        if self.indexes.incident(id) {
+            if !detach {
+                return Err(constraint("node has relationships"));
+            }
+            for edge in self.indexes.incident_ids(id) {
+                self.delete_edge(edge)?;
+            }
         }
         let node = self.nodes.get(&id).ok_or_else(corrupt)?;
         let label = node["_label"].as_str().ok_or_else(corrupt)?;

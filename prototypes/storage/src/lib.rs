@@ -148,6 +148,26 @@ impl WriteTxn {
             return Ok(CommitStats::default());
         }
         self.graph.validate_for_commit(&baseline)?;
+        // A typed SET to the existing value, a write with no matches, and
+        // CREATE IF NOT EXISTS can all request a mutable graph without any
+        // changes. Committed schemas cannot be replaced. Empty journals
+        // prove both record roots are untouched. Retain the old snapshot
+        // and avoid starting a synchronous disk transaction in that case.
+        if self.graph.epoch == baseline.epoch
+            && self.graph.next_id() == baseline.next_id()
+            && self
+                .graph
+                .nodes
+                .touched_since(&baseline.nodes)
+                .is_some_and(|ids| ids.is_empty())
+            && self
+                .graph
+                .edges
+                .touched_since(&baseline.edges)
+                .is_some_and(|ids| ids.is_empty())
+        {
+            return Ok(CommitStats::default());
+        }
         if let Some(disk) = &self.lease.0.disk {
             let (txn, stats) = disk.stage(&baseline, &self.graph)?;
             Arc::make_mut(&mut self.graph).forget_changes();

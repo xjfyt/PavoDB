@@ -1,7 +1,7 @@
 //! Commit validation against a pinned, previously validated snapshot.
 //! A caller may replace the graph or either public record map. Each independent
 //! journal must therefore prove its own origin, including after a clone.
-use super::{Graph, Result, corrupt};
+use super::{Graph, Result, Value, corrupt};
 
 pub(super) const LIMIT: usize = 4096;
 
@@ -33,15 +33,57 @@ impl Graph {
         }
         if !self.validate_delta(before)? {
             self.validate()?;
-            // A replacement graph must not resurrect a deleted identity or
-            // turn an old relationship into a node (or the reverse).
-            for (new, old) in [(&self.nodes, &before.nodes), (&self.edges, &before.edges)] {
-                for (id, _) in new.iter().take_while(|(id, _)| **id <= before.next_id) {
-                    if old.get(id).is_none() {
-                        return Err(corrupt());
-                    }
+            // DDL currently only adds tables. A replacement cannot exchange
+            // a committed schema for another one with the same epoch.
+            if before
+                .tables
+                .iter()
+                .any(|(name, schema)| self.tables.get(name) != Some(schema))
+            {
+                return Err(corrupt());
+            }
+            for (is_node, new, old) in [
+                (true, &self.nodes, &before.nodes),
+                (false, &self.edges, &before.edges),
+            ] {
+                for (&id, row) in new
+                    .unshared_pages(old)
+                    .take_while(|(id, _)| **id <= before.next_id)
+                {
+                    before.check_identity(is_node, id, row)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    // Full validation proves the new graph is internally consistent, but
+    // rebuilding indexes can also make a re-keyed or rewired graph consistent.
+    // Compare the immutable portion with the pinned graph on both paths.
+    fn check_identity(&self, is_node: bool, id: u64, row: &Value) -> Result<()> {
+        if id > self.next_id {
+            return Ok(());
+        }
+        let records = if is_node { &self.nodes } else { &self.edges };
+        let prior = records.get(&id).ok_or_else(corrupt)?;
+        if std::ptr::eq(prior, row) {
+            return Ok(());
+        }
+        if prior["_label"] != row["_label"] {
+            return Err(corrupt());
+        }
+        if is_node {
+            let label = prior["_label"].as_str().ok_or_else(corrupt)?;
+            let key = self
+                .tables
+                .get(label)
+                .and_then(|s| s.primary_key.as_ref())
+                .ok_or_else(corrupt)?;
+            if prior[key] != row[key] {
+                return Err(corrupt());
+            }
+        } else if prior["_src"] != row["_src"] || prior["_dst"] != row["_dst"] {
+            return Err(corrupt());
         }
         Ok(())
     }
@@ -76,13 +118,7 @@ impl Graph {
                 if self.edges.get(&id).is_some() {
                     return Err(corrupt());
                 }
-                if id <= before.next_id {
-                    let old = before.nodes.get(&id).ok_or_else(corrupt)?;
-                    // A new label would invalidate untouched incident edges.
-                    if node["_label"] != old["_label"] {
-                        return Err(corrupt());
-                    }
-                }
+                before.check_identity(true, id, node)?;
                 self.inspect_entity(true, id, node, None)?;
             } else {
                 // Includes nodes created and removed within this transaction.
@@ -90,9 +126,7 @@ impl Graph {
                     return Err(corrupt());
                 }
                 if let Some(edge) = self.edges.get(&id) {
-                    if id <= before.next_id && before.edges.get(&id).is_none() {
-                        return Err(corrupt());
-                    }
+                    before.check_identity(false, id, edge)?;
                     self.inspect_entity(false, id, edge, None)?;
                 }
             }
@@ -179,6 +213,16 @@ mod tests {
         }
         assert!(!foreign.validate_delta(&old)?);
         foreign.validate_for_commit(&old)?;
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_edge_id_cannot_redirect_detach_to_its_node() -> Result<()> {
+        let mut graph = base()?;
+        graph.edges.get_mut(&3).unwrap()["_id"] = json!(1);
+        assert!(graph.delete(1, true).is_err());
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.edges.len(), 1);
         Ok(())
     }
 }

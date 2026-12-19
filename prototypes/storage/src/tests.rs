@@ -529,3 +529,74 @@ fn repeated_scalar_update_keeps_page_but_signed_zero_detaches() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rebuilt_indexes_cannot_reassign_committed_identities_or_change_schemas() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::create_new(&fixture.0)?;
+    let mut tx = store.begin()?;
+    let (a, b) = seed(tx.graph())?;
+    let mut alt_edge = tx.view().tables["E"].clone();
+    alt_edge.name = "Other".into();
+    tx.graph().create_table(alt_edge, false)?;
+    tx.commit()?;
+    let original = store.snapshot()?;
+    // The graph passes standalone validation after each edit. The transition
+    // relative to the previously committed graph is what must be rejected.
+    for change in ["primary", "source", "label", "label-rebuilt", "schema"] {
+        let mut tx = store.begin()?;
+        let g = tx.graph();
+        match change {
+            "primary" => g.nodes.get_mut(&a).unwrap()["id"] = json!(33),
+            "source" => g.edges.get_mut(&3).unwrap()["_src"] = json!(b),
+            "label" | "label-rebuilt" => g.edges.get_mut(&3).unwrap()["_label"] = json!("Other"),
+            "schema" => {
+                let mut removed = g.tables.remove("Other").unwrap();
+                removed.name = "Replaced".into();
+                g.tables.insert(removed.name.clone(), removed);
+            }
+            _ => unreachable!(),
+        }
+        if change != "label" {
+            g.rebuild()?;
+        }
+        g.validate()?;
+        assert!(tx.commit().is_err(), "{change}");
+        assert!(std::sync::Arc::ptr_eq(&original, &store.snapshot()?));
+    }
+    drop(store);
+    assert_eq!(original, Store::open_read_only(&fixture.0)?.snapshot()?);
+    Ok(())
+}
+
+#[test]
+fn no_op_writes_preserve_the_snapshot_but_not_an_advanced_watermark() -> Result<()> {
+    let fixture = Fixture::new();
+    let store = Store::create_new(&fixture.0)?;
+    let mut tx = store.begin()?;
+    properties_table(tx.graph())?;
+    let id = tx
+        .graph()
+        .insert_node_id("P", Props::from_iter([("id".into(), json!(1))]))?;
+    tx.commit()?;
+    let first = store.snapshot()?;
+    let mut tx = store.begin()?;
+    tx.graph().update(id, "text", json!(null))?;
+    tx.graph().create_table(first.tables["P"].clone(), true)?;
+    assert_eq!(tx.commit_with_stats()?, super::CommitStats::default());
+    assert!(std::sync::Arc::ptr_eq(&first, &store.snapshot()?));
+
+    let mut tx = store.begin()?;
+    let discarded = tx
+        .graph()
+        .insert_node_id("P", Props::from_iter([("id".into(), json!(2))]))?;
+    tx.graph().delete(discarded, false)?;
+    assert_eq!(tx.commit_with_stats()?, super::CommitStats::default());
+    assert_eq!(store.snapshot()?.next_id(), discarded);
+    drop(store);
+    assert_eq!(
+        Store::open_read_only(&fixture.0)?.snapshot()?.next_id(),
+        discarded
+    );
+    Ok(())
+}
