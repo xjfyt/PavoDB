@@ -22,6 +22,9 @@ pub(super) struct Host {
     /// Even a change to a non-output field may withdraw row access. Discard
     /// every scoped cursor and snapshot across a committed write.
     pub generation: Arc<Mutex<u64>>,
+    /// Wake idle and busy readers. The mutex above remains the publication
+    /// fence for responses, including writes already queued by the runtime.
+    pub published: tokio::sync::watch::Sender<()>,
 }
 
 impl Host {
@@ -236,6 +239,7 @@ impl Tx {
             host.current()?;
             self.limit.check()?;
             *generation = generation.checked_add(1).ok_or(Storage)?;
+            host.published.send_replace(());
             self.session.commit()?;
         } else {
             self.session.commit()?;
@@ -252,7 +256,7 @@ pub(super) struct Connection {
     grant: Option<Arc<Grant>>,
     tx: Option<Tx>,
     failed: bool,
-    expired: bool,
+    expired: Option<Fault>,
 }
 
 pub(super) struct Reply {
@@ -271,7 +275,7 @@ impl Connection {
             grant: None,
             tx: None,
             failed: false,
-            expired: false,
+            expired: None,
         }
     }
 
@@ -281,7 +285,38 @@ impl Connection {
 
     pub fn expire(&mut self) {
         self.tx = None;
-        self.expired = true;
+        self.expired = Some(Timeout);
+    }
+
+    pub fn projected(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.generation.is_some())
+    }
+
+    pub fn projected_operation(&self, req: &Result<Request>) -> bool {
+        self.grant.as_ref().is_some_and(|g| g.scope.is_some())
+            && matches!(
+                req,
+                Ok(Request::Run(..)
+                    | Request::Begin(_)
+                    | Request::Fetch(..)
+                    | Request::Finish(true))
+            )
+    }
+
+    pub fn withdraw(&mut self) {
+        // Retain only the terminal reason. A dormant driver may wait a long
+        // time before issuing its next PULL or DISCARD.
+        self.tx = None;
+        self.expired = Some(Revoked);
+    }
+
+    pub fn revoked_reply(&mut self) -> Reply {
+        self.withdraw();
+        Reply {
+            bytes: Revoked.frame(),
+            close: true,
+            generation: None,
+        }
     }
 
     pub fn prepare(&self, raw: &[u8]) -> (Result<Request>, Limit) {
@@ -379,13 +414,13 @@ impl Connection {
         if matches!(request, Ok(Reset)) {
             self.tx = None;
             self.failed = false;
-            self.expired = false;
+            self.expired = None;
             return success(json!({}));
         }
         // Never let a pipelined RESET skip LOGOFF and carry credentials
         // into the next user's part of a pooled connection.
         if matches!(request, Ok(Logoff)) {
-            if self.tx.is_some() || self.failed || self.expired {
+            if self.tx.is_some() || self.failed || self.expired.is_some() {
                 return Err(Protocol);
             }
             self.grant = None;
@@ -396,8 +431,8 @@ impl Connection {
             self.failed = true;
             return Ok(pack::frame(0x7e, None, pack::MAX_RESPONSE)?);
         }
-        if self.expired {
-            return Err(Timeout);
+        if let Some(reason) = self.expired {
+            return Err(reason);
         }
         limit.check()?;
         if let Some(tx) = &self.tx {

@@ -110,6 +110,7 @@ pub(super) async fn serve() -> Result<(), String> {
         policy,
         path: config.policy,
         generation: Arc::new(Mutex::new(0)),
+        published: tokio::sync::watch::channel(()).0,
     });
     let mut tasks = JoinSet::new();
     let slots = Arc::new(Semaphore::new(config.workers));
@@ -140,7 +141,8 @@ pub(super) async fn serve() -> Result<(), String> {
                     && next.database == host.policy.database
                     && (!next.writable() || writable) {
                     host = Arc::new(Host { db:host.db.clone(),policy:next,
-                        path:host.path.clone(),generation:host.generation.clone() });
+                        path:host.path.clone(),generation:host.generation.clone(),
+                        published:host.published.clone() });
                     active=true;
                 }
             }

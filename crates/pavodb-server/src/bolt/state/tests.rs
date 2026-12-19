@@ -33,6 +33,7 @@ impl Test {
             policy,
             path,
             generation: Arc::new(Mutex::new(0)),
+            published: tokio::sync::watch::channel(()).0,
         }))
     }
     fn count(&self) -> Value {
@@ -154,6 +155,39 @@ fn stale_cursors_never_survive_scope_changes_or_reuse() {
     assert_eq!(send(&mut writer, old).bytes, Invalid.frame());
     ok(&mut writer, Request::Reset);
     assert!(send(&mut writer, Request::Quit).bytes.is_empty());
+}
+
+#[test]
+fn publication_wakes_scoped_readers_and_withdrawal_drops_buffered_rows() {
+    let f = Test::new("publication-interrupt");
+    let mut changes = f.0.published.subscribe();
+    let mut reader = f.login("reader");
+    let mut writer = f.login("writer");
+    assert!(!writer.projected_operation(&Ok(run("RETURN 1"))));
+    assert!(reader.projected_operation(&Ok(run("RETURN 1"))));
+    assert!(!reader.projected_operation(&Ok(Request::Reset)));
+    ok(&mut reader, run("UNWIND [1,2,3] AS i RETURN i"));
+    assert!(reader.projected());
+    assert_eq!(ok(&mut reader, fetch(1)), [json!([1])]);
+    ok(&mut writer, Request::Begin(Params::new()));
+    ok(&mut writer, run("CREATE (:V {id:7})"));
+    ok(&mut writer, fetch(-1));
+    ok(&mut writer, Request::Finish(false));
+    assert!(!changes.has_changed().unwrap());
+    ok(&mut writer, run("CREATE (:V {id:8})"));
+    assert!(!changes.has_changed().unwrap());
+    ok(&mut writer, fetch(-1));
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    reader.withdraw();
+    assert!(reader.tx.is_none());
+    let stale = send(&mut reader, fetch(-1));
+    assert_eq!(stale.bytes, Revoked.frame());
+    assert!(stale.close);
+    let mut fresh = f.login("reader");
+    ok(&mut fresh, run("MATCH (v:V) RETURN v.id"));
+    assert_eq!(ok(&mut fresh, fetch(-1)), [json!([8])]);
+    assert!(!changes.has_changed().unwrap());
 }
 
 #[test]

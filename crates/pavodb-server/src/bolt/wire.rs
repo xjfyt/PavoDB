@@ -146,14 +146,21 @@ async fn process(
     mut reset: watch::Receiver<u64>,
 ) -> io::Result<()> {
     let mut state = Connection::new(host.clone(), id);
+    let mut published = host.published.subscribe();
     loop {
         let next = if let Some(until) = state.deadline() {
-            match timeout_at(until.into(), queue.recv()).await {
-                Ok(frame) => frame,
-                Err(_) => {
-                    state.expire();
+            tokio::select! {
+                _ = published.changed(), if state.projected() => {
+                    state.withdraw();
                     continue;
-                }
+                },
+                frame = timeout_at(until.into(), queue.recv()) => match frame {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        state.expire();
+                        continue;
+                    }
+                },
             }
         } else {
             queue.recv().await
@@ -165,6 +172,12 @@ async fn process(
         drop(raw);
         let deadline = limit.deadline;
         let interrupted = generation != *reset.borrow_and_update();
+        if !state.projected() {
+            // A fresh transaction observes the new catalog and snapshot.
+            published.borrow_and_update();
+        }
+        let projected = state.projected_operation(&request);
+        let mut revoked = false;
         let budget = limit.budget.clone();
         let mut cancel = Cancel(Some(budget.clone()));
         let worker = slot.clone();
@@ -177,17 +190,28 @@ async fn process(
             r=&mut task=>r,
             _=tokio::time::sleep_until(deadline.into())=>{budget.cancel();task.await},
             _=reset.changed()=>{budget.cancel();task.await},
+            _=published.changed(), if projected => {
+                revoked = true;
+                budget.cancel();
+                task.await
+            },
         };
-        let (next_state, reply) = done.map_err(io::Error::other)?;
+        let (next_state, mut reply) = done.map_err(io::Error::other)?;
         state = next_state;
         cancel.0 = None;
+        if revoked {
+            reply = state.revoked_reply();
+        }
         let until = Instant::now() + IO_TIMEOUT;
         let until = state.deadline().map_or(until, |d| d.min(until));
-        timeout_at(
-            until.into(),
-            write(stream, &reply.bytes, &host, reply.generation),
-        )
-        .await??;
+        // A blocked peer may stop reading in the middle of a frame. Never
+        // splice an interrupt response into those bytes or pin its writer.
+        tokio::select! {
+            biased;
+            result = timeout_at(until.into(), write(stream, &reply.bytes, &host, reply.generation)) => result??,
+            _ = reset.changed() => return Ok(()),
+            _ = published.changed(), if reply.generation.is_some() => return Ok(()),
+        }
         if reply.close {
             return Ok(());
         }
