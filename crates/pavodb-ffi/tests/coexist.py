@@ -11,12 +11,11 @@ import itertools
 import json
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 
-from smoke import ROOT, Reply, ID, SIZE, PTR, U32, check_native
+from smoke import ROOT, Reply, ID, SIZE, PTR, U32, check_native, library_path
 
 WHEELS = {"kuzu": "0.11.1", "ladybug": "0.21.2"}
 ENGINES = ("pavo", *WHEELS)
@@ -28,7 +27,27 @@ def require(condition, reason):
 
 
 def output(*cmd):
-    return subprocess.check_output(cmd, text=True, timeout=15)
+    # MSVC diagnostics, paths and headings may use the local code page.
+    # Only ASCII symbol names and the macOS install name are compared.
+    return subprocess.check_output(cmd, timeout=15).decode("ascii", errors="replace")
+
+
+def windows_exports(table):
+    # dumpbin /exports rows start with decimal ordinal, hex hint and hex RVA.
+    # Never filter by the desired prefix: bundled vendor exports must fail.
+    names = set()
+    for line in table.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].isdecimal():
+            continue
+        require("[NONAME]" not in fields, f"unnamed DLL export: {line}")
+        if len(fields) < 2 or not re.fullmatch(r"[0-9a-fA-F]+", fields[1]):
+            continue
+        require(len(fields) >= 4 and re.fullmatch(r"[0-9a-fA-F]{8}", fields[2]),
+                f"unexpected DLL export or forwarder: {line}")
+        require(fields[3] not in names, f"duplicate DLL export: {line}")
+        names.add(fields[3])
+    return names
 
 
 def audit(lib):
@@ -43,15 +62,18 @@ def audit(lib):
     elif sys.platform.startswith("linux"):
         table = output("nm", "-D", "--defined-only", lib)
         names = {row.split()[-1] for row in table.splitlines() if row.strip()}
+    elif sys.platform == "win32":
+        names = windows_exports(output("dumpbin.exe", "/NOLOGO", "/EXPORTS", lib))
     else:
-        raise SystemExit("export check requires macOS or Linux")
+        raise SystemExit(f"unsupported export check platform: {sys.platform}")
     require(names == api, f"missing exports: {api-names}, unowned exports: {names-api}")
     print(f"{len(api)} versioned exports, no extra definitions", flush=True)
 
 
 class Embedded:
     def __init__(self, path):
-        lib = c.CDLL(str(path), mode=c.RTLD_GLOBAL)
+        lib = (c.CDLL(str(path)) if sys.platform == "win32"
+               else c.CDLL(str(path), mode=c.RTLD_GLOBAL))
 
         def symbol(name, *args, result=Reply):
             f = getattr(lib, "pavodb_v1_" + name)
@@ -153,17 +175,15 @@ def main():
                         help="also require both third-party wheels to coexist")
     parser.add_argument("--order", nargs="+", choices=ENGINES, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    lib = args.directory.resolve() / ("libpavodb_ffi." + ext)
+    lib = library_path(args.directory.resolve(strict=True))
     if args.order:
         run_order(lib, args.order)
         return
     audit(lib)
     with tempfile.TemporaryDirectory() as temp:
         dest = Path(temp)
-        shutil.copy2(lib, dest / lib.name)
-        check_native(dest, dest)
-        print("C client linked against relocated library", flush=True)
+        check_native(lib.parent, dest)
+        print("C client ran with relocated library", flush=True)
         if args.wheels or args.triple:
             orders = [pair for wheel in WHEELS for pair in (("pavo", wheel), (wheel, "pavo"))]
             if args.triple:

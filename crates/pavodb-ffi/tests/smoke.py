@@ -4,6 +4,7 @@ import ctypes as c
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,18 +17,50 @@ class Reply(c.Structure):
     _fields_ = [("status", U32), ("reserved", U32), ("handle", ID)]
 
 
+def library_path(directory):
+    if sys.platform == "win32":
+        return directory / "pavodb_ffi.dll"
+    if sys.platform == "darwin":
+        return directory / "libpavodb_ffi.dylib"
+    if sys.platform.startswith("linux"):
+        return directory / "libpavodb_ffi.so"
+    raise SystemExit(f"unsupported native client platform: {sys.platform}")
+
+
+def compile_command(library, exe):
+    include = ROOT / "include"
+    source = ROOT / "tests/embed.c"
+    if sys.platform == "win32":
+        # Cargo's MSVC cdylib emits an import library alongside the DLL.
+        imports = library.with_name(library.name + ".lib")
+        return ["cl.exe", "/nologo", "/std:c11", "/utf-8", "/TC", "/W4", "/WX",
+                f"/I{include}", source, imports, f"/Fe{exe}"]
+    origin = "@loader_path" if sys.platform == "darwin" else "$ORIGIN"
+    return [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-I", include, source, "-L", library.parent, "-lpavodb_ffi",
+            f"-Wl,-rpath,{origin}", "-o", exe]
+
+
 def check_native(directory, tmp):
-    exe = tmp / "pavodb-embed"
-    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-I", ROOT / "include", ROOT / "tests/embed.c", "-L", directory,
-                    "-lpavodb_ffi", f"-Wl,-rpath,{directory}", "-o", exe], check=True)
-    result = subprocess.check_output([exe], timeout=30)
-    assert json.loads(result) == {"columns": ["n"], "rows": [[2**63 - 1]]}
+    library = library_path(directory)
+    exe = tmp / ("pavodb-embed.exe" if sys.platform == "win32" else "pavodb-embed")
+    if not library.is_file():
+        raise FileNotFoundError(library)
+    # Keep MSVC's object and linker byproducts outside the source tree. Link
+    # with the build directory first, then deploy just the runtime library.
+    subprocess.run(compile_command(library, exe), cwd=tmp, check=True, timeout=90)
+    shutil.copy2(library, tmp / library.name)
+    env = os.environ.copy()
+    for key in ("DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"):
+        env.pop(key, None)
+    result = subprocess.check_output([exe], cwd=tmp, env=env, timeout=30)
+    if json.loads(result) != {"columns": ["n"], "rows": [[2**63 - 1]]}:
+        raise AssertionError("unexpected C client result")
 
 
 def check_python(directory, tmp):
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    engine = c.CDLL(str(directory / ("libpavodb_ffi." + ext)))
+    assert c.sizeof(Reply) == 16 and Reply.handle.offset == 8
+    engine = c.CDLL(str(library_path(directory)))
 
     def fn(name, *args, out=Reply):
         f = getattr(engine, "pavodb_v1_" + name)
@@ -76,7 +109,7 @@ def check_python(directory, tmp):
     error(open_db(None, 1, 1), "ffi")
     error(open_db(None, 0, 42), "ffi")
     path = tmp / "离线.pavo"
-    encoded = os.fsencode(path)
+    encoded = str(path).encode("utf-8")
     error(open_db(encoded, len(encoded), 1), "storage")
     error(open_db(encoded, len(encoded), 4), "storage")
     assert not path.exists()
@@ -172,7 +205,7 @@ if __name__ == "__main__":
     cli.add_argument("directory", type=Path)
     args = cli.parse_args()
     directory = args.directory.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="pavodb-ffi-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="pavodb ffi-") as scratch:
         check_native(directory, Path(scratch))
         check_python(directory, Path(scratch))
     print("PavoDB C ABI v1: C11 and Python ctypes passed")

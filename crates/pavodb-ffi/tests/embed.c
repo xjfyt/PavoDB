@@ -1,8 +1,14 @@
+#ifdef NDEBUG
+#error "Assertions are required for the C ABI smoke test"
+#endif
 #include "pavodb.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+_Static_assert(sizeof(pavodb_v1_reply) == 16, "unexpected v1 reply layout");
+_Static_assert(offsetof(pavodb_v1_reply, handle) == 8, "unexpected v1 handle offset");
 
 static pavodb_v1_handle ok(pavodb_v1_reply r) {
     assert(r.status == PAVODB_V1_OK && r.reserved == 0);

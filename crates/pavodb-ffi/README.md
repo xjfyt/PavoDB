@@ -8,19 +8,31 @@
 
 在宿主进程内直接加载 PavoDB。此接口面向开发预览版，不承诺 Kuzu 或 Ladybug 的二进制接口和磁盘格式兼容。
 
-从仓库根目录构建。默认启用分析过程，按需追加 `--no-default-features` 可裁掉 `analytics`。macOS 输出 `libpavodb_ffi.dylib`，Linux 输出 `libpavodb_ffi.so`。验证脚本需要 Python 3 和 C11 编译器，使用独立临时目录。
+从仓库根目录构建。默认启用分析过程，按需追加 `--no-default-features` 可裁掉 `analytics`。macOS 输出 `libpavodb_ffi.dylib`，Linux 输出 `libpavodb_ffi.so`。Windows MSVC 输出 `pavodb_ffi.dll` 和链接时使用的 `pavodb_ffi.dll.lib`。验证使用独立临时目录。保持 Python 3.9+、C11 编译器和 Rust 动态库的目标架构一致。下面的路径假定使用原生目标和默认 Cargo 输出目录。切换到 Release 时构建追加 `--release`，并将两处 `target/debug` 替换为 `target/release`。
+
+macOS 需要 `cc`、`nm`、`otool`，Linux 需要 `cc` 和 GNU `nm`。可以通过 `CC` 指定编译器可执行文件。
 
 ```bash
 cargo build --locked -p pavodb-ffi
 python3 crates/pavodb-ffi/tests/smoke.py target/debug
 python3 crates/pavodb-ffi/tests/coexist.py target/debug
+python3 -m unittest discover -s crates/pavodb-ffi/tests
 ```
 
-C 客户端包含 `pavodb.h` 并链接 `-lpavodb_ffi`。动态绑定使用 C 调用约定，加载后先确认 `pavodb_v1_version() == 1`。下文省略符号前缀 `pavodb_v1_`。
+Windows 在匹配架构的 Visual Studio 开发者 PowerShell 内执行，需要支持 `/std:c11` 的 `cl.exe`、Windows SDK、`dumpbin.exe` 与 Rust MSVC 工具链。Linux 和 Windows 均待真机验收。此清单未覆盖 MinGW。
 
-macOS 安装名为 `@rpath/libpavodb_ffi.dylib`。宿主应指定实际分发位置，例如库和可执行文件同目录时使用 `-Wl,-rpath,@loader_path`。直接通过 ctypes 加载时传入库的绝对路径。升级旧二进制时请重新链接曾经写入构建路径的宿主。
+```powershell
+cargo build --locked -p pavodb-ffi
+python crates/pavodb-ffi/tests/smoke.py target/debug
+python crates/pavodb-ffi/tests/coexist.py target/debug
+python -m unittest discover -s crates/pavodb-ffi/tests
+```
 
-[共存检查](tests/coexist.py)使用 `nm` 对照头文件导出清单，将库复制到临时目录并运行 C 客户端。macOS 还检查安装名。安装参考引擎后追加 `--wheels`，分别按两种顺序加载 PavoDB 和一个参考引擎并交错读写。`--triple` 是额外诊断，先检查两个参考引擎能否单独共存。当前 macOS 固定版本在此步出现类型注册冲突。迁移工具应隔离参考进程，不能共享数据文件。详见[兼容边界](../../docs/07-inspired/projects/ladybug.md)。
+C 客户端包含 `pavodb.h`。macOS 和 Linux 链接 `-lpavodb_ffi`。Windows 链接导入库 `pavodb_ffi.dll.lib`，将配套 DLL 放到宿主可执行文件同一目录。动态绑定使用 C 调用约定，加载后先确认 `pavodb_v1_version() == 1`。下文省略符号前缀 `pavodb_v1_`。
+
+macOS 安装名为 `@rpath/libpavodb_ffi.dylib`。宿主应指定实际分发位置，例如库和可执行文件同目录时使用 `-Wl,-rpath,@loader_path`。Linux 下同目录分发可使用 `-Wl,-rpath,'$ORIGIN'`。直接通过 ctypes 加载时传入库的绝对路径。升级旧二进制时请重新链接曾经写入构建路径的宿主。
+
+[共存检查](tests/coexist.py)使用 `nm` 或 MSVC `dumpbin /EXPORTS` 对照头文件的 12 个函数，要求无缺失且无额外导出。编译后只把运行库复制到临时可执行文件旁，运行 C 客户端并核验 INT64 上限。[脚本单测](tests/test_native.py)使用模拟数据检查编译命令与导出解析，不代表相应平台的动态库已实机通过。macOS 还检查安装名。安装参考引擎后追加 `--wheels`，分别按两种顺序加载 PavoDB 和一个参考引擎并交错读写。`--triple` 是额外诊断，先检查两个参考引擎能否单独共存。当前 macOS 固定版本在此步出现类型注册冲突。迁移工具应隔离参考进程，不能共享数据文件。详见[兼容边界](../../docs/07-inspired/projects/ladybug.md)。
 
 ## 二、打开数据库与执行
 
