@@ -125,11 +125,22 @@ pub enum Expr {
     Property(String, String),
     Star,
     List(Vec<Expr>),
+    Map(Vec<(String, Expr)>),
+    Index(Box<Expr>, Box<Expr>),
+    Slice(Box<SliceExpr>),
     Call(String, Vec<Expr>),
     Binary(Box<Expr>, String, Box<Expr>),
     Unary(String, Box<Expr>),
     Case(Box<CaseExpr>),
     Quantified(Box<QuantifierExpr>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SliceExpr {
+    pub list: Expr,
+    /// An omitted bound differs from an explicit NULL.
+    pub start: Option<Expr>,
+    pub end: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

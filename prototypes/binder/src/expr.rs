@@ -164,6 +164,37 @@ impl Binder<'_> {
             Expr::Param(key) => Kind::value(self.parameter(key)?),
             Expr::Star => Err(invalid("* requires a projection or count(*)")),
             Expr::List(values) => Ok(self.list_item(scope, values)?.entity_list()),
+            Expr::Map(fields) => {
+                for (_, value) in fields {
+                    self.infer(scope, value, false)?;
+                }
+                Ok(Kind::Map)
+            }
+            Expr::Index(expr, key) => {
+                let input = self.infer(scope, expr, false)?;
+                let key = self.infer(scope, key, false)?;
+                match input {
+                    Kind::List(_) => {
+                        key.expect(&Kind::Int, "list index")?;
+                        Ok(input.element())
+                    }
+                    Kind::Map | Kind::Node(_) | Kind::Edge(_) => {
+                        key.expect(&Kind::String, "property key")?;
+                        Ok(Kind::Dynamic)
+                    }
+                    Kind::Null | Kind::Dynamic => Ok(Kind::Dynamic),
+                    _ => Err(invalid("expected a list, map or entity before index")),
+                }
+            }
+            Expr::Slice(slice) => {
+                let input = self.infer(scope, &slice.list, false)?;
+                input.expect(&Kind::List(None), "slice")?;
+                for bound in slice.start.iter().chain(&slice.end) {
+                    self.infer(scope, bound, false)?
+                        .expect(&Kind::Int, "slice bound")?;
+                }
+                Ok(input)
+            }
             Expr::Quantified(q) => {
                 let item = if let Expr::List(values) = &q.input {
                     self.list_item(scope, values)?

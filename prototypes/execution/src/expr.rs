@@ -64,6 +64,33 @@ fn equal(a: &Value, b: &Value, budget: &Budget) -> Result<Option<bool>> {
     if a.is_null() || b.is_null() {
         return Ok(None);
     }
+    if let (Value::Object(left), Value::Object(right)) = (a, b) {
+        if left.len() != right.len() {
+            return Ok(Some(false));
+        }
+        // Preserve exact record comparisons for objects containing reserved
+        // metadata. A nullable entity column cannot make n = n unknown.
+        if left
+            .keys()
+            .chain(right.keys())
+            .any(|key| key.starts_with('_'))
+        {
+            return Ok(Some(a == b));
+        }
+        let mut result = Some(true);
+        for (key, x) in left {
+            budget.tick(1)?;
+            let Some(y) = right.get(key) else {
+                return Ok(Some(false));
+            };
+            match equal(x, y, budget)? {
+                Some(false) => return Ok(Some(false)),
+                None => result = None,
+                Some(true) => {}
+            }
+        }
+        return Ok(result);
+    }
     let (Value::Array(left), Value::Array(right)) = (a, b) else {
         return Ok(Some(compare(a, b).is_eq()));
     };
@@ -194,6 +221,7 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
         }
     })
 }
+mod containers;
 mod scalars;
 
 pub fn eval(expr: &Expr, row: &Row, params: &Params) -> Result<Value> {
@@ -283,7 +311,11 @@ fn scoped<'a>(
         }
         Expr::Var(k) => return Ok(Cow::Borrowed(row.get(k).ok_or_else(invalid)?)),
         Expr::Property(var, key) => {
-            return Ok(Cow::Borrowed(&row.get(var).ok_or_else(invalid)?[key]));
+            let value = row.get(var).ok_or_else(invalid)?;
+            if !value.is_null() && !value.is_object() {
+                return Err(invalid());
+            }
+            return Ok(Cow::Borrowed(&value[key]));
         }
         Expr::List(x) => {
             budget.tick(x.len())?;
@@ -294,6 +326,25 @@ fn scoped<'a>(
                     .collect::<Result<_>>()?,
             )
         }
+        Expr::Map(fields) => {
+            let mut out = Props::new();
+            for (key, expr) in fields {
+                budget.tick(1)?;
+                let value = scoped(expr, row, params, budget)?;
+                budget.charge(64 + key.len() + super::value_cost(&value))?;
+                if out.insert(key.clone(), value.into_owned()).is_some() {
+                    return Err(Error::new("bind", "duplicate map key"));
+                }
+            }
+            Value::Object(out)
+        }
+        Expr::Index(expr, key) => {
+            budget.tick(1)?;
+            let input = scoped(expr, row, params, budget)?;
+            let key = scoped(key, row, params, budget)?;
+            return containers::index(input, &key);
+        }
+        Expr::Slice(slice) => containers::slice(slice, row, params, budget)?,
         Expr::Quantified(q) => quantified(q, row, params, budget)?,
         Expr::Star => return Err(invalid()),
         Expr::Unary(op, e) => {

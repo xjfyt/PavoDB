@@ -1,4 +1,6 @@
-use super::{CaseExpr, Expr, Kind, Parser, Quantifier, QuantifierExpr, Result, Value, syntax};
+use super::{
+    CaseExpr, Expr, Kind, Parser, Quantifier, QuantifierExpr, Result, SliceExpr, Value, syntax,
+};
 
 fn operator(s: &str) -> Option<(u8, &'static str)> {
     const OPS: &[(u8, &str)] = &[
@@ -36,6 +38,37 @@ impl Parser<'_> {
         self.binary(1, 0)
     }
 
+    fn count_operator(&mut self) -> Result<()> {
+        self.operators += 1;
+        if self.operators > 64 {
+            return Err(self.err("too many expression operators"));
+        }
+        Ok(())
+    }
+
+    fn index(&mut self, list: Expr, depth: u8) -> Result<Expr> {
+        let start = if self.raw() == ".." {
+            None
+        } else {
+            let index = self.binary(1, depth)?;
+            if self.take("]") {
+                return Ok(Expr::Index(Box::new(list), Box::new(index)));
+            }
+            Some(index)
+        };
+        self.expect("..")?;
+        let end = if self.raw() == "]" {
+            if start.is_none() {
+                return Err(self.err("a slice needs at least one bound"));
+            }
+            None
+        } else {
+            Some(self.binary(1, depth)?)
+        };
+        self.expect("]")?;
+        Ok(Expr::Slice(Box::new(SliceExpr { list, start, end })))
+    }
+
     // Depth limits recursive descent. The operator limit also covers left-deep
     // trees produced by a long, flat chain such as 1 + 2 + 3 + ...
     fn binary(&mut self, min: u8, depth: u8) -> Result<Expr> {
@@ -43,14 +76,21 @@ impl Parser<'_> {
             return Err(self.err("expression nested too deeply"));
         }
         let mut left = self.atom(depth + 1)?;
+        while matches!(self.raw(), "[" | ".") {
+            self.count_operator()?;
+            if self.take("[") {
+                left = self.index(left, depth + 1)?;
+            } else {
+                self.expect(".")?;
+                let key = Expr::Literal(Value::String(self.ident()?));
+                left = Expr::Index(Box::new(left), Box::new(key));
+            }
+        }
         while let Some((power, op)) = operator(self.raw()) {
             if power < min {
                 break;
             }
-            self.operators += 1;
-            if self.operators > 64 {
-                return Err(self.err("too many expression operators"));
-            }
+            self.count_operator()?;
             self.pos += 1;
             if op == "IS" {
                 let op = if self.take("NOT") {
@@ -128,6 +168,22 @@ impl Parser<'_> {
         }
         if self.take("[") {
             return Ok(Expr::List(self.arguments("]", depth)?));
+        }
+        if self.take("{") {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut fields = Vec::new();
+            if !self.take("}") {
+                fields = self.comma(|p| {
+                    let key = p.ident()?;
+                    if !seen.insert(key.clone()) {
+                        return Err(p.err("duplicate map key"));
+                    }
+                    p.expect(":")?;
+                    Ok((key, p.binary(1, depth)?))
+                })?;
+                self.expect("}")?;
+            }
+            return Ok(Expr::Map(fields));
         }
         if self.take("NOT") {
             return Ok(Expr::Unary("NOT".into(), Box::new(self.binary(4, depth)?)));

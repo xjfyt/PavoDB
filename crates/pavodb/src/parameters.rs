@@ -7,7 +7,18 @@ fn missing(expr: &Expr, params: &Params) -> bool {
     match expr {
         Expr::Param(name) => !params.contains_key(name),
         Expr::List(items) | Expr::Call(_, items) => items.iter().any(|item| missing(item, params)),
-        Expr::Binary(left, _, right) => missing(left, params) || missing(right, params),
+        Expr::Map(fields) => fields.iter().any(|(_, value)| missing(value, params)),
+        Expr::Binary(left, _, right) | Expr::Index(left, right) => {
+            missing(left, params) || missing(right, params)
+        }
+        Expr::Slice(slice) => {
+            missing(&slice.list, params)
+                || slice
+                    .start
+                    .iter()
+                    .chain(&slice.end)
+                    .any(|bound| missing(bound, params))
+        }
         Expr::Unary(_, child) => missing(child, params),
         Expr::Quantified(q) => missing(&q.input, params) || missing(&q.predicate, params),
         Expr::Case(case) => {
