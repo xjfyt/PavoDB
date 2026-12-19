@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/pavodb"]
+members = ["crates/pavodb", "prototypes/contracts"]
+default-members = ["crates/pavodb"]
 resolver = "3"
 
 [workspace.package]
@@ -8,3 +9,6 @@ edition = "2024"
 rust-version = "1.98"
 repository = "https://github.com/xjfyt/PavoDB"
 publish = false
+
+[profile.dev]
+debug = 0

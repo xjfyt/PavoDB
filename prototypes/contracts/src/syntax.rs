@@ -1,0 +1,120 @@
+use super::Value;
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Schema {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub primary_key: Option<String>,
+    pub endpoints: Vec<(String, String)>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    pub name: String,
+    pub ty: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Statement {
+    CreateTable { schema: Schema, if_not_exists: bool },
+    Call { name: String, args: Vec<Expr> },
+    Query(Vec<Clause>),
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Clause {
+    Match {
+        optional: bool,
+        patterns: Vec<Pattern>,
+        filter: Option<Expr>,
+    },
+    Create(Vec<Pattern>),
+    Merge(Pattern),
+    Delete {
+        detach: bool,
+        vars: Vec<String>,
+    },
+    With(Projection),
+    Return(Projection),
+    Unwind {
+        expr: Expr,
+        var: String,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Projection {
+    pub items: Vec<(Expr, String)>,
+    pub distinct: bool,
+    pub order: Vec<(Expr, bool)>,
+    pub skip: Option<Expr>,
+    pub limit: Option<Expr>,
+    pub filter: Option<Expr>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pattern {
+    pub var: Option<String>,
+    pub start: NodePattern,
+    pub hops: Vec<(RelPattern, NodePattern)>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodePattern {
+    pub var: Option<String>,
+    pub label: Option<String>,
+    pub props: Vec<(String, Expr)>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RelPattern {
+    pub var: Option<String>,
+    pub label: Option<String>,
+    pub props: Vec<(String, Expr)>,
+    pub direction: Direction,
+    pub range: Option<Range>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
+pub enum Direction {
+    Out,
+    In,
+    Both,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Range {
+    pub min: usize,
+    pub max: Option<usize>,
+    pub mode: Mode,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Copy)]
+pub enum Mode {
+    Walk,
+    Trail,
+    Acyclic,
+    Shortest,
+    AllShortest,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Expr {
+    Literal(Value),
+    Param(String),
+    Var(String),
+    Property(String, String),
+    Star,
+    List(Vec<Expr>),
+    Call(String, Vec<Expr>),
+    Binary(Box<Expr>, String, Box<Expr>),
+    Unary(String, Box<Expr>),
+}
+impl Schema {
+    pub fn is_node(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+}
+impl Statement {
+    pub fn is_write(&self) -> bool {
+        match self {
+            Self::CreateTable { .. } => true,
+            Self::Call { .. } => false,
+            Self::Query(clauses) => clauses.iter().any(|c| {
+                matches!(
+                    c,
+                    Clause::Create(_) | Clause::Merge(_) | Clause::Delete { .. }
+                )
+            }),
+        }
+    }
+}
