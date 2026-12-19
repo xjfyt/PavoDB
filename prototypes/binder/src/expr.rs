@@ -307,6 +307,30 @@ impl Binder<'_> {
             );
         }
         use Kind::*;
+        #[cfg(feature = "temporal")]
+        if let Some(kind) = name
+            .strip_suffix(".truncate")
+            .and_then(TemporalKind::from_name)
+        {
+            let [unit, source, fields @ ..] = args else {
+                return Err(invalid(
+                    "expected truncation unit, temporal value and optional fields",
+                ));
+            };
+            self.infer(scope, unit, false)?.expect(&String, name)?;
+            if !matches!(
+                self.infer(scope, source, false)?,
+                Temporal(_) | Null | Dynamic
+            ) {
+                return Err(invalid("expected temporal value"));
+            }
+            match fields {
+                [] => {}
+                [fields] => self.infer(scope, fields, false)?.expect(&Map, name)?,
+                _ => return Err(invalid("too many truncation arguments")),
+            }
+            return Ok(Temporal(kind));
+        }
         let signature: Option<(&[Kind], Kind)> = match name {
             #[cfg(feature = "temporal")]
             "datetime.fromepoch" => Some((&[Int, Int], Temporal(TemporalKind::DateTime))),

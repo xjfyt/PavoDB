@@ -155,6 +155,13 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
         }
     }
     #[cfg(feature = "temporal")]
+    if let Some(kind) = name
+        .strip_suffix(".truncate")
+        .and_then(TemporalKind::from_name)
+    {
+        return super::temporal::truncate(kind, &args, budget);
+    }
+    #[cfg(feature = "temporal")]
     if matches!(name, "datetime.fromepoch" | "datetime.fromepochmillis") {
         return super::temporal::epoch(&args, budget);
     }

@@ -46,7 +46,13 @@ RETURN datetime({date:day,time:clock,timezone:'Asia/Shanghai'});
 
 `datetime.fromEpoch(seconds,nanoseconds)` 和 `datetime.fromEpochMillis(milliseconds)` 使用 UTC，纳秒参数限定 0 至 999999999。负时间戳读取秒或毫秒时向下取整。例如 1970 年前一纳秒的两个字段都为 -1。
 
-## 四、JSON 传输
+## 四、按单位截断
+
+五种类型都接受 `类型.truncate(单位,时态值[,覆盖字段])`。日历截断支持 `millennium`、`century`、`decade`、`year`、`weekYear`、`quarter`、`month`、`week`、`day`，时刻支持 `day`、`hour`、`minute`、`second`、`millisecond`、`microsecond`。按当地时间截断到单位起点，周从周一开始，周历年从第一周周一开始。
+
+可追加字段覆盖结果。时区覆盖保留截断后的当地时间，区域偏移按新日期重算。毫秒和微秒截断后保留高位，较小单位从零开始。例如 `localtime.truncate('microsecond',localtime('12:13:14.123456789'),{nanosecond:2})` 得到 `12:13:14.123456002`。
+
+## 五、JSON 传输
 
 输出保留类型和规范 ISO 文本。未指定区域名时不从宿主补充。秒及小数为零时只显示时分，亚秒去除结尾零，零偏移显示 `Z`。
 

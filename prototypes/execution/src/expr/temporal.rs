@@ -2,6 +2,9 @@
 //! separate. Nothing here consults the machine clock or the system timezone.
 mod fields;
 mod iso;
+mod truncate;
+
+pub(super) use truncate::apply as truncate;
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, ISOWeekDate, Time, Weekday, date, time};

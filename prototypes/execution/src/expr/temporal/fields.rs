@@ -130,8 +130,8 @@ impl<'a> Fields<'a> {
         ))
     }
 
-    fn fraction(&self, base: i32) -> Result<i32> {
-        let mut available = 1_000_000_000;
+    fn fraction(&self, base: i32, precision: i32) -> Result<i32> {
+        let mut available = precision;
         let mut value = 0;
         for (key, unit) in [
             ("millisecond", 1_000_000),
@@ -147,14 +147,14 @@ impl<'a> Fields<'a> {
                 available = unit;
             }
         }
-        Ok(if available == 1_000_000_000 {
+        Ok(if available == precision {
             base
         } else {
-            value
+            base / precision * precision + value
         })
     }
 
-    fn clock(&self, base: Option<Time>, require_hour: bool) -> Result<Time> {
+    fn clock(&self, base: Option<Time>, require_hour: bool, precision: i32) -> Result<Time> {
         let subsecond =
             self.has("millisecond") || self.has("microsecond") || self.has("nanosecond");
         if base.is_none()
@@ -169,7 +169,7 @@ impl<'a> Fields<'a> {
             self.number("hour", clock.hour())?,
             self.number("minute", clock.minute())?,
             self.number("second", clock.second())?,
-            self.fraction(clock.subsec_nanosecond())?,
+            self.fraction(clock.subsec_nanosecond(), precision)?,
         ))
     }
 
@@ -223,10 +223,19 @@ pub(super) fn construct(kind: TemporalKind, input: &Value) -> Result<Moment> {
     {
         // The selected time has no calendar of its own. Anchor it on the date
         // chosen above when looking up the target's offset.
-        v.local = calendar.to_datetime(v.local.time());
+        if !just_time && calendar != v.local.date() {
+            v.local = calendar.to_datetime(v.local.time());
+            if v.zone.is_some() {
+                *v = Moment::resolve(v.kind, v.local, None, v.zone.clone())?;
+            }
+        }
         v.shift(zone)?;
     }
-    let local = calendar.to_datetime(f.clock(source.as_ref().map(|v| v.local.time()), just_time)?);
+    let local = calendar.to_datetime(f.clock(
+        source.as_ref().map(|v| v.local.time()),
+        just_time,
+        1_000_000_000,
+    )?);
     if !matches!(kind, TemporalKind::Time | TemporalKind::DateTime) {
         return Moment::resolve(kind, local, None, None);
     }
@@ -241,6 +250,41 @@ pub(super) fn construct(kind: TemporalKind, input: &Value) -> Result<Moment> {
         None | Some(Zone::Region(_)) => (inherited.map(|v| v.offset), None),
     };
     Moment::resolve(kind, local, offset, region)
+}
+
+pub(super) fn override_truncated(
+    base: Moment,
+    precision: i32,
+    input: Option<&Value>,
+) -> Result<Moment> {
+    let mut local = base.local;
+    let mut target = None;
+    if let Some(input) = input {
+        let fields = Fields::new(base.kind, input)?;
+        if fields.has("datetime") || fields.has("time") || fields.has("date") {
+            return Err(invalid());
+        }
+        let day = fields.calendar(Some(local.date()))?;
+        let clock = fields.clock(Some(local.time()), false, precision)?;
+        local = day.to_datetime(clock);
+        target = fields.timezone(base.kind)?;
+    }
+    // Truncation replaces the zone on the local components. It never shifts
+    // to another clock or inherits a summer offset on a winter date.
+    let (offset, zone) = match target {
+        Some(Zone::Fixed(offset)) => (Some(offset), None),
+        Some(Zone::Region(zone)) => (None, Some(zone)),
+        None if !base.zoned() => (None, None),
+        None => match base.zone {
+            None => (Some(base.offset), None),
+            Some(zone) => {
+                let instant = checked(base.offset.to_timestamp(local))?;
+                let valid = (zone.to_offset(instant) == base.offset).then_some(base.offset);
+                (valid, Some(zone))
+            }
+        },
+    };
+    Moment::resolve(base.kind, local, offset, zone)
 }
 
 impl Moment {

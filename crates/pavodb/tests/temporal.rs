@@ -122,6 +122,63 @@ mod enabled {
     }
 
     #[test]
+    fn selected_region_time_resolves_the_offset_on_the_selected_day() -> Result<()> {
+        assert_eq!(
+            run("WITH datetime('2024-01-12T12:00[Europe/Paris]') AS d
+                 RETURN toString(datetime({date:date('2024-07-01'),time:d,timezone:'Z'})),
+                        toString(time({time:d,timezone:'Z'}))")?,
+            json!([["2024-07-01T10:00Z", "11:00Z"]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn truncation_resets_smaller_fields_and_uses_local_zone_rules() -> Result<()> {
+        assert_eq!(
+            run(
+                "WITH datetime('2024-07-01T15:45:49.123456789[Europe/Paris]') AS d
+             RETURN toString(datetime.truncate('year',d)),
+                toString(time.truncate('hour',d,{timezone:'-01:00'})),
+                toString(localtime.truncate('millisecond',d,{nanosecond:2})),
+                toString(localdatetime.truncate('microsecond',d,{nanosecond:7})),
+                toString(date.truncate('weekYear',date('2021-01-01'))),
+                toString(date.truncate('week',date('2021-01-01'))),
+                toString(date.truncate('quarter',date('2021-11-21'),{day:3})),
+                date.truncate('year',null)"
+            )?,
+            json!([[
+                "2024-01-01T00:00+01:00[Europe/Paris]",
+                "15:00-01:00",
+                "15:45:49.123000002",
+                "2024-07-01T15:45:49.123456007",
+                "2019-12-30",
+                "2020-12-28",
+                "2021-10-03",
+                null
+            ]])
+        );
+        for expr in [
+            "date.truncate('hour',date('2020'))",
+            "time.truncate('quarter',time('11:00'))",
+            "localtime.truncate('microsecond',time('11:00'),{nanosecond:1000})",
+            "date.truncate('day',time('11:00'))",
+            "date.truncate('week',date('2020'),{time:time('11:00')})",
+        ] {
+            assert_eq!(run(&format!("RETURN {expr}")).unwrap_err().stage, "execute");
+        }
+        for expr in [
+            "date.truncate('day')",
+            "time.truncate(1,time('11:00'))",
+            "time.truncate('hour','11:00')",
+            "time.truncate('hour',time('11:00'),3)",
+            "time.truncate('hour',time('11:00'),{},{})",
+        ] {
+            assert_eq!(run(&format!("RETURN {expr}")).unwrap_err().stage, "bind");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unix_epoch_uses_floor_for_negative_fractional_instants() -> Result<()> {
         assert_eq!(
             run(
