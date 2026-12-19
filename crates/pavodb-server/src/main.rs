@@ -1,5 +1,7 @@
 //! Dedicated HTTP/1.1 server. No listener or async runtime is linked by the embedded crate.
 #![forbid(unsafe_code)]
+#[cfg(test)]
+mod bolt;
 mod config;
 mod request;
 mod transaction;

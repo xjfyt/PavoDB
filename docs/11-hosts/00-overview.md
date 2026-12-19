@@ -7,6 +7,7 @@
 ## 一、桌面与开发工具
 
 - Rust 库是默认入口。[会话](../10-developer-api/00-overview.md) 在宿主进程内执行，不监听网络。同步 API 可能阻塞，异步应用应交给合适的工作线程。
+- [Bolt 协议子集](02-bolt.md)单列协议、类型和权限范围，驱动验证按版本分别登记。
 - [C ABI](../../crates/pavodb-ffi/README.md) 适用于支持 C 调用约定的宿主。[独立 HTTP 服务](01-http.md)适用于共享一个数据库文件的多客户端，默认只读，需要单独启动。两者均可独立关闭默认分析特性。
 - `pavo [路径]` 默认内存库。管道输入保持每行一条语句和 JSON 输出。可用[文章图脚本](../../examples/knowledge.cypher)起步。
 - [MCP](../../tools/mcp/README.md) 用于本机 Agent 只读访问副本。服务不启动 HTTP。使用 [Python](../../tools/python/README.md)、[TypeScript](../../tools/typescript/README.md) 或 [RDF 工具](../../tools/rdf/README.md) 时，应显式选择可写工作库和只读副本。
