@@ -1,0 +1,19 @@
+[package]
+name = "pavodb-ffi"
+description = "Versioned C interface to the PavoDB embedded engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pavodb = { path = "../pavodb", default-features = false }
+serde_json = "1"
+
+[features]
+default = ["analytics"]
+analytics = ["pavodb/analytics"]

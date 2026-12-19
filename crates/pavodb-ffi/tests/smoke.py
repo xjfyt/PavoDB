@@ -1,0 +1,139 @@
+"""Load an already-built cdylib, exercise both native C and ctypes clients."""
+import argparse
+import ctypes as c
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ID, U32, SIZE, PTR = c.c_uint64, c.c_uint32, c.c_size_t, c.c_char_p
+
+
+class Reply(c.Structure):
+    _fields_ = [("status", U32), ("reserved", U32), ("handle", ID)]
+
+
+def check_native(directory, tmp):
+    exe = tmp / "pavodb-embed"
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I", ROOT / "include", ROOT / "tests/embed.c", "-L", directory,
+                    "-lpavodb_ffi", f"-Wl,-rpath,{directory}", "-o", exe], check=True)
+    result = subprocess.check_output([exe], timeout=30)
+    assert json.loads(result) == {"columns": ["n"], "rows": [[2**63 - 1]]}
+
+
+def check_python(directory, tmp):
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    engine = c.CDLL(str(directory / ("libpavodb_ffi." + ext)))
+
+    def fn(name, *args, out=Reply):
+        f = getattr(engine, "pavodb_v1_" + name)
+        f.argtypes, f.restype = list(args), out
+        return f
+
+    assert fn("version", out=U32)() == 1
+    open_db = fn("open", PTR, SIZE, U32)
+    session = fn("session", ID)
+    begin = fn("begin", ID, U32)
+    commit, rollback, cancel = [fn(name, ID) for name in ("commit", "rollback", "cancel")]
+    prepare = fn("prepare", ID, PTR, SIZE)
+    run = fn("run", ID, ID, PTR, SIZE)
+    execute = fn("query", ID, PTR, SIZE, PTR, SIZE)
+    release = fn("release", ID, out=U32)
+    copy = fn("copy_json", ID, c.c_void_p, SIZE, out=SIZE)
+
+    def drop(h):
+        assert release(h) == 0
+        assert release(h) == 1
+
+    def document(h):
+        n = copy(h, None, 0)
+        assert n > 1
+        buffer = c.create_string_buffer(n)
+        assert copy(h, buffer, n) == n and buffer.raw[-1] == 0
+        drop(h)
+        return json.loads(buffer.raw[:-1])
+
+    def ok(response):
+        assert response.reserved == 0
+        if response.status:
+            raise AssertionError(document(response.handle) if response.handle else "internal")
+        return response.handle
+
+    def error(reply, stage):
+        assert reply.status == 1 and reply.reserved == 0
+        body = document(reply.handle)
+        assert body["stage"] == stage and body["error"], body
+
+    def query(s, text, params=b""):
+        encoded = text.encode()
+        return execute(s, encoded, len(encoded), params, len(params))
+
+    error(open_db(None, 1, 1), "ffi")
+    error(open_db(None, 0, 42), "ffi")
+    path = tmp / "离线.pavo"
+    encoded = os.fsencode(path)
+    error(open_db(encoded, len(encoded), 1), "storage")
+    assert not path.exists()
+    db = ok(open_db(encoded, len(encoded), 2))
+    writer, reader = ok(session(db)), ok(session(db))
+    assert copy(db, None, 0) == 0
+    error(session(reader), "ffi")
+    drop(db)
+    error(session(db), "ffi")
+    error(execute(writer, b"\xff", 1, None, 0), "ffi")
+    ddl = "CREATE NODE TABLE V(id INT64 PRIMARY KEY, name STRING)"
+    error(query(writer, ddl), "transaction")
+    ok(begin(writer, 0))
+    document(ok(query(writer, ddl)))
+    ok(commit(writer))
+    create = b"CREATE (:V {id:$id,name:$name})"
+    plan = ok(prepare(writer, create, len(create)))
+    params = json.dumps({"id": 1, "name": "资料 ' $x"}, ensure_ascii=False).encode()
+    read = "MATCH (v:V) RETURN v.name AS name"
+    ok(begin(reader, 1))
+    ok(begin(writer, 0))
+    document(ok(run(writer, plan, params, len(params))))
+    ok(commit(writer))
+    assert not document(ok(query(reader, read)))["rows"]
+    ok(commit(reader))
+    assert document(ok(query(reader, read)))["rows"] == [["资料 ' $x"]]
+    ok(begin(writer, 0))
+    document(ok(query(writer, "MATCH (n:V) SET n.name='discard'")))
+    error(query(writer, read, b"[]"), "ffi")
+    error(commit(writer), "transaction")
+    ok(rollback(writer))
+    ok(cancel(writer))  # an idle cancellation cannot affect the next request
+    ok(begin(writer, 0))
+    error(run(writer, plan, params, len(params)), "constraint")
+    error(commit(writer), "transaction")
+    ok(rollback(writer))
+    ok(begin(writer, 0))
+    document(ok(query(writer, "MATCH (n:V) SET n.name='also discarded'")))
+    drop(writer)
+    drop(reader)
+    before = path.read_bytes()
+    db = ok(open_db(encoded, len(encoded), 1))
+    reader = ok(session(db))
+    error(begin(reader, 0), "transaction")
+    assert document(ok(query(reader, read)))["rows"] == [["资料 ' $x"]]
+    drop(reader)
+    drop(db)
+    drop(plan)
+    assert path.read_bytes() == before
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O to enable checks")
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("directory", type=Path)
+    args = cli.parse_args()
+    directory = args.directory.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="pavodb-ffi-") as scratch:
+        check_native(directory, Path(scratch))
+        check_python(directory, Path(scratch))
+    print("PavoDB C ABI v1: C11 and Python ctypes passed")

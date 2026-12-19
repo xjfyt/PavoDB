@@ -443,6 +443,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pavodb-ffi"
+version = "0.0.0"
+dependencies = [
+ "pavodb",
+ "serde_json",
+]
+
+[[package]]
 name = "pavodb-language"
 version = "0.0.0"
 dependencies = [
