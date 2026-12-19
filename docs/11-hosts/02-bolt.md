@@ -57,3 +57,4 @@ target/debug/pavodb-server bolt --create --database "$dir/demo.pavo" --policy "$
 - 任一写事务进入提交阶段时，主动取消受限用户的长读并释放其空闲快照、游标和缓冲结果。即使提交失败也保守地使旧快照失效。查询结果已部分发送时若遇撤权、`RESET` 或超时，服务可直接断开连接，避免在未完成的记录中插入新的响应。
 - `cargo test --locked -p pavodb-server` 覆盖状态机、值类型和专用库拒绝。运行 `python3 crates/pavodb-server/tests/bolt_smoke.py target/debug/pavodb-server` 做[真实消息回放](../../crates/pavodb-server/tests/bolt_smoke.py)。Windows 指定 `.exe` 并保留真实控制台。单独的[驱动验证](../../tools/conformance/BOLT.md)不计入原始消息测试。
 - `python3 crates/pavodb-server/tests/lifecycle.py target/debug/pavodb-server` 检查[长读期间的超时、重置、撤权和断连](../../crates/pavodb-server/tests/lifecycle.py)，含慢速客户端暂停接收后及时释放写者，以及 HTTP 单工作槽取消和回滚。
+- 默认构建安装 `neo4j==6.0.3` 后，运行 `python3 tools/acceptance/bolt_visibility.py --server target/debug/pavodb-server`。该[可见范围验收](../../tools/acceptance/bolt_visibility.py)使用官方驱动，把一次事务中收到的节点和关系另存为客户端 JSON，核对统计、度、检索与推理证据。变更仅对其他人可见的数据后，客户端导出与证据均须相同。缩小行、列、表和过程授权后重新查询，旧关系和旧证明须消失。客户端已保存的副本需由持有方另行管理，服务端撤权不能删除这些副本。
