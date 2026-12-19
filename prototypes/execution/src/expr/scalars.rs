@@ -1,0 +1,317 @@
+//! Bound scalar calls. Coalesce is lazy and stays in the expression evaluator.
+use super::{float, integer, invalid};
+use pavodb_contracts::*;
+
+fn too_large() -> Error {
+    Error::new("budget", "scalar result too large")
+}
+
+fn int(value: &Value) -> Result<i64> {
+    value.as_i64().ok_or_else(invalid)
+}
+fn index(value: &Value) -> Result<usize> {
+    usize::try_from(int(value)?).map_err(|_| invalid())
+}
+fn text(value: &Value) -> Result<&str> {
+    value.as_str().ok_or_else(invalid)
+}
+
+fn array(count: usize, budget: &Budget) -> Result<Vec<Value>> {
+    budget.tick(count)?;
+    budget.charge(
+        count
+            .checked_mul(size_of::<Value>())
+            .ok_or_else(too_large)?,
+    )?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| too_large())?;
+    Ok(out)
+}
+
+fn range(start: i64, stop: i64, step: i64, budget: &Budget) -> Result<Value> {
+    if step == 0 {
+        return Err(Error::new("execute", "range step cannot be zero"));
+    }
+    if (step > 0 && start > stop) || (step < 0 && start < stop) {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let hops = start.abs_diff(stop) / step.unsigned_abs();
+    let count = usize::try_from(hops)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(too_large)?;
+    let mut out = array(count, budget)?;
+    let mut next = start;
+    for j in 0..count {
+        if j.is_multiple_of(1024) {
+            budget.check()?;
+        }
+        if j != 0 {
+            next = next.checked_add(step).ok_or_else(invalid)?;
+        }
+        out.push(Value::from(next));
+    }
+    Ok(Value::Array(out))
+}
+
+fn split(s: &str, delimiter: &str, budget: &Budget) -> Result<Value> {
+    budget.charge(s.len())?;
+    let fields = if delimiter.is_empty() {
+        let mut fields = array(s.chars().count(), budget)?;
+        fields.extend(s.chars().map(|ch| Value::String(ch.to_string())));
+        fields
+    } else {
+        let mut fields = array(s.split(delimiter).count(), budget)?;
+        fields.extend(s.split(delimiter).map(Value::from));
+        fields
+    };
+    Ok(Value::Array(fields))
+}
+
+fn replace(s: &str, from: &str, to: &str, budget: &Budget) -> Result<Value> {
+    // UTF-8 boundaries, including both endpoints, count for an empty search term.
+    let n = s.matches(from).count();
+    let size = n
+        .checked_mul(to.len())
+        .and_then(|extra| (s.len() - n * from.len()).checked_add(extra))
+        .ok_or_else(too_large)?;
+    budget.tick(n)?;
+    budget.charge(size)?;
+    let mut out = String::new();
+    out.try_reserve_exact(size).map_err(|_| too_large())?;
+    let mut offset = 0;
+    for (i, _) in s.match_indices(from) {
+        out.push_str(&s[offset..i]);
+        out.push_str(to);
+        offset = i + from.len();
+    }
+    out.push_str(&s[offset..]);
+    Ok(Value::String(out))
+}
+
+fn convert(name: &str, v: &Value) -> Result<Value> {
+    match (name, v) {
+        ("tointeger", Value::String(s)) => Ok(json!(s.trim().parse::<i64>().ok())),
+        ("tointeger", Value::Bool(b)) => Ok(Value::from(i64::from(*b))),
+        ("tointeger", Value::Number(n)) if n.is_i64() => Ok(v.clone()),
+        ("tointeger", Value::Number(n)) if n.is_f64() => {
+            let f = n.as_f64().ok_or_else(invalid)?;
+            // i64::MAX rounds up to 2^63 as f64. Reject that exclusive bound.
+            Ok(if (i64::MIN as f64..-(i64::MIN as f64)).contains(&f) {
+                Value::from(f.trunc() as i64)
+            } else {
+                Value::Null
+            })
+        }
+        ("tofloat", Value::String(s)) => Ok(json!(
+            s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
+        )),
+        ("tofloat", Value::Number(n)) => float(n.as_f64().ok_or_else(invalid)?),
+        ("toboolean", Value::Bool(_)) => Ok(v.clone()),
+        ("toboolean", Value::Number(_)) => Ok(Value::from(int(v)? != 0)),
+        ("toboolean", Value::String(s)) => Ok(match s.trim() {
+            s if s.eq_ignore_ascii_case("true") => Value::Bool(true),
+            s if s.eq_ignore_ascii_case("false") => Value::Bool(false),
+            _ => Value::Null,
+        }),
+        _ => Err(invalid()),
+    }
+}
+
+fn numeric(name: &str, v: &Value) -> Result<Value> {
+    if name == "abs"
+        && let Some(i) = v.as_i64()
+    {
+        return integer(i.checked_abs());
+    }
+    let x = v.as_f64().ok_or_else(invalid)?;
+    float(match name {
+        "abs" => x.abs(),
+        "sign" => {
+            return Ok(Value::from(if x == 0.0 {
+                0
+            } else if x < 0.0 {
+                -1
+            } else {
+                1
+            }));
+        }
+        "floor" => x.floor(),
+        "ceil" => x.ceil(),
+        "sqrt" => x.sqrt(),
+        "round" if x.fract() == -0.5 => x.ceil(),
+        "round" => x.round(),
+        _ => return Err(invalid()),
+    })
+}
+
+pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<Value> {
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    for value in &args {
+        if let Value::String(s) = value {
+            budget.tick(s.len().div_ceil(64))?;
+        }
+    }
+    match (name, args.as_slice()) {
+        ("range", [a, b]) => return range(int(a)?, int(b)?, 1, budget),
+        ("range", [a, b, step]) => return range(int(a)?, int(b)?, int(step)?, budget),
+        ("replace", [x, y, z]) => return replace(text(x)?, text(y)?, text(z)?, budget),
+        ("split", [x, y]) => return split(text(x)?, text(y)?, budget),
+        ("string_split", [s, d]) => {
+            let delim = text(d)?;
+            if delim.is_empty() {
+                return Err(Error::new(
+                    "execute",
+                    "string_split requires a nonempty delimiter",
+                ));
+            }
+            let mut fields = split(text(s)?, delim, budget)?;
+            if let Value::Array(items) = &mut fields {
+                items.retain(|item| item != "");
+            }
+            return Ok(fields);
+        }
+        ("substr", [s, start, length]) => {
+            let s = text(s)?;
+            let (start, len) = (int(start)?, int(length)?);
+            if start <= 0 || len <= 0 {
+                return Ok(Value::String(String::new()));
+            }
+            budget.charge(s.len())?;
+            return Ok(Value::String(
+                s.chars()
+                    .skip(usize::try_from(start - 1).unwrap_or(usize::MAX))
+                    .take(usize::try_from(len).unwrap_or(usize::MAX))
+                    .collect(),
+            ));
+        }
+        ("list_extract", [v, pos]) => {
+            let items = v.as_array().ok_or_else(invalid)?;
+            let idx = int(pos)?;
+            let offset = if idx < 0 {
+                (items.len() as i128) + i128::from(idx)
+            } else {
+                i128::from(idx) - 1
+            };
+            let n = usize::try_from(offset).map_err(|_| invalid())?;
+            if n >= items.len() {
+                return Err(Error::new("execute", "list_extract index outside list"));
+            }
+            let Value::Array(mut owned) = args.swap_remove(0) else {
+                return Err(invalid());
+            };
+            return Ok(owned.swap_remove(n));
+        }
+        ("list_reverse", [v]) if v.is_array() => {
+            budget.tick(v.as_array().map_or(0, Vec::len))?;
+            let Value::Array(mut owned) = args.swap_remove(0) else {
+                return Err(invalid());
+            };
+            owned.reverse();
+            return Ok(Value::Array(owned));
+        }
+        ("round", [v, digits]) => {
+            let places = int(digits)?;
+            if !(-308..=308).contains(&places) {
+                return Err(invalid());
+            }
+            let x = v.as_f64().ok_or_else(invalid)?;
+            let scale = 10f64.powi(places as i32);
+            return float((x * scale).round() / scale);
+        }
+        ("substring", [x, y] | [x, y, _]) | ("left" | "right", [x, y]) => {
+            let s = text(x)?;
+            let at = index(y)?;
+            let (skip, take) = match name {
+                "left" => (0, at),
+                "right" => (s.chars().count().saturating_sub(at), at),
+                _ => (
+                    at,
+                    args.get(2).map(index).transpose()?.unwrap_or(usize::MAX),
+                ),
+            };
+            budget.charge(s.len())?;
+            return Ok(Value::String(s.chars().skip(skip).take(take).collect()));
+        }
+        (_, [_]) => {}
+        _ => return Err(invalid()),
+    }
+    let v = args.pop().ok_or_else(invalid)?;
+    let attr = |key: &str| v.get(key).cloned().ok_or_else(invalid);
+    Ok(match name {
+        "tointeger" | "tofloat" | "toboolean" => return convert(name, &v),
+        "abs" | "sign" | "floor" | "ceil" | "sqrt" | "round" => return numeric(name, &v),
+        "lower" | "tolower" | "upper" | "toupper" | "trim" | "ltrim" | "rtrim" | "reverse"
+            if v.is_string() =>
+        {
+            let s = text(&v)?;
+            budget.charge(s.len())?;
+            Value::String(match name {
+                "lower" | "tolower" => s.to_lowercase(),
+                "upper" | "toupper" => s.to_uppercase(),
+                "trim" => s.trim().to_owned(),
+                "ltrim" => s.trim_start().to_owned(),
+                "rtrim" => s.trim_end().to_owned(),
+                _ => s.chars().rev().collect(),
+            })
+        }
+        "head" | "last" | "tail" | "reverse" => {
+            let Value::Array(mut list) = v else {
+                return Err(invalid());
+            };
+            match name {
+                "head" => list.into_iter().next().unwrap_or(Value::Null),
+                "last" => list.pop().unwrap_or(Value::Null),
+                _ => {
+                    budget.tick(list.len())?;
+                    if name == "reverse" {
+                        list.reverse();
+                    } else if !list.is_empty() {
+                        list.remove(0);
+                    }
+                    Value::Array(list)
+                }
+            }
+        }
+        "isempty" => Value::Bool(match &v {
+            Value::String(s) => s.is_empty(),
+            Value::Array(list) => list.is_empty(),
+            Value::Object(map) => map.is_empty(),
+            _ => return Err(invalid()),
+        }),
+        "keys" => {
+            let Value::Object(map) = v else {
+                return Err(invalid());
+            };
+            let mut keys = array(map.len(), budget)?;
+            keys.extend(
+                map.into_iter()
+                    .filter(|(k, _)| !k.starts_with('_'))
+                    .map(|(k, _)| Value::String(k)),
+            );
+            Value::Array(keys)
+        }
+        "tostring" if v.is_string() => v,
+        "tostring" => Value::String(v.to_string()),
+        "size" | "length" => json!(match &v {
+            Value::String(x) => x.chars().count(),
+            Value::Array(x) => x.len(),
+            _ => v["_rels"].as_array().ok_or_else(invalid)?.len(),
+        }),
+        "nodes" => attr("_nodes")?,
+        "relationships" => attr("_rels")?,
+        "label" | "type" => attr("_label")?,
+        "labels" => json!([attr("_label")?]),
+        "id" => attr("_id")?,
+        "properties" => {
+            let Value::Object(mut obj) = v else {
+                return Err(invalid());
+            };
+            obj.retain(|k, _| !k.starts_with('_'));
+            Value::Object(obj)
+        }
+        _ => return Err(invalid()),
+    })
+}

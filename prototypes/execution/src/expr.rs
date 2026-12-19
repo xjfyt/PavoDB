@@ -128,36 +128,13 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
         }
     })
 }
-fn function(name: &str, v: Value) -> Result<Value> {
-    if v.is_null() {
-        return Ok(v);
-    }
-    let string = || v.as_str().ok_or_else(invalid);
-    let attr = |key: &str| v.get(key).cloned().ok_or_else(invalid);
-    Ok(match name {
-        "lower" => json!(string()?.to_lowercase()),
-        "upper" => json!(string()?.to_uppercase()),
-        "tostring" if v.is_string() => v,
-        "tostring" => json!(v.to_string()),
-        "size" | "length" => json!(match &v {
-            Value::String(x) => x.chars().count(),
-            Value::Array(x) => x.len(),
-            _ => v["_rels"].as_array().ok_or_else(invalid)?.len(),
-        }),
-        "nodes" => attr("_nodes")?,
-        "relationships" => attr("_rels")?,
-        "label" | "type" => attr("_label")?,
-        "labels" => json!([attr("_label")?]),
-        "id" => attr("_id")?,
-        "properties" => {
-            let mut obj = v.as_object().ok_or_else(invalid)?.clone();
-            obj.retain(|k, _| !k.starts_with('_'));
-            Value::Object(obj)
-        }
-        _ => return Err(invalid()),
-    })
-}
+mod scalars;
+
 pub fn eval(expr: &Expr, row: &Row, params: &Params) -> Result<Value> {
+    eval_with_budget(expr, row, params, &Budget::default())
+}
+
+pub fn eval_with_budget(expr: &Expr, row: &Row, params: &Params, budget: &Budget) -> Result<Value> {
     Ok(match expr {
         Expr::Literal(v) => v.clone(),
         Expr::Param(k) => params
@@ -168,12 +145,12 @@ pub fn eval(expr: &Expr, row: &Row, params: &Params) -> Result<Value> {
         Expr::Property(var, key) => row.get(var).ok_or_else(invalid)?[key].clone(),
         Expr::List(x) => Value::Array(
             x.iter()
-                .map(|e| eval(e, row, params))
+                .map(|e| eval_with_budget(e, row, params, budget))
                 .collect::<Result<_>>()?,
         ),
         Expr::Star => return Err(invalid()),
         Expr::Unary(op, e) => {
-            let v = eval(e, row, params)?;
+            let v = eval_with_budget(e, row, params, budget)?;
             match op.as_str() {
                 "IS NULL" => json!(v.is_null()),
                 "IS NOT NULL" => json!(!v.is_null()),
@@ -184,26 +161,43 @@ pub fn eval(expr: &Expr, row: &Row, params: &Params) -> Result<Value> {
                 _ => return Err(invalid()),
             }
         }
-        Expr::Binary(l, op, r) => binary(eval(l, row, params)?, op, eval(r, row, params)?)?,
+        Expr::Binary(l, op, r) => binary(
+            eval_with_budget(l, row, params, budget)?,
+            op,
+            eval_with_budget(r, row, params, budget)?,
+        )?,
         Expr::Call(name, args) if name.eq_ignore_ascii_case("coalesce") => {
             for arg in args {
-                let v = eval(arg, row, params)?;
+                let v = eval_with_budget(arg, row, params, budget)?;
                 if !v.is_null() {
                     return Ok(v);
                 }
             }
             Value::Null
         }
-        Expr::Call(name, args) => function(
-            &name.to_ascii_lowercase(),
-            eval(args.first().ok_or_else(invalid)?, row, params)?,
-        )?,
+        Expr::Call(name, args) => {
+            budget.tick(1)?;
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(eval_with_budget(arg, row, params, budget)?);
+            }
+            scalars::call(&name.to_ascii_lowercase(), values, budget)?
+        }
     })
 }
 pub fn props(items: &[(String, Expr)], row: &Row, params: &Params) -> Result<Props> {
+    props_with_budget(items, row, params, &Budget::default())
+}
+
+pub(super) fn props_with_budget(
+    items: &[(String, Expr)],
+    row: &Row,
+    params: &Params,
+    budget: &Budget,
+) -> Result<Props> {
     items
         .iter()
-        .map(|(k, e)| Ok((k.clone(), eval(e, row, params)?)))
+        .map(|(k, e)| Ok((k.clone(), eval_with_budget(e, row, params, budget)?)))
         .collect()
 }
 fn aggregate(e: &Expr) -> Option<(String, &Expr)> {
@@ -231,7 +225,7 @@ fn reduce(name: &str, arg: &Expr, rows: &[Row], params: &Params, budget: &Budget
     };
     for r in rows {
         budget.tick(1)?;
-        let v = eval(arg, r, params)?;
+        let v = eval_with_budget(arg, r, params, budget)?;
         if v.is_null() {
             continue;
         }
@@ -288,14 +282,14 @@ pub fn project(
             let v = if let Some((name, arg)) = aggregate(expr) {
                 reduce(&name, arg, group, params, budget)?
             } else {
-                eval(expr, &scope, params)?
+                eval_with_budget(expr, &scope, params, budget)?
             };
             budget.charge(super::value_cost(&v).saturating_add(32))?;
             vals.push(v);
         }
         scope.extend(columns.iter().cloned().zip(vals.iter().cloned()));
         if let Some(f) = &proj.filter
-            && boolean(&eval(f, &scope, params)?)? != Some(true)
+            && boolean(&eval_with_budget(f, &scope, params, budget)?)? != Some(true)
         {
             return Ok(());
         }
@@ -305,7 +299,7 @@ pub fn project(
         let order = proj
             .order
             .iter()
-            .map(|(e, _)| eval(e, &scope, params))
+            .map(|(e, _)| eval_with_budget(e, &scope, params, budget))
             .collect::<Result<Vec<_>>>()?;
         result.push((vals, order));
         Ok(())
@@ -323,7 +317,7 @@ pub fn project(
                 budget.tick(1)?;
                 let key = keys
                     .iter()
-                    .map(|(e, _)| eval(e, &row, params))
+                    .map(|(e, _)| eval_with_budget(e, &row, params, budget))
                     .collect::<Result<Vec<_>>>()?;
                 groups
                     .entry(Value::Array(key).to_string())
@@ -352,7 +346,7 @@ pub fn project(
     }
     let bound = |expr: &Option<Expr>, default| -> Result<usize> {
         if let Some(e) = expr {
-            eval(e, &Row::new(), params)?
+            eval_with_budget(e, &Row::new(), params, budget)?
                 .as_u64()
                 .and_then(|x| usize::try_from(x).ok())
                 .ok_or_else(invalid)

@@ -27,7 +27,7 @@ impl Context<'_> {
                     continue; // OPTIONAL MATCH with no result
                 }
                 let id = identity(target)?;
-                let replacement = expr::eval(value, row, self.params)?;
+                let replacement = expr::eval_with_budget(value, row, self.params, self.budget)?;
                 self.budget.charge(value_cost(&replacement))?;
                 graph.update(id, property, replacement)?;
             }

@@ -19,7 +19,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn value(value: &Value) -> Result<Self> {
+    pub(super) fn value(value: &Value) -> Result<Self> {
         Ok(match value {
             Value::Null => Self::Null,
             Value::Bool(_) => Self::Bool,
@@ -164,6 +164,29 @@ impl Binder<'_> {
             }
             return Ok(Kind::Dynamic);
         }
+        use Kind::*;
+        let signature: Option<(&[Kind], Kind)> = match name {
+            "substring" if args.len() == 3 => Some((&[String, Int, Int], String)),
+            "left" | "right" | "substring" => Some((&[String, Int], String)),
+            "split" | "string_split" => Some((&[String, String], List)),
+            "substr" => Some((&[String, Int, Int], String)),
+            "list_extract" => Some((&[List, Int], Dynamic)),
+            "list_reverse" => Some((&[List], List)),
+            "round" if args.len() == 2 => Some((&[Double, Int], Double)),
+            "replace" => Some((&[String, String, String], String)),
+            "range" if args.len() == 3 => Some((&[Int, Int, Int], List)),
+            "range" => Some((&[Int, Int], List)),
+            _ => None,
+        };
+        if let Some((inputs, output)) = signature {
+            if inputs.len() != args.len() {
+                return Err(invalid(format!("incorrect argument count for {name}")));
+            }
+            for (arg, expected) in args.iter().zip(inputs) {
+                self.infer(scope, arg, false)?.expect(expected, name)?;
+            }
+            return Ok(output);
+        }
         let [arg] = args else {
             return Err(invalid(format!("expected one argument for {name}")));
         };
@@ -187,7 +210,25 @@ impl Binder<'_> {
             "count" => Ok(Kind::Int),
             "collect" => Ok(Kind::List),
             "tostring" => Ok(Kind::String),
-            "lower" | "upper" => {
+            "tointeger" if matches!(ty, Int | Double | Bool | String | Null | Dynamic) => Ok(Int),
+            "tofloat" if matches!(ty, Int | Double | String | Null | Dynamic) => Ok(Double),
+            "toboolean" if matches!(ty, Bool | Int | String | Null | Dynamic) => Ok(Bool),
+            "abs" | "sign" | "sqrt" | "ceil" | "floor" | "round" => {
+                ty.expect(&Double, name)?;
+                Ok(match name {
+                    "abs" => ty,
+                    "sign" => Int,
+                    _ => Double,
+                })
+            }
+            "head" | "last" | "tail" => {
+                ty.expect(&List, name)?;
+                Ok(if name == "tail" { List } else { Dynamic })
+            }
+            "reverse" if matches!(ty, String | List | Null | Dynamic) => Ok(ty),
+            "isempty" if matches!(ty, String | List | Map | Null | Dynamic) => Ok(Bool),
+            "keys" if entity || ty == Map => Ok(List),
+            "lower" | "upper" | "tolower" | "toupper" | "trim" | "ltrim" | "rtrim" => {
                 ty.expect(&Kind::String, name)?;
                 Ok(Kind::String)
             }

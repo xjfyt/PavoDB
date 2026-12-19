@@ -137,7 +137,41 @@ fn property_updates_bind_all_branches_before_any_match() {
     ] {
         assert_eq!(check(&g, q).unwrap_err(), "bind", "{q}");
     }
-    for q in ["MATCH (n:V) SET n.id=2", "MATCH (n:V) REMOVE n.id"] {
+    for q in [
+        "MATCH (n:V) SET n.id=2",
+        "MATCH (n:V) REMOVE n.id",
+        "MATCH (v:V) SET v.id=keys(v)",
+    ] {
         assert_eq!(check(&g, q).unwrap_err(), "constraint", "{q}");
+    }
+}
+
+#[test]
+fn scalar_signatures_are_checked_without_rows() {
+    let g = catalog();
+    for q in [
+        "MATCH (v:V) RETURN keys(v), head(keys(v)), substring(v.name,1)",
+        "MATCH (v:V) WHERE isEmpty(trim(v.name)) SET v.name=toString(abs(v.id))",
+        "UNWIND range(1,4,2) AS n RETURN toFloat(n)",
+        "RETURN reverse(null), substring('abc',0,NULL), last([])",
+    ] {
+        assert_eq!(check(&g, q), Ok(()), "{q}");
+    }
+    for q in [
+        "MATCH (v:V) RETURN abs(v.name)",
+        "MATCH (v:V) RETURN substring(v.name,0,false)",
+        "MATCH (v:V) SET v.name=keys(v)",
+        "MATCH (v:V) SET v.name=split(v.name,',')",
+        "RETURN left('a')",
+        "RETURN range(0,1,2,3)",
+        "RETURN range(0,1.5)",
+        "RETURN replace('a','b',$missing)",
+        "RETURN keys([1])",
+        "RETURN head('abc')",
+        "RETURN toBoolean(1.5)",
+        "RETURN toInteger([])",
+        "RETURN split(collect('abc'),',')",
+    ] {
+        assert_eq!(check(&g, q).unwrap_err(), "bind", "{q}");
     }
 }

@@ -48,7 +48,7 @@ impl Context<'_> {
             for candidate in group {
                 self.budget.tick(1)?;
                 if let Some(predicate) = filter {
-                    match expr::eval(predicate, &candidate, self.params)? {
+                    match expr::eval_with_budget(predicate, &candidate, self.params, self.budget)? {
                         Value::Bool(true) => {}
                         Value::Bool(false) | Value::Null => continue,
                         _ => return Err(Error::new("execute", "WHERE expects a boolean")),
@@ -83,7 +83,7 @@ impl Context<'_> {
         output: &mut Vec<Row>,
     ) -> Result<()> {
         let start = &pattern.start;
-        let props = expr::props(&start.props, row, self.params)?;
+        let props = expr::props_with_budget(&start.props, row, self.params, self.budget)?;
         self.budget.tick(1)?;
         let mut visit = |node: &Value| -> Result<()> {
             self.budget.tick(1)?;
@@ -173,7 +173,7 @@ impl Context<'_> {
                 range.mode,
             ),
         };
-        let props = expr::props(&rel.props, &row, self.params)?;
+        let props = expr::props_with_budget(&rel.props, &row, self.params, self.budget)?;
         let base = prefix.edges.len();
         let shortest = matches!(mode, Mode::Shortest | Mode::AllShortest);
         let mut distances = BTreeMap::new();
@@ -254,7 +254,7 @@ impl Context<'_> {
                 return Ok(None);
             }
         }
-        let props = expr::props(&node.props, &matched, self.params)?;
+        let props = expr::props_with_budget(&node.props, &matched, self.params, self.budget)?;
         if !compatible(path.last(), &node.label, &props)
             || !bind(&mut matched, &node.var, path.last())
         {

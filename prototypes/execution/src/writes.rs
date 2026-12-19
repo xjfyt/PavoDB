@@ -54,7 +54,7 @@ impl Context<'_> {
                 .label
                 .as_deref()
                 .ok_or_else(|| Error::new("bind", "missing edge type"))?;
-            let props = expr::props(&rel.props, row, self.params)?;
+            let props = expr::props_with_budget(&rel.props, row, self.params, self.budget)?;
             let edge = graph.insert_edge(label, identity(from)?, identity(to)?, props)?;
             self.budget.charge(value_cost(&edge))?;
             if let Some(name) = &rel.var {
@@ -77,7 +77,7 @@ impl Context<'_> {
 
     fn create_node(&self, graph: &mut Graph, row: &mut Row, node: &NodePattern) -> Result<Value> {
         self.budget.tick(1)?;
-        let props = expr::props(&node.props, row, self.params)?;
+        let props = expr::props_with_budget(&node.props, row, self.params, self.budget)?;
         if let Some(value) = node.var.as_ref().and_then(|name| row.get(name)) {
             let id = identity(value)?;
             if graph.nodes.get(&id) != Some(value) || !compatible(value, &node.label, &props) {

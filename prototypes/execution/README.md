@@ -41,3 +41,25 @@ MATCH (p:Paper {id:1}) REMOVE p.title RETURN p.id, p.title;
 - 支持节点和关系的已声明非主键字段。`REMOVE p.title` 与 `SET p.title=NULL` 都保留列结构。未匹配的可选目标为 NULL 时跳过该项。
 - 按输入行顺序执行，每行按赋值书写顺序更新。前一项写入可被后一项读取。多行命中同一实体会逐行更新。子句结束后变量、直接别名与路径展示最终属性。先前投影出的标量、列表和映射保留投影时的值。
 - `MERGE` 命中完整模式时，对每条匹配执行 `ON MATCH SET`。未命中时创建模式并执行 `ON CREATE SET`。事务失败须回滚。请用 [更新用例](tests/updates.rs) 复核读写分类、主键约束、重复行和路径。
+
+## 四、标量函数与数据清洗
+
+以下语句分别返回两行整数 3、7 和一行列表 `[5,3,1]`。可在无表的内存图执行。
+
+```cypher
+UNWIND split(' 3,未知,7 ', ',') AS raw WITH toInteger(trim(raw)) AS id WHERE id IS NOT NULL RETURN id ORDER BY id;
+RETURN reverse(range(1,5,2)) AS ids;
+```
+
+| 类别 | 函数与约定 |
+|---|---|
+| 字符串 | `toLower`、`toUpper` 兼容本库的 `lower`、`upper`。另有 `trim`、`ltrim`、`rtrim`、`reverse`、`left(s,n)`、`right(s,n)`、`substring(s,start[,length])`。下标从零开始，按 Unicode 标量计数，超出末尾截断，负数报错 |
+| 拆分与替换 | `split(s,delimiter)` 保留空字段，空分隔符按 Unicode 标量拆分。`replace(s,from,to)` 替换所有不重叠匹配，空模式在每个字符边界插入 |
+| 列表 | `head`、`last` 在空列表返回 NULL，`tail` 去掉第一项，`reverse` 反转顺序。`range(start,stop[,step])` 包含可达终点，默认步长 1，反向需负数，方向不符返回空列表，零步长报错 |
+| 图与映射 | `keys` 返回字段名，省略以下划线开头的保留字段，保留可空列。`isEmpty` 判断字符串、列表或映射是否为空 |
+| 类型转换 | `toInteger` 接受十进制整数字符串、布尔和数值，浮点向零截断。`toFloat` 接受数值及有限浮点文本。`toBoolean` 接受布尔、整数和不区分大小写的 true/false 文本，整数以零为假。文本先去首尾空白，格式非法或超出范围返回 NULL |
+| 数值 | `abs`、`sign`、`sqrt`、`floor`、`ceil`、`round`。后三种取整返回浮点，`round` 的半值向正无穷取整。整数绝对值溢出和非有限运算报错 |
+
+面向原版查询的独立入口包括 `substr(s, start, length)`（从 1 开始，非正起点或长度取空串）、`string_split`（忽略空片段，拒绝空分隔符）、`list_extract(list, i)`（从 1 开始，负数从末尾倒数，零及越界报错）、`list_reverse` 和 `round(n, digits)`（小数位范围 −308 到 308，半值远离零，浮点中间结果溢出报错）。移植时注意 `substring` 仍从零开始，`split` 仍保留空片段。完整对照见[表达式探针](../../tools/conformance/expressions.py)。
+
+[函数执行](src/expr/scalars.rs) 沿用 NULL 传播，任意实参为 NULL 时返回 NULL。`coalesce` 仍只计算到首个非空值。动态类型不匹配在执行阶段报错。读写表达式、排序、聚合和分页共享语句预算。范围生成、拆分和替换在展开前检查估算空间，外层使用 `size` 或 `head` 仍会物化内部结果。独立调用表达式时可用 `eval_with_budget` 传入预算。`eval` 和 `props` 仍可直接调用，每次采用默认预算。回归入口见[标量测试](tests/scalars.rs)。

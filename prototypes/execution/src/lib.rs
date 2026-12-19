@@ -128,7 +128,7 @@ impl Context<'_> {
         let mut output = Vec::new();
         for row in rows {
             self.budget.tick(1)?;
-            match expr::eval(expr, &row, self.params)? {
+            match expr::eval_with_budget(expr, &row, self.params, self.budget)? {
                 Value::Null => {}
                 Value::Array(values) => {
                     for value in values {
