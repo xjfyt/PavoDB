@@ -36,20 +36,25 @@ fn invoke(args: &[&str], input: &str, success: bool) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A rejected open may close stdin before this thread gets scheduled.
+    // Always reap the child and check its actual exit code and diagnostic.
+    let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(
-        out.status.success(),
-        success,
+        out.status.code(),
+        Some(if success { 0 } else { 1 }),
         "{args:?}: {stdout}, {stderr}"
     );
+    if let Err(error) = sent {
+        assert!(
+            !success
+                && error.kind() == std::io::ErrorKind::BrokenPipe
+                && stderr.lines().any(|line| line.starts_with("pavo: ")),
+            "{args:?}: stdin: {error}, {stderr}"
+        );
+    }
     if success {
         stdout
     } else {
@@ -381,4 +386,22 @@ fn snapshot_growth_does_not_publish_unverifiable_backup() -> pavodb::Result<()> 
     assert_eq!(db.copy_to(&dest).unwrap_err().stage, "budget");
     assert!(!dest.exists());
     Ok(())
+}
+
+#[test]
+fn rejected_create_can_exit_before_consuming_the_input_pipe() {
+    let dir = Temp::new();
+    let db = dir.path("existing.pavo");
+    run(&[&db, "--create"], SETUP);
+    let before = fs::read(&db).unwrap();
+    // Larger than the usual OS pipe. Opening the file fails before the
+    // command can run, irrespective of whether the parent sent any bytes.
+    let input = format!("CREATE (:V {{id:2}})\n{}", " ".repeat(1 << 20));
+    let error = invoke(&[&db, "--create"], &input, false);
+    assert!(error.starts_with("pavo: "), "{error}");
+    assert_eq!(fs::read(&db).unwrap(), before);
+    assert_eq!(
+        run(&[&db, "--existing", "-c", QUERY], "")[0]["rows"],
+        json!([[1]])
+    );
 }

@@ -8,7 +8,7 @@
     "crates/pavodb-server/tests/bolt_smoke.py": "7004f30bab1b2bc480de439fb4a80c925ba134c1237fc9a5839775786dfc6ad9",
     "crates/pavodb-server/tests/smoke.py": "04a705f9b2bf3f3078c1050285dedb3a13b6e9d2b2f0307e82e0233a5832e6cf",
     "crates/pavodb/tests/bulk.rs": "f319e448496db275baddffc08d8f6e1b3262b73df813cf74fbb54d3f2f38beeb",
-    "crates/pavodb/tests/cli.rs": "fc05571c900a3e513294324c41dd44303f53262626b5ad9ee9ff1fe0ab6d021f",
+    "crates/pavodb/tests/cli.rs": "de6e89fc32f1afd0f17d815aeab07a6915fdea02c0f8f4e56c647869fffb891e",
     "crates/pavodb/tests/disk_batches.rs": "8443e08015e6f985354462be357ee52e0fb6bef1a5c3566ce9aeaa687411386e",
     "crates/pavodb/tests/disk_cli.rs": "4cb6b76996794c728687195e8b88ea79715205306f4dd90cb9f88b2790653310",
     "crates/pavodb/tests/disk_plans.rs": "e869fe7967b9ce5fbe569f0f276331fcd8d016524114c96302434aff13ea1a64",
