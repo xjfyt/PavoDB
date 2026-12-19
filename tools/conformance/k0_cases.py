@@ -20,6 +20,22 @@ SCALARS = [
 ]
 
 
+CONTAINERS = [
+    ("append-before-membership", "[1]+2 IN [3]+4", False),
+    ("concat-before-membership", "[1]+[2] IN [3]+[4]", False),
+    ("arithmetic-before-membership", "1+2*3 IN [7]=true", True),
+    ("parenthesized-membership", "[1]+(2 IN [3])+4", [1, False, 4]),
+    ("arithmetic-before-null", "1+null IS NULL", True),
+    ("concat-before-pattern", "'a'+'b' STARTS WITH 'ab'", True),
+    ("integer-decimal", "toInteger('1.7')", 1),
+    ("integer-sign", "toInteger('-2.9')", -2),
+    ("integer-exponent", "toInteger('-1.23e1')", -12),
+    ("integer-exact", "toInteger('9007199254740993.9')", 9007199254740993),
+    ("integer-mixed", "[x IN ['2','2.9','bad'] | toInteger(x)]", [2, 2, None]),
+    ("property-map", "properties({a:1,b:null})", {"a": 1, "b": None}),
+]
+
+
 SUBQUERIES = [
     ("exists-edge", "MATCH (a:PavoProbe) WHERE EXISTS { MATCH (a)-[:PAVO_LINK]->(b) "
                     "WHERE b.id=2 } RETURN a.id AS k", [[1]]),

@@ -9,6 +9,39 @@ fn clauses(text: &str) -> Vec<Clause> {
 }
 
 #[test]
+fn arithmetic_binds_before_list_string_and_null_predicates() {
+    let tree = |expr: &str| clauses(&format!("RETURN {expr} AS value"));
+    for (raw, explicit) in [
+        ("[1]+2 IN [3]+4", "([1]+2) IN ([3]+4)"),
+        ("1+2*3 IN [7]=true", "((1+(2*3)) IN [7])=true"),
+        (
+            "'a'+'bc' STARTS WITH 'a'+'b'",
+            "('a'+'bc') STARTS WITH ('a'+'b')",
+        ),
+        ("'a'+'b' ENDS WITH 'b'", "('a'+'b') ENDS WITH 'b'"),
+        ("'a'+'b' CONTAINS 'a'", "('a'+'b') CONTAINS 'a'"),
+        ("1+null IS NULL", "(1+null) IS NULL"),
+        ("NOT -x^2 IN ys AND z", "(NOT (((-x)^2) IN ys)) AND z"),
+        ("a=b IN c", "a=(b IN c)"),
+        ("x+y[0] IN z", "(x+(y[0])) IN z"),
+        ("2^3^2*4+5", "(((2^3)^2)*4)+5"),
+        ("NOT a=b OR c AND d", "(NOT (a=b)) OR (c AND d)"),
+    ] {
+        assert_eq!(tree(raw), tree(explicit), "{raw}");
+    }
+    assert_ne!(tree("[1]+2 IN [3]+4"), tree("[1]+(2 IN [3])+4"));
+    for (open, close) in [("[", "]"), ("{a:", "}")] {
+        let nested = format!("RETURN {}1{}", open.repeat(40), close.repeat(40));
+        assert!(
+            parse(&nested)
+                .unwrap_err()
+                .message
+                .contains("nested too deeply")
+        );
+    }
+}
+
+#[test]
 fn ddl_keeps_declaration_and_endpoint_order() {
     let Statement::CreateTable{schema,if_not_exists}=parse(
         "CrEaTe NODE TABLE IF NOT EXISTS V(id INTEGER, label STRING, active Bool, PRIMARY KEY(id));"

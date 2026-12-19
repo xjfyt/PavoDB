@@ -16,6 +16,55 @@ fn run(q: &str) -> Result<Value> {
 }
 
 #[test]
+fn container_predicates_and_map_properties_retain_their_types() -> Result<()> {
+    assert_eq!(
+        run("RETURN [1]+2 IN [3]+4,[1]+[2] IN [3]+[4],[1]+(2 IN [3])+4,
+            1+2 IN [3], 1+null IS NULL, 'a'+'b' STARTS WITH 'ab',
+            'a'+'b' ENDS WITH 'b', 'a'+'b' CONTAINS 'a'")?,
+        json!([[false, false, [1, false, 4], true, true, true, true, true]])
+    );
+    assert_eq!(
+        run("RETURN properties({a:[1,null],b:{k:2},_private:0}),properties(null)")?,
+        json!([[{"a":[1,null],"b":{"k":2}},null]])
+    );
+    assert_eq!(
+        run("WITH properties({_id:1}) AS a MATCH (a) RETURN a")
+            .unwrap_err()
+            .stage,
+        "bind"
+    );
+    Ok(())
+}
+
+#[test]
+fn decimal_text_truncates_toward_zero_without_double_rounding() -> Result<()> {
+    assert_eq!(
+        run("WITH [2,2.9,'1.7','-2.9','foo',' 5.0 ','.5','3.','+7.9',
+             '0002.5','-1.23e1','2E+3','12e-1','-1e-1000000','1e1000000'] AS xs
+             RETURN [n IN xs | toInteger(n)]")?,
+        json!([[[2, 2, 1, -2, null, 5, 0, 3, 7, 2, -12, 2000, 1, 0, null]]])
+    );
+    assert_eq!(
+        run(
+            "RETURN toInteger('9007199254740993.9'),toInteger('9223372036854775807.0'),
+             toInteger('-9.223372036854775808e18'),toInteger('9223372036854775807.1'),
+             toInteger('-9223372036854775808.01'),toInteger('9223372036854775808.0')"
+        )?,
+        json!([[9007199254740993_i64, i64::MAX, i64::MIN, null, null, null]])
+    );
+    for invalid in [
+        ".", "e2", "-.", "-1x", "1.1.1", "1.e", "1e1.1", "1.0e-", "1.2e2x", "3E3E3", "NaN", "Inf",
+        "1.甲",
+    ] {
+        assert_eq!(
+            run(&format!("RETURN toInteger('{invalid}')"))?,
+            json!([[null]])
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn limited_unwind_of_an_integer_range_charges_only_a_pure_prefix() -> Result<()> {
     assert_eq!(
         run("UNWIND range(1,1000001) AS n WITH n LIMIT 3000 RETURN sum(n)")?,

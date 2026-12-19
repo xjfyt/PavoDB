@@ -506,7 +506,7 @@ impl Binder<'_> {
             "id" if entity => Ok(Kind::Int),
             "label" | "type" if entity => Ok(Kind::String),
             "labels" if entity => Ok(Kind::List(None)),
-            "properties" if entity => Ok(Kind::Map),
+            "properties" if entity || ty == Map => Ok(Kind::Map),
             _ => Err(invalid(format!(
                 "unknown function or invalid argument for {name}"
             ))),

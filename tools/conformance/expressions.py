@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 
 from cases import op, sql
-from k0_cases import (AGGREGATES, CLOCKS, DIFFERENCES, DISTINCT, DURATION, NUMERIC, PATHS, RANGES,
-                      SUBQUERIES, TEMPORAL, list_probes, scalar_probes)
+from k0_cases import (AGGREGATES, CLOCKS, CONTAINERS, DIFFERENCES, DISTINCT, DURATION, NUMERIC,
+                      PATHS, RANGES, SUBQUERIES, TEMPORAL, list_probes, scalar_probes)
 from cypher import candidate_steps
 from run import BASE, PY, VERSIONS, fingerprint, replay
 
@@ -78,6 +78,7 @@ if __name__ == "__main__":
     cli.add_argument("--reference", choices=VERSIONS, required=True)
     cli.add_argument("--report", type=Path, required=True)
     suites = {"functions": PROBES, "conditional": CONDITIONAL, "language": scalar_probes(),
+              "containers": scalar_probes(CONTAINERS),
               "lists": list_probes(),
               "numeric": scalar_probes(NUMERIC),
               "ranges": RANGES,

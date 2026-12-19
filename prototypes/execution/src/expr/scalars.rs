@@ -139,9 +139,52 @@ fn replace(s: &str, from: &str, to: &str, budget: &Budget) -> Result<Value> {
     Ok(Value::String(out))
 }
 
+// Truncate base-10 text without an intermediate f64. This keeps every
+// integer bit near 2^53 and both asymmetric INT64 boundaries.
+fn decimal_integer(input: &str) -> Option<i64> {
+    let text = input.trim();
+    if !text.contains(['.', 'e', 'E']) {
+        return text.parse().ok();
+    }
+    let (sign, unsigned) = match text.as_bytes().first()? {
+        b'-' => (-1, &text[1..]),
+        b'+' => (1, &text[1..]),
+        _ => (1, text),
+    };
+    let (mantissa, power) = match unsigned.split_once(['e', 'E']) {
+        Some((value, exponent)) => (value, exponent.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut places = whole.len().saturating_add_signed(power as isize);
+    let mut value = 0i64;
+    for byte in whole.bytes().chain(fraction.bytes()) {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if places != 0 {
+            value = value
+                .checked_mul(10)?
+                .checked_add(sign * i64::from(byte - b'0'))?;
+            places -= 1;
+        } else if byte != b'0' && matches!(value, i64::MIN | i64::MAX) {
+            // The exact input lies outside the representable interval.
+            return None;
+        }
+    }
+    if value == 0 || places == 0 {
+        return Some(value);
+    }
+    // An exponent may be enormous. Never iterate or allocate by its value.
+    value.checked_mul(10i64.checked_pow(u32::try_from(places).ok()?)?)
+}
+
 fn convert(name: &str, v: &Value) -> Result<Value> {
     match (name, v) {
-        ("tointeger", Value::String(s)) => Ok(json!(s.trim().parse::<i64>().ok())),
+        ("tointeger", Value::String(s)) => Ok(json!(decimal_integer(s))),
         ("tointeger", Value::Bool(b)) => Ok(Value::from(i64::from(*b))),
         ("tointeger", Value::Number(n)) if n.is_i64() => Ok(v.clone()),
         ("tointeger", Value::Number(n)) if n.is_f64() => {

@@ -14,17 +14,19 @@ fn operator(s: &str) -> Option<(u8, &'static str)> {
         (5, ">"),
         (5, "<="),
         (5, ">="),
-        (6, "+"),
-        (6, "-"),
-        (7, "*"),
-        (7, "/"),
-        (7, "%"),
-        (8, "^"),
-        (9, "IS"),
-        (9, "IN"),
-        (9, "CONTAINS"),
-        (9, "STARTS"),
-        (9, "ENDS"),
+        // M23 StringListNullPredicateExpression takes arithmetic operands
+        // on both sides and binds more tightly than comparison.
+        (6, "IS"),
+        (6, "IN"),
+        (6, "CONTAINS"),
+        (6, "STARTS"),
+        (6, "ENDS"),
+        (7, "+"),
+        (7, "-"),
+        (8, "*"),
+        (8, "/"),
+        (8, "%"),
+        (9, "^"),
     ];
     if s == "!=" {
         return Some((5, "<>"));
@@ -268,7 +270,7 @@ impl Parser<'_> {
         }
         if signed {
             let op = if negative { "-" } else { "+" };
-            return Ok(Expr::Unary(op.into(), Box::new(self.binary(9, depth)?)));
+            return Ok(Expr::Unary(op.into(), Box::new(self.binary(10, depth)?)));
         }
         let name = self.ident()?;
         if self.take("{") {

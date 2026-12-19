@@ -83,8 +83,8 @@ RETURN reverse(range(1,5,2)) AS ids;
 | 字符串 | `toLower`、`toUpper` 兼容本库的 `lower`、`upper`。另有 `trim`、`ltrim`、`rtrim`、`reverse`、`left(s,n)`、`right(s,n)`、`substring(s,start[,length])`。下标从零开始，按 Unicode 标量计数，超出末尾截断，负数报错 |
 | 拆分与替换 | `split(s,delimiter)` 保留空字段，空分隔符按 Unicode 标量拆分。`replace(s,from,to)` 替换所有不重叠匹配，空模式在每个字符边界插入 |
 | 列表 | `head`、`last` 在空列表返回 NULL，`tail` 去掉第一项，`reverse` 反转顺序。`range(start,stop[,step])` 包含可达终点，默认步长 1，反向需负数，方向不符返回空列表，零步长报错 |
-| 图与映射 | `keys` 返回字段名，省略以下划线开头的保留字段，保留可空列。`isEmpty` 判断字符串、列表或映射是否为空 |
-| 类型转换 | `toInteger` 接受十进制整数字符串、布尔和数值，浮点向零截断。`toFloat` 接受数值及有限浮点文本。`toBoolean` 接受布尔、整数和不区分大小写的 true/false 文本，整数以零为假。文本先去首尾空白，格式非法或超出范围返回 NULL |
+| 图与映射 | `keys` 返回字段名，`properties` 返回节点、关系或映射的字段映射。两者省略以下划线开头的保留字段，保留可空列。`isEmpty` 判断字符串、列表或映射是否为空 |
+| 类型转换 | `toInteger` 接受十进制数字字符串、布尔和数值，向零截断小数。文本允许小数点和十进制指数，按位换算，避免先转浮点损失整数精度。`toFloat` 接受数值及有限浮点文本。`toBoolean` 接受布尔、整数和不区分大小写的 true/false 文本，整数以零为假。文本先去首尾空白，格式非法或超出范围返回 NULL |
 | 数值 | `abs`、`sign`、`sqrt`、`floor`、`ceil`、`round`。后三种取整返回浮点，`round` 的半值向正无穷取整。整数绝对值溢出和非有限运算报错 |
 
 面向原版查询的独立入口包括 `substr(s, start, length)`（从 1 开始，非正起点或长度取空串）、`string_split`（忽略空片段，拒绝空分隔符）、`list_extract(list, i)`（从 1 开始，负数从末尾倒数，零及越界报错）、`list_reverse` 和 `round(n, digits)`（小数位范围 −308 到 308，半值远离零，浮点中间结果溢出报错）。移植时注意 `substring` 仍从零开始，`split` 仍保留空片段。完整对照见[表达式探针](../../tools/conformance/expressions.py)。
