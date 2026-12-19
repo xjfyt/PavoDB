@@ -44,9 +44,33 @@ def request(addr, path, token, payload=None, expected=200, **headers):
         assert resp.status == expected, (resp.status, str(data)[:150])
         assert data["ok"] == (expected == 200)
         assert resp.getheader("Cache-Control") == "no-store"
+        if expected == 401:
+            assert resp.getheader("WWW-Authenticate") == "Bearer"
+        if expected == 405:
+            assert resp.getheader("Allow") == ("GET" if payload is not None else "POST")
         return data
     finally:
         conn.close()
+
+
+def check_framing(addr, token):
+    for header, value, status in [
+            ("Content-Length", str(2 * 1024 * 1024 + 1), 413),
+            ("Content-Type", "text/plain", 415),
+            ("Authorization", "Bearer " + token, 401)]:
+        conn = HTTPConnection(*addr, timeout=10)
+        try:
+            conn.putrequest("POST", "/v1/query")
+            conn.putheader("Authorization", "Bearer " + token)
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader(header, value)
+            # The server must reject the size from the headers alone.
+            conn.endheaders()
+            response = conn.getresponse()
+            assert response.status == status, response.status
+            assert not json.loads(response.read())["ok"]
+        finally:
+            conn.close()
 
 
 def check(binary, root):
@@ -75,6 +99,10 @@ def check(binary, root):
     ddl = {"query": "CREATE NODE TABLE V(id INT64 PRIMARY KEY)"}
     with listening([*rw, *port, "--create"]) as addr:
         request(addr, "/healthz", None)
+        request(addr, "/healthz", None, {}, 405)
+        request(addr, "/v1/status", read, {}, 405)
+        request(addr, query, read, expected=405)
+        check_framing(addr, read)
         request(addr, "/v1/status", None, expected=401)
         request(addr, query, "bad", count, 401)
         status = request(addr, "/v1/status", read)
@@ -85,6 +113,12 @@ def check(binary, root):
         request(addr, query, read, count, 415, **{"Content-Type": "text/plain"})
         request(addr, query, read, dict(count, extra=True), 400)
         request(addr, query, read, dict(count, params=[]), 400)
+        request(addr, query, read, dict(count, params=None), 400)
+        request(addr, query, read, ["RETURN 1", {}], 400)
+        request(addr, tx, write, [False, [ddl]], 400)
+        request(addr, tx, write, {"readOnly": False, "statements": [[ddl["query"], {}]]}, 400)
+        too_long = {"query": "x" * (1024 * 1024 + 1)}
+        assert request(addr, query, read, too_long, 413)["statementIndex"] == 0
         request(addr, tx, write, {"statements": []}, 400)
         request(addr, tx, write, {"statements": [count] * 129}, 400)
         request(addr, tx, read, {"readOnly": False, "statements": [ddl]}, 403)
@@ -97,15 +131,19 @@ def check(binary, root):
         plan = request(addr, "/v1/explain", read, count)
         assert plan["results"][0]["rows"][0][1] == "NodeCount"
         second = dict(insert, params={"id": 2})
-        request(addr, tx, write, {"readOnly": False, "statements": [second, insert]}, 409)
-        request(addr, tx, write, {"readOnly": False, "statements": [second, {"query": "!"}]}, 422)
+        for bad, status, stage in [(insert, 409, "constraint"), ({"query": "!"}, 422, "parse"),
+                                   (too_long, 413, "budget")]:
+            failure = request(addr, tx, write, {"readOnly": False, "statements": [second, bad]}, status)
+            assert failure["statementIndex"] == 1 and failure["stage"] == stage, failure
+            assert request(addr, query, read, count)["results"][0]["rows"] == [[1]]
         # Each result fits. Combined output must be rejected before commit.
         large = {"query": "RETURN $x AS x", "params": {"x": "x" * 200000}}
         request(addr, tx, write, {"readOnly": False, "statements": [second, large]}, 200)
         # Obtain expansion from a small input without exceeding the request cap.
         big = dict(large, query="UNWIND [1,2,3,4,5,6,7,8] AS i RETURN $x AS x")
         third = dict(insert, params={"id": 3})
-        request(addr, tx, write, {"readOnly": False, "statements": [third] + [big]*6}, 413)
+        failure = request(addr, tx, write, {"readOnly": False, "statements": [third] + [big]*6}, 413)
+        assert failure["statementIndex"] == 6 and failure["stage"] == "budget", failure
 
         def reader(_):
             assert request(addr, query, read, count)["results"][0]["rows"] == [[2]]

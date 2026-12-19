@@ -1,12 +1,13 @@
 //! Dedicated HTTP/1.1 server. No listener or async runtime is linked by the embedded crate.
 #![forbid(unsafe_code)]
 mod config;
+mod request;
 mod transaction;
 use config::Config;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Request, Response,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     header,
     service::service_fn,
 };
@@ -18,9 +19,13 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    time::{timeout, timeout_at},
+};
 
 type Reply = Response<Full<Bytes>>;
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -49,6 +54,55 @@ fn reject(status: u16, stage: &str, reason: &str) -> Reply {
             .into_bytes(),
     )
 }
+fn task_error(failure: transaction::Failure) -> Reply {
+    let e = failure.error;
+    let code = match e.stage.as_str() {
+        "forbidden" => 403,
+        "protocol" => 400,
+        "budget" => 413,
+        "cancelled" => 504,
+        "transaction" | "constraint" => 409,
+        "storage" => return reject(500, "storage", "storage error; verify write outcome"),
+        _ => 422,
+    };
+    let mut body = json!({"ok":false,"stage":e.stage,"error":e.message});
+    if let Some(index) = failure.statement_index {
+        body["statementIndex"] = json!(index);
+    }
+    reply(code, body.to_string().into_bytes())
+}
+
+fn wrong_method(allowed: &'static str) -> Reply {
+    let mut response = reject(405, "protocol", "method not allowed");
+    response
+        .headers_mut()
+        .insert(header::ALLOW, header::HeaderValue::from_static(allowed));
+    response
+}
+
+enum BodyError {
+    TooLarge,
+    Invalid,
+}
+
+async fn read_body(mut body: Incoming) -> Result<Vec<u8>, BodyError> {
+    if body.size_hint().lower() > MAX_BODY as u64 {
+        return Err(BodyError::TooLarge);
+    }
+    // Append per frame rather than retaining one buffer per chunk until EOF.
+    let mut data = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| BodyError::Invalid)?;
+        if let Ok(bytes) = frame.into_data() {
+            if bytes.len() > MAX_BODY - data.len() {
+                return Err(BodyError::TooLarge);
+            }
+            data.extend_from_slice(&bytes);
+        }
+    }
+    Ok(data)
+}
+
 struct Cancel(Budget);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -60,7 +114,10 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
     if req.uri().query().is_some() || req.headers().contains_key(header::ORIGIN) {
         return reject(403, "forbidden", "no URL parameters or browser origins");
     }
-    if req.method() == hyper::Method::GET && path == "/healthz" {
+    if path == "/healthz" {
+        if req.method() != hyper::Method::GET {
+            return wrong_method("GET");
+        }
         return reply(200, br#"{"ok":true}"#.to_vec());
     }
     let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
@@ -69,9 +126,17 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
         .filter(|_| headers.next().is_none())
         .and_then(|v| state.config.authorize(v.as_bytes()))
     else {
-        return reject(401, "unauthorized", "bearer token required");
+        let mut response = reject(401, "unauthorized", "bearer token required");
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+        return response;
     };
-    if req.method() == hyper::Method::GET && path == "/v1/status" {
+    if path == "/v1/status" {
+        if req.method() != hyper::Method::GET {
+            return wrong_method("GET");
+        }
         return reply(
             200,
             json!({"ok":true,"version":1,"writable":writer,
@@ -89,9 +154,10 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
         return reject(404, "protocol", "unknown endpoint");
     }
     if req.method() != hyper::Method::POST {
-        return reject(405, "protocol", "POST required");
+        return wrong_method("POST");
     }
     if req.headers().contains_key(header::CONTENT_ENCODING)
+        || req.headers().get_all(header::CONTENT_TYPE).iter().count() != 1
         || !req
             .headers()
             .get(header::CONTENT_TYPE)
@@ -104,22 +170,22 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
     let Ok(permit) = state.workers.clone().try_acquire_owned() else {
         return reject(503, "busy", "worker limit reached");
     };
-    let bytes = match timeout(
-        Duration::from_secs(5),
-        Limited::new(req.into_body(), MAX_BODY).collect(),
-    )
-    .await
-    {
+    let bytes = match timeout(Duration::from_secs(5), read_body(req.into_body())).await {
         Err(_) => return reject(408, "timeout", "body read timed out"),
-        Ok(Err(_)) => return reject(413, "protocol", "incomplete body or size exceeds 2 MiB"),
-        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(BodyError::TooLarge)) => {
+            return reject(413, "protocol", "request body exceeds 2 MiB");
+        }
+        Ok(Err(BodyError::Invalid)) => {
+            return reject(400, "protocol", "invalid or incomplete body");
+        }
+        Ok(Ok(bytes)) => bytes,
     };
-    let millis = state.config.millis;
+    let deadline = Instant::now() + Duration::from_millis(state.config.millis);
     let cancel = Cancel(Budget::default());
     let budget = cancel.0.clone();
     let mut task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let result = transaction::execute(&state.db, &path, &bytes, writer, &budget);
+        let result = transaction::execute(&state.db, &path, &bytes, writer, &budget, deadline);
         if result.is_err() {
             state.errors.fetch_add(1, Relaxed);
         } else {
@@ -129,7 +195,7 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
     });
     // Always resolve a commit already in progress. Returning a deadline error
     // here before the database has confirmed rollback could invite a duplicate write.
-    let result = match timeout(Duration::from_millis(millis), &mut task).await {
+    let result = match timeout_at(deadline.into(), &mut task).await {
         Ok(r) => r,
         Err(_) => {
             cancel.0.cancel();
@@ -139,18 +205,7 @@ async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
     match result {
         Ok(Ok(bytes)) => reply(200, bytes),
         Err(_) => reject(500, "internal", "worker failed; verify write outcome"),
-        Ok(Err(e)) => {
-            let code = match e.stage.as_str() {
-                "forbidden" => 403,
-                "protocol" => 400,
-                "budget" => 413,
-                "cancelled" => 504,
-                "transaction" | "constraint" => 409,
-                "storage" => return reject(500, "storage", "storage error; verify write outcome"),
-                _ => 422,
-            };
-            reject(code, &e.stage, &e.message)
-        }
+        Ok(Err(e)) => task_error(e),
     }
 }
 
