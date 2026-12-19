@@ -1,0 +1,8 @@
+[package]
+name = "pavodb"
+description = "PavoDB embedded graph database project (design stage)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
