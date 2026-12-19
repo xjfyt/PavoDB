@@ -1,0 +1,26 @@
+# M1 差分与验收工具
+
+> **维护提示** — 变更输入、对照版本或判定方式时更新
+> **最后验证** — 2026-12-19
+
+## 一、运行
+
+`cases.py` 固定 40 个编号和 10 个核心项。候选进程与原版进程各自从空白临时库执行相同的 25 组 JSONL 请求。对照仅用于合成数据，引用的版本以 [Kuzu](https://pypi.org/project/kuzu/0.11.1/) 和 [Ladybug](https://pypi.org/project/ladybug/0.21.2/) 为准。基础工具用 Python 3.9+ 标准库。参考驱动需要能安装对应平台二进制包的 Python，建议使用独立 Python 3.11 环境。
+
+```bash
+python3 tools/conformance/test_conformance.py
+python3 tools/conformance/run.py --runner target/debug/pavo-runner --direct-only
+python3.11 -m venv .local/oracle
+.local/oracle/bin/python -m pip install --only-binary=:all: kuzu==0.11.1 ladybug==0.21.2
+.local/oracle/bin/python tools/conformance/run.py --runner target/debug/pavo-runner --reference ladybug --storage-tests --report .local/b-ladybug.json
+.local/oracle/bin/python tools/conformance/run.py --runner target/debug/pavo-relate --reference kuzu --report .local/a-kuzu.json
+```
+
+可追加 `--cases C03 C13 C15` 局部复现。报告文件必须不存在。返回码 0 表示选中的用例通过，1 表示至少一项失败或未执行。每份报告保留全部 40 项，局部运行不能当作全量通过。未指定原版时只做独立预期断言，不能记为版本兼容。
+
+## 二、结果边界
+
+- C01–22、C25–27 检查操作成败、负例阶段、查询列名与列序以及 JSON 值。无序行按含重复的多重集比较。保留原始回复。DDL 描述文本不参与比较。负例后的读操作检查副作用。C25 只覆盖同一进程关闭后再次打开。
+- `reference.py kuzu` 与 `reference.py ladybug` 支持 JSONL 的 open、execute、fetch、begin、commit、rollback、cancel 和 close。按包版本及原生版本核验，标准错误保留诊断。错误阶段依据部分原版异常文本归类，未知异常保留为 execute。直接场景的结果分别对固定预期断言，原版若有差异，保留两份记录并阻止将该场景记为通过。
+- C23、C24 需显式指定 `--storage-tests`，调用当前工作区路线 B 的两项 Rust 测试，要求本地源码和候选二进制来自同次构建。C28–30 调用故障工具，C31–35 需要指定原版才能调用往返工具，迁移中断后未认证的编号保留 blocked。C36–40 调用 HTTP 只读宿主用例。缺失外部入口记为 not-run。
+- 当前 JSON 层可区分布尔、整数、浮点、字符串、空值和行重数。暂不验证原生数值位宽、复杂时态类型、所有错误分类、事务隔离级别或 openCypher 全集。报告可能包含本机错误路径，只存本地。
