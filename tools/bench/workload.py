@@ -18,7 +18,7 @@ from workload_report import SIZES, empty_counts, exact, signature, validate
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release"
 SUFFIX = ".exe" if os.name == "nt" else ""
-STAGES = ("prepare", "seed", "rebuild", "verify", "read", "reopen", "concurrent")
+STAGES = ("prepare", "seed", "rebuild", "verify", "read", "reopen", "concurrent", "point")
 ERRORS = (Failure, ValueError, OSError, KeyError, IndexError, TypeError)
 
 
@@ -94,9 +94,11 @@ def run_stage(args, name, item, root, expected):
             "pointP95AtMost2ms": readings["point"]["latencyNs"]["p95"] <= 2_000_000,
             "twoHopP95AtMost30ms": readings["twoHop"]["latencyNs"]["p95"] <= 30_000_000,
         }
-    if name == "verify" and args.external_limit_bytes:
+    if name in ("verify", "point") and args.external_limit_bytes:
+        result = payload["result"]
+        logical = (result["point"] if name == "point" else result)["logicalBytes"]
         item["logicalBytesExceedDeclaredLimit"] = (
-            payload["result"]["logicalBytes"] > args.external_limit_bytes)
+            logical > args.external_limit_bytes)
 
 
 def exercise(args, root, publish):

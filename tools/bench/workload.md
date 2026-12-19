@@ -84,3 +84,18 @@ python3 tools/bench/workload_writes.py --before a1.json a2.json --after b1.json 
 
 - `shortWrite.warmupNs[0]` 包含独占句柄首次落盘的完整索引审计。旧工作进程没有热身原始值时 `firstCommitNs` 为 NULL。后续 p50、p95、p99 和最大值仍只来自热身后的成功请求。跨轮统计给出各指标的中位数。
 - `processWriteBytesExcludingStdout` 从进程总写入量中扣除本次 JSON 输出的确切字节数，仍含每轮一次同源工作副本和开关库成本。`normalizedDeltaBytesPerCommit` 用前后两组中位写入量之差除以每轮提交总数，包含 5 次热身。负值表示候选进程写入字节更少。提交延迟另看时间样本，不能从字节差推断同步等待时间。
+
+## 五、独立测量按需点写
+
+显式指定 `--stage point` 测量[按需点写](../../prototypes/storage/TRANSACTIONS.md)的受限路径。沿用 `workload` 可执行文件和已核验的合成工作目录。该阶段独立统计，`all` 不会自动调用，原始常驻 `concurrent` 的失败、缺测和分母保持原样。以下示例复用第二节完成准备和核验的 `graph-big`，给驱动和工作进程各施加 512 MiB 限额。长尾工作集另加 `--distribution long-tail`。
+
+```bash
+python3 tools/bench/limit_worker.py 512 workload --workspace graph-big --scale large --stage point --samples 1000 --report point.json
+```
+
+先确认本机磁盘能容纳另一份工作副本和未回收的快照页。Linux 限制进程虚拟地址空间，Windows 限制进程提交量。报告核对限制器、进程峰值、`logicalBytesExceedDeclaredLimit` 与文件摘要，分开记录两端数值。
+
+- [点写工作进程](../../crates/pavodb/examples/workload/point.rs)在独占新建的 `.point` 副本上打开 `PointWriter`。它不建立常驻实体图。打开时流式核验全部记录与索引，结束后关闭、磁盘 Cypher 重开检查末次分数，再逐项核验索引。两次全量校验可能耗时较长，分别记录为 `writerOpenAndAuditMs` 和 `postIndexVerifyMs`，均包含对应句柄的打开成本。完整审计使用平台 `usize::MAX` 的累计计费预算，进程仍受外部限额约束。成功后删除副本，失败时可能残留，复验须隔离已有文件。
+- 两线程测量固定快照读和单字段同步提交，键取孤点主键 N，分数从 N+1,000,000 起每次加 1。双方各热身 5 次，正式各 1,000 次。读者固定原始版本并在第一次提交前创建扫描游标，最后一次提交后仍须取得原值。写者每次仅提交一条等长变更，每次另取新快照核对分数、身份和元数据。普通请求预算为 10,000 步及 4 MiB。短写计时覆盖 `set_i64` 自身，包括最后的同步提交和新版本发布，新快照核对单列在请求计时之外。
+- `writerCopyBytes` 是原始副本字节数。工作副本在写前、长读仍固定时及关闭后的长度分别为 `privateBytesBeforeWrites`、`privateBytesWhilePinned`、`privateBytesAfterClose`。这些值是各观测时点的文件长度。设备实际写入、峰值磁盘空间和进程 I/O 要另外计量。
+- 限制仅适用于有有效索引的 v2 文件上的单个等长整数更新。未验证批量变更、受约束目录、索引列修改、任意 Cypher 写或常驻会话在同一内存限额下可用。

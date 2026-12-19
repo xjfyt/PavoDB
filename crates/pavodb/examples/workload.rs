@@ -8,6 +8,8 @@ mod concurrent;
 mod data;
 #[path = "../../../tools/bench/workload_graph.rs"]
 mod graph;
+#[path = "workload/point.rs"]
+mod point;
 #[path = "workload/reads.rs"]
 mod reads;
 #[path = "workload/samples.rs"]
@@ -49,6 +51,7 @@ fn run() -> Result<Value> {
         "read" => reads::read(path, spec, samples)?,
         "reopen" => reads::reopen(path, spec, samples)?,
         "concurrent" => concurrent::run(path, spec, samples)?,
+        "point" => point::run(path, spec, samples)?,
         _ => return Err(failure("unknown stage")),
     };
     Ok(json!({
@@ -91,7 +94,7 @@ fn stages_check_both_results_and_identity_without_mutating_the_input() -> Result
     assert!(data::prepare(&path, spec).is_err());
     assert!(data::verify(&path, fixture("uniform")).is_err());
     assert_eq!(data::verify(&path, spec)?["hasIndexes"], true);
-    for worker in [reads::read, reads::reopen, concurrent::run] {
+    for worker in [reads::read, reads::reopen, concurrent::run, point::run] {
         let report = worker(&path, spec, 2)?;
         assert_eq!(report["failed"], 0, "{report}");
         for s in report["measurements"].as_object().unwrap().values() {
@@ -101,6 +104,11 @@ fn stages_check_both_results_and_identity_without_mutating_the_input() -> Result
     let existing = path.with_added_extension("writer");
     std::fs::write(&existing, b"unrelated").map_err(failure)?;
     assert!(concurrent::run(&path, spec, 1).is_err());
+    let point_copy = path.with_added_extension("point");
+    std::fs::write(&point_copy, b"unrelated").map_err(failure)?;
+    assert!(point::run(&path, spec, 1).is_err());
+    assert_eq!(std::fs::read(&point_copy).map_err(failure)?, b"unrelated");
+    std::fs::remove_file(point_copy).map_err(failure)?;
     assert_eq!(std::fs::read(&existing).map_err(failure)?, b"unrelated");
     assert_eq!(std::fs::read(&path).map_err(failure)?, bytes);
     std::fs::remove_file(existing).map_err(failure)?;

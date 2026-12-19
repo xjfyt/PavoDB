@@ -51,7 +51,7 @@ fn shortest(session: &mut Session, spec: Spec) -> Result<Value> {
 
 // Never update the caller's original file. The driver records these copy bytes
 // separately as well as in the total process I/O counters.
-fn copy(source: &Path, dest: &Path) -> Result<u64> {
+pub(super) fn copy(source: &Path, dest: &Path) -> Result<u64> {
     let mut input = File::open(source).map_err(failure)?;
     input.try_lock_shared().map_err(failure)?;
     let mut output = File::create_new(dest).map_err(failure)?;

@@ -1,5 +1,6 @@
 """Recompute the fixture signature, request denominators and nearest-rank quantiles."""
 import json
+import math
 
 from bench import require
 
@@ -9,6 +10,7 @@ REQUESTS = {
     "read": {"point", "missing", "hubPage", "twoHop", "expectedBudgetError",
              "expectedCancellation"},
     "concurrent": {"pinnedRead", "shortWrite"},
+    "point": {"pinnedRead", "shortWrite"},
 }
 FIRST_ROW = {"point", "twoHop", "hubPage", "pinnedRead"}
 
@@ -88,6 +90,31 @@ def check_counts(stage, result, samples):
     return counts
 
 
+def check_point(result, expected, samples, file_size):
+    details = result["point"]
+    key = expected["isolatedNode"]
+    base = key + 1_000_000
+    exact(result["writerCopyBytes"], file_size, "point writer private copy")
+    exact(details["api"], "PointWriter.set_i64", "point writer")
+    exact(details["durability"], "immediate", "point durability")
+    exact(details["pinnedCursorVerified"], True, "pinned cursor")
+    exact(details["indexesVerifiedAfterClose"], True, "point index audit")
+    exact(details["key"], key, "point key")
+    exact(details["initialScore"], base, "initial score")
+    if result["failed"] == 0:
+        exact(details["finalScore"], base + 5 + samples, "final score")
+    expected_row = {"_id": key, "_label": "V", "id": key, "score": base}
+    exact(details["recordBytes"], len(json.dumps(expected_row, separators=(",", ":"))),
+          "point record width")
+    for name in ("logicalBytes", "privateBytesBeforeWrites", "privateBytesWhilePinned",
+                 "privateBytesAfterClose"):
+        require(type(details[name]) is int and details[name] > 0, "invalid point file size")
+    require(details["logicalBytes"] <= file_size, "invalid logical bytes")
+    for ms in (details["writerOpenAndAuditMs"], details["postIndexVerifyMs"],
+               result["transactionWallMs"], result["cleanReopenAndCheckMs"]):
+        require(type(ms) in (int, float) and math.isfinite(ms) and ms >= 0, "invalid point timing")
+
+
 def validate(stage, payload, expected, samples, file_size):
     if stage == "rebuild":
         exact(payload, {"ok": True, "operation": "rebuild"}, "rebuild status")
@@ -117,6 +144,8 @@ def validate(stage, payload, expected, samples, file_size):
         exact(result["writerCopyBytes"], file_size, "private writer copy size")
         if expected["nodes"] == SIZES["small"]:
             require(result["smallShortest"]["targets"] > 0, "missing shortest path check")
+    elif stage == "point":
+        check_point(result, expected, samples, file_size)
     if stage in REQUESTS:
         return check_counts(stage, result, samples)
     return empty_counts(stage, samples)
