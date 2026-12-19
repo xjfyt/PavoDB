@@ -353,7 +353,6 @@ impl<'tx> Writer<'tx> {
             .map(|c| (&c.label, &c.field, c.counts.non_null, c.counts.distinct))
             .collect();
         let bytes = serde_json::to_vec(&fields).map_err(storage)?;
-        seal.insert(CONFIG, bytes.as_slice()).map_err(storage)?;
-        Ok(())
+        update_seal(seal, CONFIG, &bytes)
     }
 }

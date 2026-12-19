@@ -122,6 +122,32 @@ fn typed_postings_and_stats_follow_committed_updates_and_deletes() -> Result<()>
 }
 
 #[test]
+fn equal_length_updates_still_move_postings_and_change_distinct_counts() -> Result<()> {
+    let f = fixture()?;
+    set(&f, &[(LABEL, "amount")])?;
+    let before = RecordReader::open(&f.0)?.info();
+    for (id, value, distinct, wanted) in [
+        (5, 2, 4, vec![2]),
+        (6, 2, 3, vec![2, 3]),
+        (6, 3, 4, vec![3]),
+        (6, 4, 4, vec![3]),
+    ] {
+        let mut writer = Store::open_existing(&f.0)?.begin()?;
+        writer.graph().update(id, "amount", json!(value))?;
+        assert_eq!(writer.commit_with_stats()?.changed_records, 1);
+        let reader = RecordReader::open(&f.0)?;
+        assert_eq!(reader.info(), before);
+        assert_eq!(
+            reader.property_indexes().collect::<Vec<_>>(),
+            [(LABEL, "amount", 4, distinct)]
+        );
+        assert_eq!(keys(&reader, "amount", json!(value), 0)?, wanted);
+        reader.verify_indexes(&Budget::default())?;
+    }
+    Ok(())
+}
+
+#[test]
 fn rejected_definitions_updates_and_cancellation_leave_intact_postings() -> Result<()> {
     let f = fixture()?;
     set(&f, SPEC)?;

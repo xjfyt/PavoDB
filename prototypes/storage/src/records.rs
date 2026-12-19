@@ -245,7 +245,6 @@ pub(super) fn stage(
             return Err(inconsistent());
         }
         let mut indexes = index::Writer::begin(&tx, old, prior)?;
-        drop(raw);
         let mut catalog = tx.open_table(CATALOG).map_err(storage)?;
         changes(
             &old.tables,
@@ -317,7 +316,14 @@ pub(super) fn stage(
             + delta.stats.encoded_bytes as u64;
         options.check(total)?;
         let record = indexes.finish(after, signature(after, total))?;
-        meta.insert(KEY, record.as_slice()).map_err(storage)?;
+        // Compare exact bytes after all validation and index maintenance.
+        // Equal-size edits may leave the stamp unchanged, but an old
+        // unindexed writer's suffix must always change on a rebuild.
+        let changed = prior != Some(record.as_slice());
+        drop(raw);
+        if changed {
+            meta.insert(KEY, record.as_slice()).map_err(storage)?;
+        }
     }
     Ok((tx, delta.stats))
 }

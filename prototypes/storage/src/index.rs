@@ -39,6 +39,19 @@ pub(super) fn encode(stamp: [u64; 6]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// A redb insert of identical bytes still dirties a copy-on-write page.
+// Compare the complete encoded value, including any version suffix.
+fn update_seal(seal: &mut Table<'_, u8, &'static [u8]>, key: u8, value: &[u8]) -> Result<()> {
+    if seal
+        .get(key)
+        .map_err(storage)?
+        .is_none_or(|old| old.value() != value)
+    {
+        seal.insert(key, value).map_err(storage)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Tables {
     pub(super) primary: ReadOnlyTable<&'static [u8], u64>,
     pub(super) outgoing: ReadOnlyTable<(u64, u64), ()>,
@@ -283,7 +296,7 @@ impl<'tx> Writer<'tx> {
             props.seal(&mut self.seal, stamp[3])?;
             encoded.push(b' ');
         }
-        self.seal.insert(0, encoded.as_slice()).map_err(storage)?;
+        update_seal(&mut self.seal, 0, &encoded)?;
         Ok(encoded)
     }
 }
