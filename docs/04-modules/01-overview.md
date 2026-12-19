@@ -2,7 +2,7 @@
 
 > **对应代码** — `crates/pavodb`、`prototypes/`、`tools/`
 > **维护提示** — 增删模块或出现实际依赖边时同步更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、一次查询
 
@@ -15,6 +15,8 @@
 | [绑定](../../prototypes/binder/README.md) | 目录、类型、作用域、参数、通配列展开 |
 | [执行](../../prototypes/execution/README.md) | 主键查找、过滤、路径、变更、聚合与结果物化 |
 | [持久化](../../prototypes/storage/README.md) | 写者互斥、读快照、文件锁、同步发布、v2 容量校验与按需记录读取 |
+
+[磁盘只读查询](../../crates/pavodb/DISK_QUERY.md)复用解析器和绑定器，支持节点扫描、过滤、主键定位和受限定向单跳。记录读取器可使用[主键和双向邻接索引](../../prototypes/storage/INDEX.md)。普通会话保留完整图，[提交过程](../../prototypes/storage/TRANSACTIONS.md)在磁盘同步期间允许读取上一次已发布的快照。
 
 [逻辑计划](../10-developer-api/00-overview.md)沿用相同快照绑定，公开过滤扫描、右端定位、定长扩展、批量连边和分页等算子。[执行器](../../prototypes/execution/README.md)按语句形状选择融合扫描或通用路径。写者按受影响的身份集合校验小事务，目录变化和无法证明来源的批次回退全检。
 

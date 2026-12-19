@@ -1,0 +1,77 @@
+# v2 磁盘只读 Cypher 子集
+
+> **对应代码** — [Rust 入口](src/disk_query.rs) · [节点执行器](../../prototypes/execution/src/scan/stream.rs) · [回归](tests/disk_query.rs) · [命令行](../../docs/11-hosts/00-overview.md)
+> **维护提示** — 扩展磁盘算子时同步差分样本、可接受的语句形状和预算口径
+> **最后验证** — 2026-12-20
+
+## 一、打开和查询
+
+开发预览版 `pavodb::DiskQuery` 显式打开已关闭的 v2 文件。它持有只读句柄，复用同一快照的目录、绑定规则和记录校验。语句使用参数绑定，缺失参数报错。完成后释放句柄才能重新打开写者。
+
+```rust
+use pavodb::{Budget, Database, DiskQuery, Params, Result, json};
+use std::path::Path;
+
+fn inspect(path: &Path) -> Result<()> {
+    {
+        let mut session = Database::create_new(path)?.session();
+        session.execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY, title STRING)", Params::new())?;
+        session.execute("CREATE (:V {id:1, title:'星图'})", Params::new())?;
+    }
+    let reader = DiskQuery::open(path)?;
+    let page = reader.execute(
+        "MATCH (n:V) WHERE n.id = $key RETURN n.title AS title LIMIT 1",
+        Params::from_iter([("key".into(), json!(1))]),
+        &Budget::default(),
+    )?;
+    assert_eq!(page.rows[0][0], "星图");
+    Ok(())
+}
+```
+
+`DiskQuery::open_with_options(path, options)` 接受与 [RecordReader](../../prototypes/storage/README.md) 相同的 `StoreOptions`。路径不存在、写锁冲突、格式不符或超出文件逻辑容量均拒绝打开。目录和行数在打开时校验，实体在访问时逐条校验。需要验证全部行、主键唯一性和邻接时，请用 `Database::open_read_only_with_options` 完整打开。
+
+## 二、语句范围
+
+只接收一个常规 `MATCH`，用单节点或下节规定的有向一跳模式，可带标签、模式属性和可选 `WHERE`，后接一个 `RETURN`。直接使用与常规会话相同的解析器和绑定器。以下示例可在上一节的示例库执行。
+
+| 形状 | 示例 |
+|---|---|
+| 主键定位 | `MATCH (n:V {id:1}) RETURN n.id,n.title` |
+| 三值逻辑、字符串过滤、计数 | `MATCH (n:V) WHERE n.title IS NULL OR n.title STARTS WITH '星' RETURN count(n)` |
+| 非空计数 | `MATCH (n:V) RETURN count(n.title)` |
+| 全部节点计数 | `MATCH (n) RETURN count(*)` |
+| 直接投影、分页 | `MATCH (n:V) RETURN n AS item, n.id AS key SKIP 0 LIMIT 1` |
+| 有界排序 | `MATCH (n:V) RETURN n.id AS k ORDER BY n.title DESC,k LIMIT 5` |
+
+- 过滤支持属性与标量字面量、参数或属性之间的比较，空值判断、逻辑组合，以及显式标签下的布尔属性和字符串前缀、后缀、包含判断。主键模式属性和可安全提前求值的主键等式会使用记录读取器定位。浮点比较保留数值语义，不能用精确整数主键替代。缺失有效索引的旧快照按记录扫描。所有候选仍校验标签、模式属性和过滤条件。
+- 直接投影支持节点、属性、别名和绑定展开的通配符。无排序时按内部身份递增扫描，取得足够的匹配行后立即停止。有排序时必须提供 `LIMIT`，排序键仅支持直接属性或投影属性的别名。等值行保留输入顺序。筛选期间候选行数按 `SKIP + LIMIT` 的两倍限制，仍需检查全部候选。
+- 计数仅支持单个 `count(*)`、`count(n)` 或 `count(n.field)`，不带排序或分页。无匹配记录也返回一行零。
+- 写语句返回 `transaction`。已成功绑定但超出范围的查询返回 `unsupported`，包括多跳遍历、`OPTIONAL MATCH`、`WITH`、`DISTINCT`、其他聚合、任意算术投影和 `UNION`。不会自动切换成完整图加载。普通 `Database` 会话的执行方式不变。
+
+## 三、左端主键定位的有向一跳
+
+一跳查询先按左端节点的明确标签和主键定位，再按方向读取经校验的关系与邻居。左端模式只允许提供该主键，值须为字面量或参数。关系和右端模式可指定标签，也可用字面量或参数限定属性。以下例子假设关系表 `E` 具有 `FROM V TO V` 和 `w INT64` 定义。
+
+```cypher
+MATCH (a:V {id:$id})-[r:E {w:2}]->(b:V)
+WHERE b.title IS NOT NULL
+RETURN b.id AS id, b.title AS title ORDER BY id LIMIT 10
+```
+
+```cypher
+MATCH (a:V {id:$id})<-[:E]-(b:V) RETURN count(*)
+```
+
+- `WHERE` 和 `RETURN` 只接受上节支持的右端节点表达式，排序可以引用投影别名。不会将右端主键过滤转换成只返回一条邻居记录的查找。无排序时结果遵循关系内部身份顺序。平行边分别计数，有向自环在单个方向只贡献一行。
+- 拒绝无向关系、命名路径、变长、重复的起终点变量、左端无主键、动态模式属性及引用左端或关系变量的投影和过滤。旧文件缺少有效索引时，定位起点和读取关系可能都需扫描。
+
+## 四、资源约束
+
+`Budget` 在记录读取、谓词、分页和结果之间共享，默认 200 万步、128 MiB 累计字节。已读取的原始记录即使被跳过或过滤也计费，投影值、排序额外键与索引查找也会消耗预算。处理较大的文件可按负载使用 `Budget::new(2_000_000, 512 * 1024 * 1024)`。文件容量限制、查询预算、进程峰值内存三者独立。取消或预算耗尽会整体返回错误，可换新预算继续使用原句柄。
+
+输入按需解码，最终 `Output` 仍在内存中汇集。优先返回少量属性并限制页长。连续导出建议使用 `RecordReader::scan` 按内部身份续读，反复增大 `SKIP` 会重复扫描前缀。
+
+```bash
+cargo test --locked -p pavodb --test disk_query --test filtered_scans
+```

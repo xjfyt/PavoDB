@@ -151,7 +151,7 @@ fn bind(row: &mut Row, name: &Option<String>, value: &Value) -> bool {
 // Resolve equality against a constant or an already-bound value. None for
 // the primary key means id(variable), the internal snapshot identity. Always
 // evaluate the complete WHERE on joined rows after visiting candidates.
-fn seek_key<'a>(
+pub(super) fn seek_key<'a>(
     expr: &'a Expr,
     var: &str,
     pk: Option<&str>,

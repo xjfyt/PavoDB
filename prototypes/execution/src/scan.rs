@@ -4,7 +4,9 @@ use super::*;
 use expr::order;
 
 mod predicate;
+mod stream;
 use predicate::Predicate;
+pub use stream::read_match_stream;
 
 struct Plan<'a> {
     projection: &'a Projection,
@@ -32,7 +34,12 @@ enum Scan<'a> {
     Edges(&'a Pattern),
     Project(Option<&'a str>, Vec<(&'a str, bool)>),
 }
-fn select<'a>(clauses: &'a [Clause], context: Option<(&Graph, &'a Params)>) -> Option<Plan<'a>> {
+enum Source<'a> {
+    Snapshot(&'a Graph, &'a Params),
+    Stream(&'a Params),
+    Unknown,
+}
+fn select<'a>(clauses: &'a [Clause], source: Source<'a>) -> Option<Plan<'a>> {
     let [
         Clause::Match {
             patterns,
@@ -48,16 +55,28 @@ fn select<'a>(clauses: &'a [Clause], context: Option<(&Graph, &'a Params)>) -> O
         return None;
     };
     let start = &pat.start;
-    if pat.var.is_some() || !start.props.is_empty() || p.distinct || p.filter.is_some() {
+    if pat.var.is_some()
+        || (!start.props.is_empty() && !matches!(source, Source::Stream(_)))
+        || p.distinct
+        || p.filter.is_some()
+    {
         return None;
     }
     let predicate = if let Some(filter) = filter {
-        // Leave exact lookups with the traversal planner. IN and id() are
-        // also outside the supported predicate grammar, regardless of label.
-        let (graph, params) = context?;
-        if !pat.hops.is_empty() || start_operator(graph, start, Some(filter), params) != "Match" {
+        if !pat.hops.is_empty() {
             return None;
         }
+        // The in-memory planner delegates exact lookups to traversal.
+        // Streaming scans resolve primary keys against their own reader.
+        let params = match source {
+            Source::Snapshot(graph, params)
+                if start_operator(graph, start, Some(filter), params) == "Match" =>
+            {
+                params
+            }
+            Source::Stream(params) => params,
+            _ => return None,
+        };
         Some(Predicate::compile(filter, start, params)?)
     } else {
         None
@@ -149,7 +168,7 @@ fn select<'a>(clauses: &'a [Clause], context: Option<(&Graph, &'a Params)>) -> O
 /// Context-free recognizer. Filtered scans require checking for an
 /// alternative index access path on the actual bound snapshot.
 pub fn scan_operator(clauses: &[Clause]) -> Option<&'static str> {
-    Some(select(clauses, None)?.name())
+    Some(select(clauses, Source::Unknown)?.name())
 }
 
 pub fn scan_operator_with_context(
@@ -157,7 +176,7 @@ pub fn scan_operator_with_context(
     graph: &Graph,
     params: &Params,
 ) -> Option<&'static str> {
-    Some(select(clauses, Some((graph, params)))?.name())
+    Some(select(clauses, Source::Snapshot(graph, params))?.name())
 }
 
 fn has_label(entity: &Value, label: Option<&str>) -> bool {
@@ -220,6 +239,20 @@ fn edge_count(g: &Graph, pat: &Pattern, budget: &Budget) -> Result<usize> {
     Ok(count)
 }
 
+fn project_node(proj: &Projection, node: &Value, budget: &Budget) -> Result<Vec<Value>> {
+    let mut vals = Vec::with_capacity(proj.items.len());
+    for (expr, _) in &proj.items {
+        let v = if let Expr::Property(_, key) = expr {
+            &node[key]
+        } else {
+            node
+        };
+        budget.charge(value_cost(v).saturating_add(32))?;
+        vals.push(v.clone());
+    }
+    Ok(vals)
+}
+
 pub(super) fn execute(
     clauses: &[Clause],
     g: &Graph,
@@ -230,7 +263,7 @@ pub(super) fn execute(
         projection: proj,
         scan,
         predicate,
-    }) = select(clauses, Some((g, params)))
+    }) = select(clauses, Source::Snapshot(g, params))
     else {
         return Ok(None);
     };
@@ -261,17 +294,7 @@ pub(super) fn execute(
             let (skip, take) = order::bounds(proj, params, budget)?;
             let mut rows = Vec::new();
             let mut emit = |node: &Value| -> Result<()> {
-                let mut vals = Vec::with_capacity(proj.items.len());
-                for (expr, _) in &proj.items {
-                    let v = if let Expr::Property(_, key) = expr {
-                        &node[key]
-                    } else {
-                        node
-                    };
-                    budget.charge(value_cost(v).saturating_add(32))?;
-                    vals.push(v.clone());
-                }
-                rows.push(vals);
+                rows.push(project_node(proj, node, budget)?);
                 Ok(())
             };
             if keys.is_empty() {
@@ -301,10 +324,14 @@ pub(super) fn execute(
             return Ok(Some(Output { columns, rows }));
         }
     };
+    Ok(Some(count_output(count, columns, budget)?))
+}
+
+fn count_output(count: usize, columns: Vec<String>, budget: &Budget) -> Result<Output> {
     let v = json!(count);
     budget.charge(value_cost(&v) + 32)?;
-    Ok(Some(Output {
+    Ok(Output {
         columns,
         rows: vec![vec![v]],
-    }))
+    })
 }

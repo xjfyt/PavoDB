@@ -16,6 +16,8 @@ mod index;
 pub use index::SearchIndex;
 mod bulk;
 pub use bulk::{BulkEdge, BulkIds, BulkNode};
+mod disk_query;
+pub use disk_query::DiskQuery;
 mod explain;
 mod parameters;
 mod procedures;

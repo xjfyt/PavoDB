@@ -195,9 +195,18 @@ impl<'a> Window<'a> {
             (Some(offset), Some(len)) => offset.saturating_add(len),
             _ => usize::MAX,
         };
+        Self::with_capacity(proj, columns, skip.unwrap_or_default(), capacity)
+    }
+
+    pub(crate) fn with_capacity(
+        proj: &'a Projection,
+        columns: &[String],
+        skip: usize,
+        capacity: usize,
+    ) -> Self {
         Self {
             plan: SortPlan::new(&proj.order, columns),
-            skip: skip.unwrap_or_default(),
+            skip,
             capacity,
             accepted: 0,
             plain: Vec::new(),
@@ -216,6 +225,17 @@ impl<'a> Window<'a> {
         params: &Params,
         budget: &Budget,
     ) -> Result<()> {
+        self.push_with(values, budget, |expr| {
+            eval_with_budget(expr, scope, params, budget)
+        })
+    }
+
+    pub(crate) fn push_with(
+        &mut self,
+        values: Vec<Value>,
+        budget: &Budget,
+        key: impl Fn(&Expr) -> Result<Value>,
+    ) -> Result<()> {
         let ordinal = self.accepted;
         self.accepted += 1;
         if self.plan.keys.is_empty() {
@@ -227,7 +247,7 @@ impl<'a> Window<'a> {
 
         let mut extra = Vec::with_capacity(self.plan.expressions.len());
         for expr in &self.plan.expressions {
-            let v = eval_with_budget(expr, scope, params, budget)?;
+            let v = key(expr)?;
             budget.charge(super::super::value_cost(&v))?;
             extra.push(v);
         }
@@ -251,12 +271,21 @@ impl<'a> Window<'a> {
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         proj: &Projection,
         params: &Params,
         budget: &Budget,
     ) -> Result<Vec<Vec<Value>>> {
         let (skip, take) = bounds(proj, params, budget)?;
+        self.finish_page(skip, take, budget)
+    }
+
+    pub(crate) fn finish_page(
+        mut self,
+        skip: usize,
+        take: usize,
+        budget: &Budget,
+    ) -> Result<Vec<Vec<Value>>> {
         if self.plan.keys.is_empty() {
             // A known SKIP has already been applied to the unordered stream.
             if skip == self.skip && self.plain.len() <= take {
