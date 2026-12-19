@@ -1,6 +1,6 @@
 # A10 合成负载与进程恢复
 
-> **对应代码** — [基础负载与进程协议](bench.py) · [提交中断探针](commit_crash.py)
+> **对应代码** — [基础负载与进程协议](bench.py) · [内核对照](engine.py) · [提交中断探针](commit_crash.py)
 > **维护提示** — 同步维护 JSONL 协议、图生成、文件头与测量边界
 > **最后验证** — 2026-12-19
 
@@ -64,3 +64,24 @@ python3 tools/bench/commit_crash.py --runner target/debug/pavo-runner --nodes 20
 - `--nodes` 取 16–4096，`--rounds` 取 1–12。每轮最多 16 个延迟值，每个 0–1000 毫秒。单请求 `--timeout` 默认 15 秒，整套 `--budget` 默认 120 秒，进程清理另计。
 - `flushToKillRequestMs` 记录父进程从刷新请求到发起强制终止的实际间隔，含调度误差。无法据此证明引擎读到了请求、进入了特定提交步骤或模拟了断电。
 - `unconfirmed` 统计通过的未确认样本恢复成旧图或新图的次数。任一失败即 `fail`。若所有延迟样本都有确认，整套标为 `inconclusive`，可增加节点数并缩短延迟。两种情况都返回 1。全部通过且至少一次未收到完整确认才返回 0。
+
+## 五、内核版本对照
+
+以同一 Rust 工具链、相同特性各自构建 Release JSONL 运行器。从仓库根目录执行。使用归档目录隔离基线，不切换当前分支。`--baseline` 可省略，单独测候选时没有比值。
+
+```bash
+base=$(mktemp -d)
+git archive d30d406 | tar -x -C "$base"
+(cd "$base" && cargo build --release --locked -p pavodb-runner)
+cargo build --release --locked -p pavodb-runner -p pavodb -p pavodb-ffi -p pavodb-server
+python3 tools/bench/v2_roundtrip.py --baseline "$base/target/release/pavo-runner" \
+  --runner target/release/pavo-runner
+mkdir -p artifacts
+python3 tools/bench/engine.py --baseline "$base/target/release/pavo-runner" \
+  --runner target/release/pavo-runner --rounds 4 --samples 12 --report artifacts/engine.json
+```
+
+- [v2 跨构建验证](v2_roundtrip.py)在临时目录用基线建库，候选执行回滚与增删改，再让两个进程逐一只读重开，检查身份、重边、自环和文件摘要。仅适用于同为 PavoDB v2 的可信构建。
+- 默认 2000 点、10000 边、均匀随机种子 42，含自环、平行边及孤点。每轮交替先后顺序，每个进程使用独立临时目录。建表单独提交，装载通过每批 512 条的参数化 UNWIND 与 MATCH 创建关系，在同一写事务完成。`bulkLoad` 含提交，`bulkCommit` 只计该次提交。此项没有调用 Rust 直接导入接口。
+- 每种读查询预热一次。`--lookups` 控制点查、一跳、两跳采样，`--samples` 控制属性扫描、节点与边计数、双键 Top 20、单行属性更新采样。查询和更新计时包括 JSONL 传输和解码。`updateTxn` 从开始事务到写入并提交，`updateCommit` 单独计提交。`reopen` 含新进程启动与索引重建。
+- 校验完整边多重集、排序、按主键点查、邻接与两跳、变更后读及最终只读重开。两侧全部通过才给出 `baselineOverCandidateP50`，大于 1 表示此次候选中位时延更低。热计数可能复用首轮生成的快照直方图。结果包含二进制与合成图摘要，不能代表生产并发、冷启动、其他引擎或其他平台。
