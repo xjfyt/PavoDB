@@ -16,6 +16,18 @@ SPEC.loader.exec_module(checker)
 
 
 class PlatformChecks(unittest.TestCase):
+    def test_failed_target_before_trailing_successes(self):
+        data = (b"running 2 tests\n"
+                b"test module::early ... FAILED\r\n"
+                b"test module::later ... ok\n"
+                b"test /unrelated/path ... FAILED\n" + b"test result: ok\n" * 2000)
+        capture = io.BytesIO(data)
+        capture.seek(-8192, io.SEEK_END)
+        self.assertEqual(checker.failed_rust_tests(capture), "\nFailed Rust tests: module::early")
+        self.assertEqual(checker.failed_rust_tests(io.BytesIO(b"test ok ... ok\n")), "")
+        failures = io.BytesIO(b"test item ... FAILED\n" * 2000)
+        self.assertEqual(checker.failed_rust_tests(failures).count("item"), 4)
+
     def test_native_names(self):
         root = Path("target") / "debug"
         for host, exe, ffi in [

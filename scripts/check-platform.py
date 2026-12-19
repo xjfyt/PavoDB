@@ -93,6 +93,19 @@ def terminate(proc):
     proc.wait(timeout=10)
 
 
+def failed_rust_tests(stream):
+    """Keep early test names when later successful targets displace the failure."""
+    stream.seek(0)
+    found = []
+    for raw in iter(lambda: stream.readline(4096), b""):
+        match = re.fullmatch(rb"test ([A-Za-z0-9_:]{1,180}) \.\.\. FAILED\r?\n?", raw)
+        if match:
+            found.append(match[1].decode("ascii"))
+            if len(found) == 4:
+                break
+    return "\nFailed Rust tests: " + ", ".join(found) if found else ""
+
+
 def execute(cmd, env, timeout):
     with tempfile.TemporaryFile() as out:
         proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, env=env,
@@ -104,7 +117,10 @@ def execute(cmd, env, timeout):
             if proc.poll() is None:
                 terminate(proc)
         out.seek(max(out.tell() - 8192, 0))
-        return code, out.read().decode("utf-8", "replace").strip()
+        tail = out.read().decode("utf-8", "replace").strip()
+        if code and list(cmd[:2]) == ["cargo", "test"]:
+            tail += failed_rust_tests(out)
+        return code, tail
 
 
 def cli_check(call, cli, work):
