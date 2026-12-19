@@ -1,0 +1,7 @@
+# Two resources sharing a topic through a blank node.
+<urn:paper:1> <urn:mentions> _:topic .
+<urn:paper:2> <urn:mentions> _:topic .
+_:topic <urn:name> "树冠覆盖"@zh-CN .
+_:topic <urn:name> "Tree canopy"@en .
+<urn:paper:1> <urn:page> "006"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:paper:2> <urn:excerpt> "Trees grow near the \"north\" gate.\nSource A." .
