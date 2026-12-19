@@ -40,6 +40,14 @@ SUBQUERIES = [
 ]
 
 
+RANGES = [
+    ("range-page", "UNWIND range(1,5000) AS n WITH n LIMIT 5 RETURN sum(n) AS k", [[15]]),
+    ("range-skip", "UNWIND range(20,0,-2) AS n RETURN n AS k SKIP 2 LIMIT 2", [[16], [14]]),
+    ("range-empty", "UNWIND range(1,10,-1) AS n RETURN n AS k LIMIT 2", []),
+    ("range-order", "UNWIND range(1,10) AS n RETURN n AS k ORDER BY k DESC LIMIT 1", [[10]]),
+]
+
+
 PATHS = [
     ("null-start", "WITH null AS a OPTIONAL MATCH p=(a)-[r]->() "
                    "RETURN [nodes(p),relationships(p),length(p)] AS k", [[[None, None, None]]]),

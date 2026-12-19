@@ -28,18 +28,68 @@ fn array(count: usize, budget: &Budget) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn range(start: i64, stop: i64, step: i64, budget: &Budget) -> Result<Value> {
+// Called only on a read statement's initial UNWIND. The next projection
+// must pass through just the item. Do not bypass evaluation of later rows
+// if they can change a group, order, predicate, value, error or side effect.
+pub(crate) fn range_prefix(
+    expr: &Expr,
+    var: &str,
+    next: &Clause,
+    params: &Params,
+    budget: &Budget,
+) -> Option<Result<Value>> {
+    use super::order::hint;
+    let Expr::Call(name, args) = expr else {
+        return None;
+    };
+    let (Clause::With(p) | Clause::Return(p)) = next else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("range")
+        || p.distinct
+        || p.filter.is_some()
+        || !p.order.is_empty()
+        || p.items.is_empty()
+        || p.items
+            .iter()
+            .any(|(e, _)| !matches!(e,Expr::Var(v) if v==var))
+    {
+        return None;
+    }
+    let skip = if p.skip.is_some() {
+        hint(p.skip.as_ref(), params)?
+    } else {
+        0
+    };
+    let cap = skip.checked_add(hint(p.limit.as_ref(), params)?)?;
+    let number = |expr: &Expr| match expr {
+        Expr::Literal(v) => v.as_i64(),
+        Expr::Param(k) => params.get(k)?.as_i64(),
+        _ => None,
+    };
+    let (start, stop, step) = match args.as_slice() {
+        [a, b] => (number(a)?, number(b)?, 1),
+        [a, b, c] => (number(a)?, number(b)?, number(c)?),
+        _ => return None,
+    };
+    Some(
+        budget
+            .tick(1)
+            .and_then(|_| range(start, stop, step, Some(cap), budget)),
+    )
+}
+
+fn range(start: i64, stop: i64, step: i64, cap: Option<usize>, budget: &Budget) -> Result<Value> {
     if step == 0 {
         return Err(Error::new("execute", "range step cannot be zero"));
     }
     if (step > 0 && start > stop) || (step < 0 && start < stop) {
         return Ok(Value::Array(Vec::new()));
     }
-    let hops = start.abs_diff(stop) / step.unsigned_abs();
-    let count = usize::try_from(hops)
-        .ok()
-        .and_then(|n| n.checked_add(1))
-        .ok_or_else(too_large)?;
+    // The inclusive INT64 domain has 2^64 values, one more than u64::MAX.
+    let total = u128::from(start.abs_diff(stop) / step.unsigned_abs()) + 1;
+    let count =
+        usize::try_from(cap.map_or(total, |n| total.min(n as u128))).map_err(|_| too_large())?;
     let mut out = array(count, budget)?;
     let mut next = start;
     for j in 0..count {
@@ -202,8 +252,8 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
     }
     match (name, args.as_slice()) {
         ("rand", []) => return float(sample()),
-        ("range", [a, b]) => return range(int(a)?, int(b)?, 1, budget),
-        ("range", [a, b, step]) => return range(int(a)?, int(b)?, int(step)?, budget),
+        ("range", [a, b]) => return range(int(a)?, int(b)?, 1, None, budget),
+        ("range", [a, b, step]) => return range(int(a)?, int(b)?, int(step)?, None, budget),
         ("replace", [x, y, z]) => return replace(text(x)?, text(y)?, text(z)?, budget),
         ("split", [x, y]) => return split(text(x)?, text(y)?, budget),
         ("string_split", [s, d]) => {

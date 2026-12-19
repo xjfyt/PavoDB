@@ -94,7 +94,7 @@ impl Context<'_> {
             return Ok(Output::default());
         }
         let mut rows = vec![Row::new()];
-        for clause in clauses {
+        for (index, clause) in clauses.iter().enumerate() {
             self.budget.check()?;
             rows = match clause {
                 Clause::Match {
@@ -102,7 +102,14 @@ impl Context<'_> {
                     patterns,
                     filter,
                 } => self.select(access.graph(), rows, *optional, patterns, filter.as_ref())?,
-                Clause::Unwind { expr, var } => self.unwind(rows, expr, var)?,
+                Clause::Unwind { expr, var } => {
+                    let next = if index == 0 && !stmt.is_write() {
+                        clauses.get(1)
+                    } else {
+                        None
+                    };
+                    self.unwind(rows, expr, var, next)?
+                }
                 Clause::With(proj) => {
                     let Output { columns, rows } = expr::project_on(
                         proj,
@@ -152,11 +159,23 @@ impl Context<'_> {
         Ok(Output::default())
     }
 
-    fn unwind(&self, rows: Vec<Row>, expr: &Expr, var: &str) -> Result<Vec<Row>> {
+    fn unwind(
+        &self,
+        rows: Vec<Row>,
+        expr: &Expr,
+        var: &str,
+        next: Option<&Clause>,
+    ) -> Result<Vec<Row>> {
         let mut output = Vec::new();
         for row in rows {
             self.budget.tick(1)?;
-            match expr::eval_with_budget(expr, &row, self.params, self.budget)? {
+            let source = match next
+                .and_then(|p| expr::range_prefix(expr, var, p, self.params, self.budget))
+            {
+                Some(result) => result?,
+                None => expr::eval_with_budget(expr, &row, self.params, self.budget)?,
+            };
+            match source {
                 Value::Null => {}
                 Value::Array(values) => {
                     for value in values {

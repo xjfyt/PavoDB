@@ -65,6 +65,8 @@ MATCH (p:Paper {id:1}) REMOVE p.title RETURN p.id, p.title;
 
 列表推导式先过滤再投影，例如 `[x IN [0,1,2] WHERE x > 0 | 4/x]` 得到 `[4,2]`。列表相加只拼接一层，标量和列表相加时把标量作为单个元素放到对应一侧。任一侧为 NULL 时结果为 NULL。输出元素计入物化预算。`rand()` 每次求值返回位于 [0, 1) 的伪随机双精度数，适用于采样，结果不保证重放一致。
 
+只读语句开头的 `UNWIND range(起点,终点[,步长]) AS n` 紧邻只传递 `n` 的 `WITH` 或 `RETURN` 时，若区间和分页参数均为整数字面量或绑定参数，可只生成 `SKIP + LIMIT` 范围内的前缀。仍须校验零步长、物化预算和取消。含排序、去重、过滤、计算、分组、写操作或多行输入的路径保留完整求值。见[标量与分页回归](tests/scalars.rs)。
+
 ```cypher
 RETURN all(x IN [1,2] WHERE x > 0), single(x IN [null,1,1] WHERE x = 1);
 ```

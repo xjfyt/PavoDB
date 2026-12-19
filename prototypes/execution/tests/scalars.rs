@@ -16,6 +16,100 @@ fn run(q: &str) -> Result<Value> {
 }
 
 #[test]
+fn limited_unwind_of_an_integer_range_charges_only_a_pure_prefix() -> Result<()> {
+    assert_eq!(
+        run("UNWIND range(1,1000001) AS n WITH n LIMIT 3000 RETURN sum(n)")?,
+        json!([[4501500]])
+    );
+    let small = || Budget::new(50, 4096);
+    for (query_text, expected) in [
+        (
+            "UNWIND range(-9223372036854775808,9223372036854775807) AS n RETURN n LIMIT 2",
+            json!([[i64::MIN], [i64::MIN + 1]]),
+        ),
+        (
+            "UNWIND range(9223372036854775807,-9223372036854775808,-1) AS x RETURN x SKIP 1 LIMIT 2",
+            json!([[i64::MAX - 1], [i64::MAX - 2]]),
+        ),
+        (
+            "UNWIND range(0,-9223372036854775808,-9223372036854775808) AS x RETURN x LIMIT 2",
+            json!([[0], [i64::MIN]]),
+        ),
+        ("UNWIND range(1,10,-1) AS x RETURN x LIMIT 1", json!([])),
+        ("UNWIND range(4,4,-1) AS x RETURN x LIMIT 9", json!([[4]])),
+        ("UNWIND range(1,100000) AS x RETURN x LIMIT 0", json!([])),
+        ("UNWIND range(null,10,0) AS x RETURN x LIMIT 1", json!([])),
+    ] {
+        assert_eq!(query(query_text, &small())?, expected, "{query_text}");
+    }
+    let graph = Graph::default();
+    let params = Params::from_iter([("end".into(), json!(1000000)), ("limit".into(), json!(2))]);
+    let stmt = parse("UNWIND range(10,$end,2) AS x WITH x AS y LIMIT $limit RETURN y")?;
+    let bound = plan(&stmt, &graph, &params)?;
+    assert_eq!(
+        json!(read(&bound, &graph, &params, &small())?.rows),
+        json!([[10], [12]])
+    );
+    assert_eq!(
+        read(&bound, &graph, &params, &Budget::new(50, 16))
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    let cancel = small();
+    cancel.cancel();
+    assert_eq!(
+        read(&bound, &graph, &params, &cancel).unwrap_err().stage,
+        "cancelled"
+    );
+    Ok(())
+}
+
+#[test]
+fn range_prefix_never_masks_errors_or_changes_nontrivial_projections() -> Result<()> {
+    for q in [
+        "UNWIND range(1,2,0) AS n RETURN n LIMIT 0",
+        "UNWIND range(1,2) AS n RETURN 1/(2-n) LIMIT 1",
+        "UNWIND range(1,2) AS n WITH n LIMIT 2 WHERE 1/(2-n)>0 RETURN n",
+        "UNWIND [1,0] AS x UNWIND range(1,2,x) AS n RETURN n LIMIT 1",
+    ] {
+        assert_eq!(run(q).unwrap_err().stage, "execute", "{q}");
+    }
+    for suffix in [
+        "RETURN n ORDER BY n DESC LIMIT 1",
+        "RETURN DISTINCT n LIMIT 1",
+        "RETURN count(n) LIMIT 1",
+        "RETURN rand() LIMIT 1",
+        "WITH n LIMIT 1 WHERE n>0 RETURN n",
+        "RETURN n LIMIT 1+1",
+    ] {
+        let q = format!("UNWIND range(1,1000) AS n {suffix}");
+        assert_eq!(
+            query(&q, &Budget::new(100, 8192)).unwrap_err().stage,
+            "budget",
+            "{q}"
+        );
+    }
+    let mut graph = Graph::default();
+    let params = Params::new();
+    let Statement::CreateTable { schema, .. } = parse("CREATE NODE TABLE V(id INT64 PRIMARY KEY)")?
+    else {
+        panic!()
+    };
+    graph.create_table(schema, false)?;
+    let stmt = parse("UNWIND range(1,1000) AS n WITH n LIMIT 1 CREATE (:V {id:n})")?;
+    let bound = plan(&stmt, &graph, &params)?;
+    assert_eq!(
+        execute(&bound, &mut graph, &params, &Budget::new(100, 8192))
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    assert!(graph.nodes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn string_operations_count_unicode_scalars() -> Result<()> {
     assert_eq!(
         run(

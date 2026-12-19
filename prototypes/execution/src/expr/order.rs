@@ -59,7 +59,7 @@ impl<'a> SortPlan<'a> {
     }
 }
 
-fn hint(expr: Option<&Expr>, params: &Params) -> Option<usize> {
+pub(super) fn hint(expr: Option<&Expr>, params: &Params) -> Option<usize> {
     let v = match expr? {
         Expr::Literal(v) => v,
         Expr::Param(k) => params.get(k)?,

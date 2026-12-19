@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from cases import op, sql
-from k0_cases import (DIFFERENCES, DURATION, NUMERIC, PATHS, SUBQUERIES, TEMPORAL,
+from k0_cases import (DIFFERENCES, DURATION, NUMERIC, PATHS, RANGES, SUBQUERIES, TEMPORAL,
                       list_probes, scalar_probes)
 from cypher import candidate_steps
 from run import BASE, PY, VERSIONS, fingerprint, replay
@@ -80,6 +80,7 @@ if __name__ == "__main__":
     suites = {"functions": PROBES, "conditional": CONDITIONAL, "language": scalar_probes(),
               "lists": list_probes(),
               "numeric": scalar_probes(NUMERIC),
+              "ranges": RANGES,
               "paths": PATHS,
               "subqueries": SUBQUERIES,
               "duration": scalar_probes(DURATION),

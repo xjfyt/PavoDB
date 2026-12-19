@@ -254,6 +254,7 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
 mod containers;
 mod scalars;
 mod subquery;
+pub(super) use scalars::range_prefix;
 #[cfg(feature = "temporal")]
 mod temporal;
 
