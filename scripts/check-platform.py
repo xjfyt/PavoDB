@@ -129,7 +129,14 @@ def cli_check(call, cli, work):
         reply = call([cli, "--read-only", path, *read])
         if json.loads(reply)["rows"] != [[7, "北京 🦚"]]:
             raise ValueError("unexpected Unicode, partial transaction, or copy mismatch")
+        page = call([cli, "--disk-query", path, "--params", '{"k":7}', "--format", "json",
+                     "-c", "MATCH (v:V {id:$k}) RETURN v.id,v.name ORDER BY v.id LIMIT 1"])
+        if json.loads(page) != json.loads(reply):
+            raise ValueError("disk primary-key lookup differs from full query")
+    call([cli, "--disk-query", db, "-c", "CREATE (:V {id:9})"], expect=1)
     meta = json.loads(call([cli, "--records", "info", db]))
+    if meta["hasIndexes"] is not True:
+        raise ValueError("new v2 database missing persistent indexes")
     if meta["nodes"] != 1 or meta["edges"] != 0:
         raise ValueError("unexpected v2 record counts")
     node = json.loads(call([cli, "--records", "nodes", db, "--limit", "1"]))
