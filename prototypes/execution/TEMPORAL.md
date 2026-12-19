@@ -32,7 +32,21 @@ RETURN a < b, b.epochSeconds - a.epochSeconds, a.timezone;
 
 此例返回真、3600 和 `America/New_York`。可读日期的 `year`、`quarter`、`month`、`day`、`weekYear`、`week`、`weekDay`、`ordinalDay`、`dayOfQuarter`，时刻的 `hour`、`minute`、`second`、`millisecond`、`microsecond`、`nanosecond`，带偏移的 `timezone`、`offset`、`offsetSeconds`、`offsetMinutes`，以及 `datetime` 的 `epochSeconds`、`epochMillis`。未知或不适用字段报错。
 
-## 三、JSON 传输
+## 三、字段构造和时间戳
+
+`date`、`localtime`、`time`、`localdatetime`、`datetime` 可接收字段映射。日期从 `year` 起，选月日、周和周内日、年内日、季度和季内日四组之一。字段从大到小不得跳级，缺少末尾的日历成分取首日，时分秒取零。拒绝未知字段、冲突及溢出。亚秒按给出的精度分段，例如 `{millisecond:7,microsecond:8,nanosecond:9}` 等于 7008009 纳秒。
+
+```cypher
+WITH date({year:2024,week:9,dayOfWeek:4}) AS day,
+     localtime({hour:15,minute:30}) AS clock
+RETURN datetime({date:day,time:clock,timezone:'Asia/Shanghai'});
+```
+
+可以从 `date` 和 `time` 分别选择日期与时刻，或用 `datetime` 选择二者，再覆盖指定成分。有偏移的来源转换到新时区时先换算相同时刻，无偏移的来源保留当地时间。仅时刻且无日期时，时区参数只接受固定偏移。将区域时间抽取为 `time` 时只保留当时偏移。
+
+`datetime.fromEpoch(seconds,nanoseconds)` 和 `datetime.fromEpochMillis(milliseconds)` 使用 UTC，纳秒参数限定 0 至 999999999。负时间戳读取秒或毫秒时向下取整。例如 1970 年前一纳秒的两个字段都为 -1。
+
+## 四、JSON 传输
 
 输出保留类型和规范 ISO 文本。未指定区域名时不从宿主补充。秒及小数为零时只显示时分，亚秒去除结尾零，零偏移显示 `Z`。
 

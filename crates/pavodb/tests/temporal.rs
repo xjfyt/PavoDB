@@ -94,8 +94,80 @@ mod enabled {
     }
 
     #[test]
+    fn fields_preserve_calendar_clock_and_fraction() -> Result<()> {
+        assert_eq!(
+            run(
+                "WITH date({year:2024,week:9,dayOfWeek:4}) AS d,
+                  localtime({hour:23,minute:59,second:58,millisecond:7,microsecond:8,nanosecond:9}) AS t
+                 RETURN d=date({year:2024,ordinalDay:60}), d=date({year:2024,quarter:1,dayOfQuarter:60}),
+                   toString(date({date:d,quarter:2})), toString(datetime({date:d,time:t,timezone:'+00:00'})),
+                   toString(time({time:t,second:2,timezone:'+07:00'}))"
+            )?,
+            json!([[true,true,"2024-05-29","2024-02-29T23:59:58.007008009Z","23:59:02.007008009+07:00"]])
+        );
+        assert_eq!(
+            run(
+                "WITH datetime({year:2024,month:1,day:1,hour:1,timezone:'Asia/Tokyo'}) AS d
+                 RETURN toString(datetime({datetime:d,timezone:'-08:00'})),
+                  toString(datetime({datetime:d,timezone:'America/Los_Angeles',minute:45})),
+                  toString(time({time:d,timezone:'-08:00'}))"
+            )?,
+            json!([[
+                "2023-12-31T08:00-08:00",
+                "2023-12-31T08:45-08:00[America/Los_Angeles]",
+                "08:00-08:00"
+            ]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unix_epoch_uses_floor_for_negative_fractional_instants() -> Result<()> {
+        assert_eq!(
+            run(
+                "WITH datetime.fromEpoch(-1,999999999) AS d, datetime.fromEpochMillis(-1) AS ms
+                 RETURN d.epochSeconds, d.epochMillis, ms.epochSeconds, ms.epochMillis,
+                  ms.nanosecond, toString(d), datetime.fromepoch(0,null)"
+            )?,
+            json!([[
+                -1,
+                -1,
+                -1,
+                -1,
+                999000000,
+                "1969-12-31T23:59:59.999999999Z",
+                null
+            ]])
+        );
+        for q in [
+            "datetime.fromepoch(0)",
+            "datetime.fromepochmillis('0')",
+            "foo.bar(1)",
+        ] {
+            assert_eq!(run(&format!("RETURN {q}")).unwrap_err().stage, "bind");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_inputs_and_ambiguous_or_nonexistent_times_are_rejected() {
         for expression in [
+            "date({})",
+            "date({year:2023,YeAr:2024})",
+            "date({year:2024,start:1})",
+            "date({year:2024,month:2,day:30})",
+            "date({year:2024,day:1})",
+            "date({year:2024,week:1,ordinalDay:2})",
+            "date({year:2024,quarter:1,dayOfQuarter:92})",
+            "date({year:2024,quarter:9223372036854775807})",
+            "time({hour:12,timezone:'Asia/Tokyo'})",
+            "time({hour:0,minute:0,second:0,millisecond:1,microsecond:1000})",
+            "time({hour:0,minute:0,second:0,nanosecond:1000000000})",
+            "datetime({year:2024,month:11,day:3,hour:1,timezone:'America/New_York'})",
+            "datetime({date:date('2020'),datetime:datetime('2030')})",
+            "datetime.fromepoch(-1,-1)",
+            "datetime.fromepoch(0,1000000000)",
+            "datetime.fromepochmillis(9223372036854775807)",
             "date('2023-02-29')",
             "date('2023-366')",
             "date('2014-W53-1')",

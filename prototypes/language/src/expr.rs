@@ -263,7 +263,15 @@ impl Parser<'_> {
             }
             Ok(Expr::Call(name, self.arguments(")", depth)?))
         } else if self.take(".") {
-            Ok(Expr::Property(name, self.ident()?))
+            let field = self.ident()?;
+            if self.take("(") {
+                Ok(Expr::Call(
+                    format!("{name}.{field}"),
+                    self.arguments(")", depth)?,
+                ))
+            } else {
+                Ok(Expr::Property(name, field))
+            }
         } else {
             Ok(Expr::Var(name))
         }

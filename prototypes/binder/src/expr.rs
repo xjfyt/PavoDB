@@ -308,6 +308,10 @@ impl Binder<'_> {
         }
         use Kind::*;
         let signature: Option<(&[Kind], Kind)> = match name {
+            #[cfg(feature = "temporal")]
+            "datetime.fromepoch" => Some((&[Int, Int], Temporal(TemporalKind::DateTime))),
+            #[cfg(feature = "temporal")]
+            "datetime.fromepochmillis" => Some((&[Int], Temporal(TemporalKind::DateTime))),
             "substring" if args.len() == 3 => Some((&[String, Int, Int], String)),
             "left" | "right" | "substring" => Some((&[String, Int], String)),
             "split" | "string_split" => Some((&[String, String], List(None))),
@@ -348,8 +352,10 @@ impl Binder<'_> {
         let ty = self.infer(scope, arg, false)?;
         #[cfg(feature = "temporal")]
         if let Some(kind) = TemporalKind::from_name(name) {
-            if !matches!(ty, String | Temporal(_) | Null | Dynamic) {
-                return Err(invalid("expected ISO text or a temporal value"));
+            if !matches!(ty, Map | String | Temporal(_) | Null | Dynamic) {
+                return Err(invalid(
+                    "expected temporal fields, ISO text or a temporal value",
+                ));
             }
             return Ok(Temporal(kind));
         }

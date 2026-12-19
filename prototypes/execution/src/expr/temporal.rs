@@ -1,5 +1,6 @@
 //! Optional temporal values. Keep civil time, offset and the zone identifier
 //! separate. Nothing here consults the machine clock or the system timezone.
+mod fields;
 mod iso;
 
 use jiff::Timestamp;
@@ -182,8 +183,13 @@ pub(super) fn component(value: &Value, key: &str) -> Result<Value> {
                 .map(str::to_owned)
                 .unwrap_or_else(|| iso::offset_text(v.offset))
         ),
-        "epochseconds" if v.kind == TemporalKind::DateTime => json!(v.timestamp()?.as_second()),
-        "epochmillis" if v.kind == TemporalKind::DateTime => json!(v.timestamp()?.as_millisecond()),
+        // Negative fractional timestamps use the preceding whole second/millisecond.
+        "epochseconds" if v.kind == TemporalKind::DateTime => {
+            json!(v.timestamp()?.as_nanosecond().div_euclid(1_000_000_000))
+        }
+        "epochmillis" if v.kind == TemporalKind::DateTime => {
+            json!(v.timestamp()?.as_nanosecond().div_euclid(1_000_000))
+        }
         _ => {
             return Err(Error::new(
                 "execute",
@@ -197,7 +203,30 @@ pub(super) fn construct(kind: TemporalKind, arg: &Value, budget: &Budget) -> Res
     let value = match arg {
         Value::String(s) => iso::parse(kind, s)?,
         _ if tag(arg).is_some() => Moment::decode(arg)?.select(kind)?,
+        Value::Object(_) => fields::construct(kind, arg)?,
         _ => return Err(invalid()),
     };
     value.encode(budget)
+}
+
+pub(super) fn epoch(args: &[Value], budget: &Budget) -> Result<Value> {
+    let number = |v: &Value| v.as_i64().ok_or_else(invalid);
+    let instant = match args {
+        [ms] => checked(Timestamp::from_millisecond(number(ms)?))?,
+        [seconds, nanos] => {
+            let ns = number(nanos)?;
+            if !(0..1_000_000_000).contains(&ns) {
+                return Err(invalid());
+            }
+            checked(Timestamp::new(number(seconds)?, ns as i32))?
+        }
+        _ => return Err(invalid()),
+    };
+    Moment::resolve(
+        TemporalKind::DateTime,
+        Offset::UTC.to_datetime(instant),
+        Some(Offset::UTC),
+        None,
+    )?
+    .encode(budget)
 }

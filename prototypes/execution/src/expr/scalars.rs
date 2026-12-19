@@ -155,6 +155,10 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
         }
     }
     #[cfg(feature = "temporal")]
+    if matches!(name, "datetime.fromepoch" | "datetime.fromepochmillis") {
+        return super::temporal::epoch(&args, budget);
+    }
+    #[cfg(feature = "temporal")]
     if let [arg] = args.as_slice() {
         if let Some(kind) = TemporalKind::from_name(name) {
             return super::temporal::construct(kind, arg, budget);
