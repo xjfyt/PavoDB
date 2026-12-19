@@ -1,6 +1,8 @@
 //! Demand-driven rebuild from visible statements. Proofs form a DAG because
 //! a conclusion can only reference nodes already present in the agenda.
 use crate::*;
+mod refresh;
+pub use refresh::ProofRefresh;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,18 +90,8 @@ impl Inference {
 }
 impl Knowledge {
     pub fn infer(&self, view: &View, rules: &RuleSet, budget: &Budget) -> Result<Inference> {
-        rules.check()?;
-        let evidence = self.evidence(view, budget)?;
-        let (proofs, conclusions) =
-            derive(evidence.iter().map(Evidence::scoped_fact), rules, budget)?;
-        Ok(Inference {
-            checkpoint: self.head().clone(),
-            view: view.clone(),
-            rules: rules.clone(),
-            evidence,
-            proofs,
-            conclusions,
-        })
+        self.infer_graphs(view, rules, None, budget)
+            .map(|(out, _)| out)
     }
 }
 
@@ -202,13 +194,21 @@ pub(crate) fn derive(
     rules: &RuleSet,
     budget: &Budget,
 ) -> Result<(Vec<Proof>, Vec<Conclusion>)> {
+    derive_indexed(facts.into_iter().enumerate(), rules, budget)
+}
+
+fn derive_indexed(
+    facts: impl IntoIterator<Item = (usize, Fact)>,
+    rules: &RuleSet,
+    budget: &Budget,
+) -> Result<(Vec<Proof>, Vec<Conclusion>)> {
     rules.check()?;
     let mut engine = Engine {
         budget,
         proofs: vec![],
         roots: BTreeMap::new(),
     };
-    for (evidence, fact) in facts.into_iter().enumerate() {
+    for (evidence, fact) in facts {
         engine.insert(fact, Cause::Asserted { evidence })?;
     }
     let mut groups = BTreeMap::<Option<String>, Vec<usize>>::new();

@@ -246,7 +246,8 @@ impl Knowledge {
         Projection::new(self, view, b)?.rank(None, request, b)
     }
     pub fn build_index(&self, view: &View, rules: &RuleSet, b: &Budget) -> Result<KnowledgeIndex> {
-        self.materialize(view, rules, None, b)
+        self.materialize(view, rules, None, None, b)
+            .map(|(index, _)| index)
     }
     pub fn open_index(
         &self,
@@ -255,15 +256,17 @@ impl Knowledge {
         dir: impl AsRef<Path>,
         b: &Budget,
     ) -> Result<KnowledgeIndex> {
-        self.materialize(view, rules, Some(dir.as_ref()), b)
+        self.materialize(view, rules, Some(dir.as_ref()), None, b)
+            .map(|(index, _)| index)
     }
     fn materialize(
         &self,
         view: &View,
         rules: &RuleSet,
         path: Option<&Path>,
+        previous: Option<&Inference>,
         b: &Budget,
-    ) -> Result<KnowledgeIndex> {
+    ) -> Result<(KnowledgeIndex, ProofRefresh)> {
         rules.check()?;
         let projection = Projection::new(self, view, b)?;
         let seq = self.head().seq;
@@ -284,16 +287,19 @@ impl Knowledge {
             Some(dir) => saved::open(dir, &s, &coverage, b)?,
             None => s.build_search_index("Visible", &["text"], Some("embedding"), b)?,
         };
-        let inference = self.infer(view, rules, b)?;
+        let (inference, proof_refresh) = self.infer_graphs(view, rules, previous, b)?;
         let communities = communities::partition(&inference, b)?;
         b.check()?;
-        Ok(KnowledgeIndex {
-            coverage,
-            projection,
-            search,
-            inference,
-            communities,
-        })
+        Ok((
+            KnowledgeIndex {
+                coverage,
+                projection,
+                search,
+                inference,
+                communities,
+            },
+            proof_refresh,
+        ))
     }
 
     /// Verify a separately obtained authoritative high-water mark before
@@ -376,12 +382,25 @@ impl KnowledgeIndex {
         rules: &RuleSet,
         b: &Budget,
     ) -> Result<bool> {
+        self.refresh_with_report(owner, view, rules, b)
+            .map(|r| r.is_some())
+    }
+
+    /// As in [Self::refresh], with proof work for nonempty graphs of the
+    /// current view. None means this snapshot was already up to date.
+    pub fn refresh_with_report(
+        &mut self,
+        owner: &Knowledge,
+        view: &View,
+        rules: &RuleSet,
+        b: &Budget,
+    ) -> Result<Option<ProofRefresh>> {
         b.check()?;
         if self.check(owner, view, rules).is_ok() {
-            return Ok(false);
+            return Ok(None);
         }
-        let next = owner.build_index(view, rules, b)?;
+        let (next, report) = owner.materialize(view, rules, None, Some(&self.inference), b)?;
         *self = next;
-        Ok(true)
+        Ok(Some(report))
     }
 }

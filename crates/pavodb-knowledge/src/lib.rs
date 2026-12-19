@@ -10,7 +10,7 @@ mod rdf;
 mod retrieval;
 mod skos;
 mod validation;
-pub use inference::{Cause, Conclusion, Inference, Proof, Rule, RuleSet};
+pub use inference::{Cause, Conclusion, Inference, Proof, ProofRefresh, Rule, RuleSet};
 pub use ledger::{Checked, Checkpoint, Commit, Knowledge, Preview, Receipt};
 pub use model::*;
 pub use pavodb::{Budget, Error, Result};
