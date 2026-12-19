@@ -11,6 +11,7 @@ from unittest.mock import patch
 from bench import Failure
 import workload
 from workload_report import check_counts, distribution_ns, signature
+from workload_writes import compare
 
 
 class Reports(unittest.TestCase):
@@ -35,7 +36,8 @@ class Reports(unittest.TestCase):
         self.assertEqual((counts["successful"], counts["notSuccessful"]), (3, 1))
         self.assertEqual(counts["unreported"], 0)
         for key, bad in (("successful", 4), ("failed", True), ("warmup", 4),
-                         ("firstRowNs", timing), ("failureExamples", [])):
+                         ("firstRowNs", timing), ("failureExamples", []),
+                         ("warmupNs", [1, 2, 3, 4, None])):
             broken = deepcopy(row)
             broken["measurements"]["reopen"][key] = bad
             with self.subTest(key=key), self.assertRaises(Failure):
@@ -91,6 +93,37 @@ class Reports(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 workload.main(["--workspace", root, "--stage", "seed"])
             self.assertEqual(original.read_bytes(), b"existing")
+
+    def test_write_delta_excludes_stdout_and_keeps_the_first_commit(self):
+        timing = {"raw": [1, 2], "p50": 1, "p95": 2, "p99": 2, "max": 2}
+        series = {"attempted": 2, "successful": 2, "failed": 0, "warmup": 5,
+                  "warmupFailed": 0, "failureExamples": [], "latencyNs": timing,
+                  "warmupNs": [42, 2, 3, 4, 5], "firstRowNs": None}
+        result = {"measurements": {"pinnedRead": dict(series, firstRowNs=timing),
+                                   "shortWrite": series}, "failed": 0,
+                  "writerCopyBytes": 100, "smallShortest": {"targets": 4}}
+        spec = signature("small", "uniform")
+        worker = {"stage": "concurrent", "input": spec, "requestedSamples": 2, "result": result}
+        file = {"bytes": 100, "sha256": "fixture"}
+        item = {"worker": worker, "counts": check_counts("concurrent", result, 2),
+                "status": "complete", "fileBefore": file, "fileAfter": file,
+                "stdoutBytes": 50, "executableSha256": "a",
+                "process": {"exit": 0, "writeBytes": 1250, "ioSource": "same"}}
+        before = {"stages": {"concurrent": item}, "samples": 2, "os": "system",
+                  "architecture": "64", "lockSha256": "lock", "input": spec,
+                  "externalLimitBytes": None, "externalLimitContext": None}
+        with self.assertRaises(Failure):
+            compare([before], [before])
+        after = deepcopy(before)
+        changed = after["stages"]["concurrent"]
+        changed.update(executableSha256="b", stdoutBytes=80)
+        changed["process"]["writeBytes"] = 1210
+        summary = compare([before], [after])
+        self.assertEqual(summary["before"]["medians"]["firstCommitNs"], 42)
+        self.assertEqual(summary["normalizedDeltaBytesPerCommit"], -10)
+        changed["process"]["ioSource"] = "different"
+        with self.assertRaises(Failure):
+            compare([before], [after])
 
 
 if __name__ == "__main__":

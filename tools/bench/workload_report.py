@@ -68,6 +68,11 @@ def check_counts(stage, result, samples):
         exact(series["successful"] + series["failed"], samples, "success/failure denominator")
         exact(series["warmup"], 5, "warmup count")
         require(series["warmupFailed"] <= 5, "invalid warmup failures")
+        if "warmupNs" in series:
+            times = series["warmupNs"]
+            require(isinstance(times, list) and len(times) == 5 and times.count(None) == series["warmupFailed"]
+                    and all(t is None or (type(t) is int and t >= 0) for t in times),
+                    "invalid warmup timings")
         require(bool(series["failureExamples"]) == bool(series["failed"] + series["warmupFailed"]),
                 "missing or unexpected failure diagnostics")
         latency = distribution_ns(series["latencyNs"], series["successful"])

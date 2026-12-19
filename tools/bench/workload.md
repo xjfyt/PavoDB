@@ -65,3 +65,22 @@ python3 tools/bench/workload.py --workspace graph-big --scale large --stage conc
 `latencyNs` 与 `firstRowNs` 对成功请求保留原始纳秒数组、最近秩 p50、p95、p99 和最大值。无有效结果返回空统计。短写延迟只计预编译语句执行至同步提交，另行检查新快照。`planned`、`reportedAttempts`、`successful`、`reportedFailures`、`unreported` 和 `notSuccessful` 分列。进程被终止而无报告时，未回报样本仍计入计划分母和未成功数，不猜测实际执行条数。阶段失败退出非零。缺少进程计数或跳过阶段的报告会显示 `partial`，须单看 `status`。
 
 Windows 进程字节用 `GetProcessIoCounters`，峰值用工作集。Linux 进程字节按 `ioSource` 标注的 `rchar/wchar` 口径，峰值用 `wait4` 的 RSS。进程计数包括输出和工作副本，并发副本大小单列 `writerCopyBytes`。系统页缓存、文件系统和统计对象的差异会影响数值。Linux 可用时另列内核记账的存储层读写量。跨平台比较需保留各自计数来源，不把进程写入量等同于设备实际写入量。
+
+## 四、前后版本的短写对照
+
+在同一台机器上按相同构建参数分别保留两份 `workload` 可执行文件。设置 `BEFORE`、`AFTER` 及其源码提交 `REV_A`、`REV_B`。使用同一份已关闭且经核对的工作集，按 A、B、B、A 顺序串行运行，减少运行时段的影响。以下示例为小图均匀分布。若复用其他规模、分布或外部限额，每条命令须指定相同条件。
+
+```bash
+python3 tools/bench/workload.py --workspace paired --stage prepare --report prepare.json
+python3 tools/bench/workload.py --workspace paired --stage verify --report verify.json
+python3 tools/bench/workload.py --workspace paired --stage concurrent --worker "$BEFORE" --revision "$REV_A" --report a1.json
+python3 tools/bench/workload.py --workspace paired --stage concurrent --worker "$AFTER" --revision "$REV_B" --report b1.json
+python3 tools/bench/workload.py --workspace paired --stage concurrent --worker "$AFTER" --revision "$REV_B" --report b2.json
+python3 tools/bench/workload.py --workspace paired --stage concurrent --worker "$BEFORE" --revision "$REV_A" --report a2.json
+python3 tools/bench/workload_writes.py --before a1.json a2.json --after b1.json b2.json
+```
+
+[对照工具](workload_writes.py)要求两组样本数、文件摘要、平台、依赖锁、I/O 来源与外部限额一致，任一短写或读快照错误均拒绝汇总。临时复核可给四个并发命令都加 `--samples 64`，正式时延对照保留每项至少 1,000 次。
+
+- `shortWrite.warmupNs[0]` 包含独占句柄首次落盘的完整索引审计。旧工作进程没有热身原始值时 `firstCommitNs` 为 NULL。后续 p50、p95、p99 和最大值仍只来自热身后的成功请求。跨轮统计给出各指标的中位数。
+- `processWriteBytesExcludingStdout` 从进程总写入量中扣除本次 JSON 输出的确切字节数，仍含每轮一次同源工作副本和开关库成本。`normalizedDeltaBytesPerCommit` 用前后两组中位写入量之差除以每轮提交总数，包含 5 次热身。负值表示候选进程写入字节更少。提交延迟另看时间样本，不能从字节差推断同步等待时间。

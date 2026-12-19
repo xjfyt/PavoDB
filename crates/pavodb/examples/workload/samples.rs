@@ -22,6 +22,7 @@ pub struct Series {
     first: Vec<u64>,
     failed: usize,
     warmup_failed: usize,
+    warmup_ns: [Option<u64>; WARMUP],
     examples: Vec<Value>,
 }
 
@@ -35,7 +36,7 @@ impl Series {
                     self.first.push(first.as_nanos() as u64);
                 }
             }
-            Ok(_) => {}
+            Ok(_) => self.warmup_ns[i] = Some(elapsed.as_nanos() as u64),
             Err(error) => {
                 if warmup {
                     self.warmup_failed += 1;
@@ -56,6 +57,7 @@ impl Series {
         json!({
             "attempted":self.latency.len()+self.failed, "successful":self.latency.len(),
             "failed":self.failed, "warmup":WARMUP, "warmupFailed":self.warmup_failed,
+            "warmupNs":self.warmup_ns,
             "failureExamples":self.examples, "latencyNs":distribution(&self.latency),
             "firstRowNs":distribution(&self.first),
         })
@@ -102,6 +104,7 @@ mod tests {
         assert_eq!(failed["failed"], 3);
         assert_eq!(failed["successful"], 0);
         assert_eq!(failed["warmupFailed"], WARMUP);
+        assert_eq!(failed["warmupNs"], json!([null, null, null, null, null]));
         assert!(failed["latencyNs"].is_null());
         let mixed = measure(4, |i, t| {
             if i == WARMUP {

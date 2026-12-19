@@ -69,6 +69,7 @@ def run_stage(args, name, item, root, expected):
                 executableSha256=fingerprint(exe))
     metrics, output, error = execute([exe, *cmd[1:]], root, timeout=args.timeout)
     item["process"] = metrics
+    item["stdoutBytes"] = len(output)
     if error:
         item["diagnostic"] = error
     if not output:
