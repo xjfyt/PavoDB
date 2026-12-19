@@ -2,7 +2,7 @@
 
 > **对应代码** — `crates/pavodb/src/bin/pavo.rs`、`prototypes/runner`、`crates/pavodb-server` 与 `prototypes/hosts`
 > **维护提示** — 新增宿主、分发形式或 AtlasGraph 对接行为时更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、桌面与开发工具
 
@@ -30,7 +30,7 @@ target/debug/pavo --read-only "$dir/demo.pavo" --format table \
 ```
 
 - 指定文件路径时默认打开或创建。用 `--create` 排他新建，目标已存在即失败。用 `--existing` 只打开已有库，避免拼写错误导致建空库。`--read-only` 只读打开已有文件，不修复或创建。`--create` 与后两项互斥。这三个选项均要求文件路径。旧版 v1 文件始终只读。
-- `--max-graph-bytes N` 设置本次打开和提交时允许的 v2 逻辑值总字节数。N 使用十进制整数，不带单位。默认 268435456（256 MiB），最小 1，64 位构建最高 4294967296（4 GiB），32 位构建最高 268435456。计入表定义、节点与关系序列化后的值，磁盘文件大小和进程内存另计。单条记录仍限 8 MiB。配置不写入文件，增大后应给所有重开进程配置足够的限额。图和索引仍会全部加载，调高前先核对可用内存。
+- `--max-graph-bytes N` 设置本次打开和提交时允许的 v2 逻辑值总字节数。N 使用十进制整数，不带单位。默认 268435456（256 MiB），最小 1，64 位构建最高 4294967296（4 GiB），32 位构建最高 268435456。计入表定义、节点与关系序列化后的值，磁盘文件大小和进程内存另计。单条记录仍限 8 MiB。配置不写入文件，增大后应给所有重开进程配置足够的限额。常规会话仍会加载全部图和索引，调高前先核对可用内存。
 - 该参数要求文件路径，内存库或重复设置会报错。v2 超限时拒绝打开或提交，保留已提交的内容。旧版 v1 仍按原有限制读取。复制示例为 `pavo --max-graph-bytes 536870912 --copy SOURCE NEW_DIRECTORY`，源库的 v2 读取、目标 v2 写入和只读复核均使用相同限额。目标目录必须不存在，失败后可能留下未完成副本。复制模式仅可搭配该容量选项。
 - `-c/--execute` 和管道逐行模式每次只接受一条语句，可带末尾分号。多条语句会在执行首条前拒绝。逐行模式以 LF 分隔输入记录，记录内的 CR 也能终止 `//` 注释。
 - `-f/--file PATH` 和 `--script` 分别从文件及标准输入读取 UTF-8 分号脚本，最后一个分号可省略。交互终端支持跨行语句，以分号结束。单行和单条各限 1 MiB。`--params` 或 `--params-file` 提供至多 4 MiB 的 JSON 参数对象，在同一次调用中复用。敏感值使用受保护的文件。
@@ -49,7 +49,23 @@ pavo --records nodes graph.pavo --after 136 --limit 100
 pavo --records edges graph.pavo --max-graph-bytes 536870912
 ```
 
+`info` 输出中的布尔值 `hasIndexes` 表示当前快照能否使用持久化索引。该标记不保证任意查询都会使用索引。
+
 `--after` 是上一页最后一条记录的内部 `_id`，不含该值。节点与关系分别续读。身份可能不连续，不要用行数推算下一页。翻页间应保持同一份离线副本不变。失败时可能已写出部分行，须检查退出码并丢弃不完整导出。完整性边界与 Rust 示例见 [RecordReader](../10-developer-api/00-overview.md)。
+
+### 3、按需执行单条 Cypher
+
+使用 `--disk-query` 对已关闭的 v2 文件执行一条只读查询。沿用第一节的样例库。
+
+```bash
+target/debug/pavo --disk-query "$dir/demo.pavo" -c 'MATCH (v:V) RETURN count(*) AS total'
+target/debug/pavo --disk-query "$dir/demo.pavo" --params '{"k":2}' --format csv \
+  -c 'MATCH (v:V) WHERE v.id = $k RETURN v.score AS score LIMIT 1'
+```
+
+- 支持节点匹配、从左端主键出发的有向一跳、属性投影、过滤和计数等受限形式，精确范围见 [DiskQuery](../../crates/pavodb/DISK_QUERY.md)。不支持的查询会报错退出，不会切到常规会话加载整库。按需校验所读记录，完整检查仍用常规只读打开。
+- 必须提供路径及 `-c/--execute`。可附加 `--params` 或 `--params-file`、`--format`、`--max-graph-bytes`，也可显式附加 `--read-only` 与 `--existing`。不接受写操作、冒号命令、脚本、标准输入、`--create`、`--atomic` 或 `--copy`。
+- 默认预算为 200 万步、128 MiB 累计计费字节。此模式可单独使用 `--query-bytes N` 将字节预算设为正整数。例如在 64 位机器上对 260 MiB 数据全表计数，可同时指定 `--max-graph-bytes 274726912 --query-bytes 536870912`。前者限制文件逻辑大小，后者包含扫描已解码记录与结果的累计开销。两项均无法直接限定进程驻留内存。输出结果仍在内存中汇集，大批导出优先使用 `--records`。
 
 ## 二、浏览器
 

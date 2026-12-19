@@ -15,11 +15,35 @@ import time
 from bench import fingerprint, require
 
 MIB = 1 << 20
+QUERY_BYTES = 512 * MIB
+
+
+def compare_queries(invoke, path, cap, count, body):
+    """Check each execution against the fixture, not just against its peer."""
+    common = [path, *cap, "--format", "json"]
+    scan = ["--disk-query", "--query-bytes", str(QUERY_BYTES)]
+    queries = [
+        ("diskCount", "fullCount", ["-c", "MATCH (n:V) RETURN count(*) AS total"],
+         {"columns": ["total"], "rows": [[count]]}),
+        ("diskHop", "fullHop", ["--params", json.dumps({"root": 1}), "-c",
+                                "MATCH (a:V {id:$root})-[:E]->(b:V) RETURN b.id AS id"],
+         {"columns": ["id"], "rows": [[count], [count]]}),
+        ("diskTail", "full", ["--params", json.dumps({"last": count}), "-c",
+                              "MATCH (n:V {id:$last}) RETURN n.id AS id, n.body AS body"],
+         {"columns": ["id", "body"], "rows": [[count, body]]}),
+    ]
+    for disk, full, query, expected in queries:
+        for name, options in ((disk, scan), (full, ["--read-only"])):
+            actual = invoke(name, [*options, *common, *query])
+            # Distinguish JSON integers from booleans and floating-point values.
+            require(json.dumps(actual, sort_keys=True) == json.dumps([expected], sort_keys=True),
+                    f"{name}: unexpected result shape or value")
 
 
 def exercise(cli, root, large):
     count = 260 if large else 12
-    report = {"sha256": fingerprint(cli), "nodes": count, "observations": {}}
+    report = {"sha256": fingerprint(cli), "nodes": count, "queryBytes": QUERY_BYTES,
+              "observations": {}}
     path = root / "graph.pavo"
     params = root / "params.json"
     params.write_text(json.dumps({"text": "x" * MIB}), encoding="utf-8")
@@ -52,6 +76,9 @@ def exercise(cli, root, large):
     for start in range(1, count + 1, 8):
         end = min(start + 7, count)
         setup.append(f"UNWIND range({start},{end}) AS i CREATE (:V {{id:i,body:$text}})")
+    setup.append("CREATE REL TABLE E(FROM V TO V)")
+    link = f"MATCH (a:V {{id:1}}), (b:V {{id:{count}}}) CREATE (a)-[:E]->(b)"
+    setup.extend([link, link])
     invoke("create", ["--create", path, *cap, "--script", "--atomic", "--params-file", params],
            script=";\n".join(setup))
     if large:
@@ -59,13 +86,14 @@ def exercise(cli, root, large):
     info, = invoke("metadata", ["--records", "info", path, *cap])
     require(info["nodes"] == count and info["logicalBytes"] > count * MIB, "size mismatch")
     report["logicalBytes"] = info["logicalBytes"]
+    require(info["hasIndexes"] is True and info["edges"] == 2, "missing indexes or edges")
+    report["hasIndexes"] = info["hasIndexes"]
+    report["edges"] = info["edges"]
     invoke("tightLimit", ["--read-only", path, "-c", "RETURN 1",
                           "--max-graph-bytes", str(info["logicalBytes"] - 1)], reject=True)
     row, = invoke("tail", ["--records", "nodes", path, *cap, "--after", count - 1, "--limit", 1])
     require(row["_id"] == row["id"] == count and row["body"] == "x" * MIB, "tail mismatch")
-    result, = invoke("full", ["--read-only", path, *cap, "--format", "json", "-c",
-                              f"MATCH (n:V {{id:{count}}}) RETURN n.body"])
-    require(result["rows"] == [[row["body"]]], "full and streamed values differ")
+    compare_queries(invoke, path, cap, count, row["body"])
     require(invoke("recheck", ["--records", "info", path, *cap]) == [info], "metadata changed")
     return report
 

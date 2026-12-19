@@ -1,7 +1,7 @@
 # PavoDB
 
 > **维护提示** — 当前能力、限制和运行命令变化时更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or an optional HTTP transaction server.
 
@@ -47,6 +47,7 @@ python3 tools/python/graphrag.py --runner target/debug/pavo-runner
 
 | 应用场景 | 入口 |
 |---|---|
+| 按需查询已关闭的 v2 文件 | [磁盘 Cypher 子集](crates/pavodb/DISK_QUERY.md) · [主键与邻接索引](prototypes/storage/INDEX.md) · `pavo --disk-query database.pavo -c 'MATCH (n) RETURN count(*)'` |
 | 保存倒排表与 HNSW 索引 | [Rust 索引接口](docs/04-modules/07-indexed-search.md) · `cargo run --locked --example indexed_search` |
 | 连接 Agent | [只读 MCP 服务](tools/mcp/README.md) · [Skill](skills/pavodb-integrate/SKILL.md) |
 | 在脚本中使用 | [Python 标准库客户端](tools/python/README.md) · [Node.js 24+ TypeScript 客户端](tools/typescript/README.md) |
@@ -65,7 +66,7 @@ fi
 
 ## 三、使用边界
 
-- 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值默认总计 256 MiB，64 位进程可显式设置至 4 GiB。常规查询仍需载入全图。按需读取 v2 文件可用 [RecordReader](docs/10-developer-api/00-overview.md) 和 `pavo --records`。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
+- 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值默认总计 256 MiB，64 位进程可显式设置至 4 GiB。常规查询仍需载入全图。按需读取 v2 文件可用 [RecordReader](docs/10-developer-api/00-overview.md)、`pavo --records` 或上表的 `--disk-query` 子集。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
 - [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，独立 HTTP 服务默认只监听回环地址，暂不提供生产部署和集群保证。
 - 版本 `0.0.0` 尚未发行。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。

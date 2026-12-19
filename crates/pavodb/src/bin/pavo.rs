@@ -7,7 +7,7 @@ mod records;
 mod script;
 
 use format::Format;
-use pavodb::{Database, Params, Session, StoreOptions, Value};
+use pavodb::{Budget, Database, DiskQuery, Params, Session, StoreOptions, Value};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -15,11 +15,14 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
+pavo --disk-query DATABASE -c QUERY [--query-bytes N] [OPTIONS]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 
   --create             Create a new database, failing if the path exists
   --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
+  --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
+  --query-bytes N      Cumulative byte budget for --disk-query (default 128 MiB)
   --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
   -c, --execute QUERY  Execute one Cypher statement
   -f, --file PATH      Execute a UTF-8, semicolon-delimited script
@@ -56,6 +59,8 @@ struct Options {
     path: Option<String>,
     copy: Option<(String, String)>,
     store: Option<StoreOptions>,
+    disk_query: bool,
+    query_bytes: Option<usize>,
     source: Option<Source>,
     params: Option<Params>,
     format: Option<Format>,
@@ -95,6 +100,17 @@ impl Options {
             match if positional { "" } else { arg.as_str() } {
                 "--" => positional = true,
                 "--copy" => once(&mut opts.copy, (value()?, value()?), "use only one --copy")?,
+                "--disk-query" => opts.disk_query = true,
+                "--query-bytes" => {
+                    let bytes = value()?
+                        .parse::<std::num::NonZeroUsize>()
+                        .map_err(|_| "expected a positive --query-bytes value")?;
+                    once(
+                        &mut opts.query_bytes,
+                        bytes.get(),
+                        "use only one --query-bytes",
+                    )?;
+                }
                 "--max-graph-bytes" => {
                     let bytes = value()?.parse().map_err(|_| "invalid --max-graph-bytes")?;
                     once(
@@ -147,6 +163,17 @@ impl Options {
                 _ => once(&mut opts.path, arg, "supply only one database path")?,
             }
         }
+        if opts.query_bytes.is_some() && !opts.disk_query {
+            return Err("--query-bytes requires --disk-query".into());
+        }
+        if opts.disk_query {
+            if opts.copy.is_some() || opts.atomic || opts.create {
+                return Err("--disk-query conflicts with --copy, --atomic and --create".into());
+            }
+            if matches!(opts.path.as_deref(), None | Some("" | ":memory:")) {
+                return Err("--disk-query requires an existing v2 file path".into());
+            }
+        }
         if let Some((source, target)) = &opts.copy {
             if opts.source.is_some()
                 || opts.params.is_some()
@@ -159,9 +186,12 @@ impl Options {
             {
                 return Err("--copy can only be combined with --max-graph-bytes".into());
             }
-            if matches!(source.as_str(), "" | ":memory:" | "--max-graph-bytes")
-                || matches!(target.as_str(), "" | ":memory:" | "--max-graph-bytes")
-            {
+            if [source, target].iter().any(|path| {
+                matches!(
+                    path.as_str(),
+                    "" | ":memory:" | "--max-graph-bytes" | "--disk-query" | "--query-bytes"
+                )
+            }) {
                 return Err("--copy requires a file and a new directory".into());
             }
             return Ok(opts);
@@ -353,6 +383,20 @@ fn run() -> Result<()> {
             Format::Json
         });
     let path = opts.path.as_deref().unwrap_or(":memory:");
+    if opts.disk_query {
+        let Source::Execute(query) = source else {
+            return Err("--disk-query requires one statement via -c or --execute".into());
+        };
+        let db = DiskQuery::open_with_options(path, store)?;
+        let budget = opts
+            .query_bytes
+            .map_or_else(Budget::default, |bytes| Budget::new(2_000_000, bytes));
+        let result = db.execute(query.trim(), opts.params.unwrap_or_default(), &budget)?;
+        let mut writer = BufWriter::new(io::stdout().lock());
+        format.write(&mut writer, result)?;
+        writer.flush()?;
+        return Ok(());
+    }
     let db = if path == ":memory:" {
         Database::memory()
     } else if opts.read_only {
