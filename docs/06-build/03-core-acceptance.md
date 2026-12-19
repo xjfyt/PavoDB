@@ -50,7 +50,7 @@ python tools/acceptance/run_core.py --group C R --report core-read.json
 
 ## 四、Windows 管道编码复验
 
-中文 Windows 上 Python 3.11.13 的默认管道编码为 `cp936` 时，Rust 输出的本地化 UTF-8 错误曾导致 [HTTP 进程验证](../../crates/pavodb-server/tests/smoke.py)在检查拒绝打开缺失库时解码失败。该脚本显式以 UTF-8 读取服务输出。H23、H24、H25 共用此脚本，仅更新其来源摘要及清单摘要，200 个输入、预期和分母保持不变。更新前清单 SHA-256 以 `3a9276f6618e` 开头，更新后以 `322140b8426c` 开头，复验时需核对报告中的完整值。
+中文 Windows 上 Python 3.11.13 的默认管道编码为 `cp936` 时，Rust 输出的本地化 UTF-8 错误曾导致 [HTTP 进程验证](../../crates/pavodb-server/tests/smoke.py)在检查拒绝打开缺失库时解码失败。该脚本显式以 UTF-8 读取服务输出。H23、H24、H25 共用此脚本。修复时仅更新其来源摘要及清单摘要，清单 SHA-256 从 `3a9276f6618e…` 变为 `322140b8426c…`。后续客户端测试文件也更新了来源摘要，见下一节。
 
 在未设置 `PYTHONUTF8` 的原生中文控制台中运行以下命令。第一行记录环境，第二行应保留正常关停且显示 `HTTP smoke passed`。全量验收为 Python 子进程指定 UTF-8，仍须单独验证用户直接运行脚本的路径。
 
@@ -58,3 +58,14 @@ python tools/acceptance/run_core.py --group C R --report core-read.json
 python -c "import locale, os, sys; print(locale.getpreferredencoding(False), sys.flags.utf8_mode, os.getenv('PYTHONUTF8'))"
 python crates/pavodb-server/tests/smoke.py target/debug/pavodb-server.exe
 ```
+
+## 五、客户端故障专项
+
+[故障程序](../../tools/acceptance/fixtures/fault_runner.rs)仅由测试调用仓库工具链中的 `rustc` 编译到临时目录。Python、TypeScript 分别验证子进程超时退出、响应编号不符和提交应答丢失。MCP 验证取消通知后锁已释放、服务仍能响应且不会发出迟到结果。缺少编译器、目标没有实际运行或被跳过均不能计为通过。运行应用和 SDK 无需编译测试程序。
+
+```bash
+python tools/acceptance/sdk_faults.py --bin-dir target/debug --report sdk-faults-local.json
+python tools/acceptance/run_core.py --ids H05 H06 H07 H08 H09 H10 H11 H12 H13 H14 H15 --report sdk-recheck.json
+```
+
+第一条命令为[独立七项报告](../../tools/acceptance/sdk_faults.py)，全部成功时退出 0。第二条复验 Python、TypeScript 两份测试源文件中的原有核心断言，全部选中项成功时按部分验收退出 2。新增故障用例不计入核心分母。两份测试源文件的内容变化后，核心清单 SHA-256 为 `913eb6f93f6831611dcdec92abb7ea3b9e5e6a89a9683942cdcdbeae2b9820ae`。两次更新均保留 200 个编号、标题、输入、预期、来源路径和分类分母。合并验证须使用同版来源与完整清单摘要。

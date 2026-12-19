@@ -47,7 +47,7 @@ with Session() as db:
 
 ## 四、集中验证
 
-完成工作区构建后从仓库根目录执行。测试默认使用 `target/debug/pavo-runner`，也可设置 `PAVO_RUNNER` 覆盖。只使用内存图和临时文件。
+完成工作区构建后从仓库根目录执行。测试默认使用 `target/debug/pavo-runner`，Windows 加 `.exe`，也可设置 `PAVO_RUNNER` 覆盖。只使用内存图和临时文件。超时、响应编号错误和提交应答丢失用例通过 `rustc` 临时编译[故障测试程序](../acceptance/fixtures/fault_runner.rs)。运行客户端本身无需编译器。
 
 ```bash
 python3 -m unittest discover -s tools/python

@@ -28,8 +28,8 @@
     "tools/conformance/bolt_reference.py": "bf16dd79b28141b454749fa46da736f38706039b68c754bed266120e1f263408",
     "tools/conformance/reference.py": "b9221adc5ff3ce8b9697f9bc7325dd1d3cb17baae38ad35e512c71641bc859f8",
     "tools/migration/roundtrip.py": "126aedc61dda415577dd125173b44898c19d0ce85e613a3f9cc0f43ad037e477",
-    "tools/python/test_pavodb.py": "b795fc38b8b7ff6c47b4eea65ff439946ccc977c5d69db5ac089dd8d2826946c",
-    "tools/typescript/pavodb.test.ts": "6cc2fcbb142ce7a71e87364dcb079cca0df437378aceb8c5f4cc06df02f6643b"
+    "tools/python/test_pavodb.py": "4480f338e9fafdb5b5097909da725fa76d42464260f8e6332d880fbfacc2807a",
+    "tools/typescript/pavodb.test.ts": "9c195497a47e58d007afd7f526e0134bdd5451410ab6ad2a128f070a682620db"
   },
   "cases": [
     {"id":"C01","kind":"runner","sha256":"a0fa0f8c8b54b4d43fa17ecfa0a6a98078a1d407befa80fa424dc869b7ae19f2","sources":[],"title":"重开后表目录的编号、种类及约束标记"},

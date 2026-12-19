@@ -1,6 +1,7 @@
 """Integration tests require the matching local pavo-runner, no installed packages."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,12 @@ from pavodb import Session, PavoError, Result
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNNER = os.environ.get("PAVO_RUNNER", ROOT / "target" / "debug" / "pavo-runner")
+sys.path.insert(0, str(ROOT / "tools/acceptance/fixtures"))
+from fault_runner import fault_runner, locked
+
+
+SUFFIX = ".exe" if os.name == "nt" else ""
+RUNNER = os.environ.get("PAVO_RUNNER", ROOT / "target" / "debug" / ("pavo-runner" + SUFFIX))
 DDL = "CREATE NODE TABLE Paper(id INT64, name STRING, PRIMARY KEY(id))"
 INSERT = "CREATE (:Paper {id:$id,name:$name})"
 
@@ -189,20 +195,32 @@ class Client(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.db.query("RETURN 1")
 
-    @unittest.skipUnless(os.name == "posix", "test fixture uses a POSIX executable")
-    def test_stalled_and_malformed_runner(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            for script, expected, timeout in [
-                ("exec sleep 5", "timeout", 0.5),
-                ("""echo '{"id":2,"ok":true}'""", "transport", 5.0),
-            ]:
-                # Keep the protocol assertion independent of process startup latency.
-                runner = Path(tmp) / expected
-                runner.write_text("#!/bin/sh\nread -r line\n" + script + "\n", encoding="utf-8")
-                runner.chmod(0o700)
-                with self.assertRaises(PavoError) as error:
-                    Session(runner=runner, timeout=timeout)
-                self.assertEqual(error.exception.stage, expected)
+    def test_stalled_runner_is_terminated(self):
+        runner = fault_runner(self, "stall")
+        with self.assertRaises(PavoError) as error:
+            Session(runner=runner, timeout=1.5)
+        self.assertEqual(error.exception.stage, "timeout")
+        self.assertEqual(runner.with_suffix(".lock").read_bytes(), b"ready")
+        self.assertFalse(locked(runner))
+
+    def test_wrong_response_id_is_rejected(self):
+        runner = fault_runner(self, "malformed")
+        with self.assertRaises(PavoError) as error:
+            Session(runner=runner, timeout=5.0)
+        self.assertEqual(error.exception.stage, "transport")
+        self.assertEqual(runner.with_suffix(".seen").read_bytes(), b"open")
+
+    def test_lost_commit_acknowledgement_retires_session(self):
+        runner = fault_runner(self, "commit")
+        with Session(runner=runner, timeout=5) as db:
+            with self.assertRaises(PavoError) as error:
+                with db.transaction(read_only=False):
+                    pass
+            self.assertEqual(runner.with_suffix(".seen").read_bytes(), b"commit")
+            self.assertEqual(error.exception.stage, "transport")
+            self.assertIn("Commit outcome unknown", str(error.exception))
+            with self.assertRaisesRegex(RuntimeError, "session is closed"):
+                db.query("RETURN 1")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ target/debug/pavo "$work/demo.pavo" < examples/knowledge.cypher
 python3 -I "$PWD/tools/mcp/server.py" --runner "$PWD/target/debug/pavo-runner" --database "$work/demo.pavo"
 ```
 
-最后一条命令等待 MCP 客户端消息。终端手动退出可关闭标准输入。支持 `mcpServers` 的客户端可按以下示例配置，把四个路径替换为实际绝对路径。运行器和文件须为可信目录中的普通文件，末级符号链接会被拒绝。服务与本仓 Python 客户端配套使用，不需要单独安装 SDK。
+最后一条命令等待 MCP 客户端消息。终端手动退出可关闭标准输入。支持 `mcpServers` 的客户端可按以下示例配置，把四个路径替换为实际绝对路径。运行器和文件须为可信目录中的普通文件，末级符号链接会被拒绝。Windows 上指定 `pavo-runner.exe` 的完整路径。服务与本仓 Python 客户端配套使用，不需要单独安装 SDK。
 
 ```json
 {
@@ -59,7 +59,7 @@ python3 -I "$PWD/tools/mcp/server.py" --runner "$PWD/target/debug/pavo-runner" -
 
 ## 四、集中复核
 
-构建后在仓库根目录执行。默认使用 `target/debug/pavo-runner`，可设置 `PAVO_RUNNER` 指定本地可信运行器。测试使用临时合成图，检查协议协商、参数化查询、拒绝写操作、文件字节不变、证据、推理与预算。只有取消测试使用专门阻塞的测试程序，该用例要求 POSIX。
+构建后在仓库根目录执行。默认使用 `target/debug/pavo-runner`，可设置 `PAVO_RUNNER` 指定本地可信运行器。测试使用临时合成图，检查协议协商、参数化查询、拒绝写操作、文件字节不变、证据、推理与预算。只有取消测试使用仓库工具链中的 `rustc` 临时编译[故障测试程序](../acceptance/fixtures/fault_runner.rs)，通过文件锁先确认子进程仍在运行，发送取消通知后再确认锁已释放、没有迟到的响应。Windows 和 Linux 使用同一流程。
 
 ```bash
 python3 -m unittest discover -s tools/mcp

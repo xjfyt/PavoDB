@@ -1,13 +1,15 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Session, type Transaction } from "./pavodb.ts";
 
+const suffix = process.platform === "win32" ? ".exe" : "";
 const runner = process.env.PAVO_RUNNER ?? fileURLToPath(
-  new URL("../../target/debug/pavo-runner", import.meta.url),
+  new URL("../../target/debug/pavo-runner" + suffix, import.meta.url),
 );
 const ddl = "CREATE NODE TABLE Paper(id INT64 PRIMARY KEY, name STRING)";
 const insert = "CREATE (:Paper {id:$id, name:$name})";
@@ -15,7 +17,7 @@ const all = "MATCH (p:Paper) RETURN p.id, p.name ORDER BY p.id";
 
 async function temp(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "pavodb-ts-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 }));
   return dir;
 }
 
@@ -181,25 +183,34 @@ test("missing executable is a transport error", async t => {
   await assert.rejects(Session.open({ runner: join(await temp(t), "missing") }), { stage: "transport" });
 });
 
-test("a stalled child is terminated", { skip: process.platform === "win32" }, async t => {
-  const path = join(await temp(t), "stalled");
-  await writeFile(path, "#!/usr/bin/env node\nprocess.stdin.resume();\n", { mode: 0o700 });
-  await assert.rejects(Session.open({ runner: path, timeoutMs: 150 }), { stage: "timeout" });
+async function faultRunner(t: TestContext, mode: "stall" | "malformed" | "commit") {
+  const source = fileURLToPath(new URL("../acceptance/fixtures/fault_runner.rs", import.meta.url));
+  const base = join(await temp(t), mode);
+  const path = base + suffix;
+  execFileSync("rustc", ["--edition=2024", source, "-o", path], {
+    cwd: fileURLToPath(new URL("../../", import.meta.url)), timeout: 60000, windowsHide: true,
+  });
+  return { path, base };
+}
+
+test("a stalled child is terminated", async t => {
+  const { path, base } = await faultRunner(t, "stall");
+  await assert.rejects(Session.open({ runner: path, timeoutMs: 1500 }), { stage: "timeout" });
+  assert.equal(await readFile(base + ".lock", "utf8"), "ready");
+  execFileSync(path, ["--probe"], { timeout: 3000, windowsHide: true });
 });
 
-test("lost commit acknowledgements retire the session", { skip: process.platform === "win32" }, async t => {
-  const path = join(await temp(t), "mock.cjs");
-  await writeFile(path, `#!/usr/bin/env node
-require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
-  const { id, op } = JSON.parse(line);
-  if (op === "commit") process.exit(1);
-  console.log(JSON.stringify({
-    id, ok: true, columns: [], rows: [], more: false, inTransaction: op === "begin"
-  }));
+test("a response with the wrong id is rejected", async t => {
+  const { path, base } = await faultRunner(t, "malformed");
+  await assert.rejects(Session.open({ runner: path, timeoutMs: 5000 }), { stage: "transport" });
+  assert.equal(await readFile(base + ".seen", "utf8"), "open");
 });
-`, { mode: 0o700 });
+
+test("lost commit acknowledgements retire the session", async t => {
+  const { path, base } = await faultRunner(t, "commit");
   const db = await Session.open({ runner: path });
   t.after(() => db.close());
   await assert.rejects(db.write(() => 1), { stage: "transport", commitUnknown: true });
+  assert.equal(await readFile(base + ".seen", "utf8"), "commit");
   await assert.rejects(db.query("RETURN 1"), /closed/);
 });

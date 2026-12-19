@@ -10,15 +10,17 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const dir = await mkdtemp(join(tmpdir(), "pavo-mcp-"));
 const file = join(dir, "offline.pavo");
 const client = new Client({ name: "pavodb-check", version: "0.0.0" });
+const windows = process.platform === "win32";
+const binary = name => resolve("target/debug", windows ? `${name}.exe` : name);
 try {
-  execFileSync(resolve("target/debug/pavo"), [file], {
+  execFileSync(binary("pavo"), [file], {
     input: await readFile("examples/knowledge.cypher"), timeout: 30000,
   });
   const before = await readFile(file);
   await client.connect(new StdioClientTransport({
-    command: process.env.PYTHON || "python3",
+    command: process.env.PYTHON || (windows ? "python" : "python3"),
     args: ["-I", resolve("tools/mcp/server.py"), "--runner",
-      resolve("target/debug/pavo-runner"), "--database", file],
+      binary("pavo-runner"), "--database", file],
   }));
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(t => t.name).sort(), [

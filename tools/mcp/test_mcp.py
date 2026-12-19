@@ -11,9 +11,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/python"))
+sys.path.insert(0, str(ROOT / "tools/acceptance/fixtures"))
+from fault_runner import fault_runner, locked
 from pavodb import Session
 
-RUNNER = Path(os.environ.get("PAVO_RUNNER", ROOT / "target/debug/pavo-runner")).absolute()
+DEFAULT_RUNNER = ROOT / "target/debug" / ("pavo-runner.exe" if os.name == "nt" else "pavo-runner")
+RUNNER = Path(os.environ.get("PAVO_RUNNER", DEFAULT_RUNNER)).absolute()
 SERVER = ROOT / "tools/mcp/server.py"
 
 
@@ -144,28 +147,22 @@ class Stdio(unittest.TestCase):
         self.assertIn("[budget]", failure)
         self.assertEqual(self.request("ping")["result"], {})
 
-    @unittest.skipUnless(os.name == "posix", "test shim needs a POSIX executable")
     def test_cancellation_kills_stalled_runner_without_late_result(self):
-        # Use an inert blocking runner here only, to make cancellation deterministic.
-        marker = self.graph.with_name("waiting")
-        runner = self.graph.with_name("stall")
-        runner.write_text("#!/usr/bin/env python3\nimport os, time, pathlib\n"
-                          f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
-                          "time.sleep(20)\n", encoding="utf-8")
-        runner.chmod(0o700)
+        # A process-owned lock is a portable liveness probe. Unlike a PID
+        # signal, it cannot target another process after rapid PID reuse.
+        runner = fault_runner(self, "stall")
+        marker = runner.with_suffix(".lock")
         self.connect(runner)
         self.send({"id": "slow", "method": "tools/call", "params": {"name": "pavo_catalog"}})
         deadline = time.monotonic() + 5
         while not marker.exists() or not marker.stat().st_size:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
+        self.assertTrue(locked(runner))
         self.assertIn("[busy]", self.call("pavo_catalog", error=True))
         self.send({"method": "notifications/cancelled", "params": {"requestId": "slow"}})
-        while True:
-            try:
-                os.kill(int(marker.read_text()), 0)
-            except ProcessLookupError:
-                break
+        deadline = time.monotonic() + 5
+        while locked(runner):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         self.assertEqual(self.request("ping")["result"], {})

@@ -59,4 +59,6 @@ try {
 
 ## 四、失败处理
 
-`PavoError.stage` 保留引擎错误阶段。参数类型、范围与文件预检失败也可能抛出 JavaScript 原生异常。`timeoutMs` 默认 30000，按单次通信往返计算，分页涉及多次往返。超时或协议失步时终止进程并报告 `timeout` 或 `transport`。若 `commitUnknown` 为真，关闭后重新打开数据库，按业务主键核查提交结果，避免直接重试。测试中的模拟挂起及提交应答丢失用例仅在类 Unix 平台运行。
+`PavoError.stage` 保留引擎错误阶段。参数类型、范围与文件预检失败也可能抛出 JavaScript 原生异常。`timeoutMs` 默认 30000，按单次通信往返计算，分页涉及多次往返。超时或协议失步时终止进程并报告 `timeout` 或 `transport`。若 `commitUnknown` 为真，关闭后重新打开数据库，按业务主键核查提交结果，避免直接重试。
+
+超时、响应编号错误和提交应答丢失用例通过 `rustc` 临时编译[故障测试程序](../acceptance/fixtures/fault_runner.rs)，Windows 与 Linux 使用同一流程。运行客户端本身无需编译器。
