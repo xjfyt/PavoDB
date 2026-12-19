@@ -103,3 +103,36 @@ fn encoded_budget_counts_escapes_in_the_whole_result() {
     };
     assert_eq!(bounded(output).unwrap_err().stage, "budget");
 }
+
+#[test]
+fn read_only_open_preserves_file_and_refuses_creation() {
+    let path = std::env::temp_dir().join(format!(
+        "pavo-ro-{}-{}.pavo",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let input = |requests: Vec<Value>| {
+        requests
+            .iter()
+            .map(|v| format!("{v}\n"))
+            .collect::<String>()
+    };
+    let open = json!({"id":1,"op":"open","path":path,"existing":true,"readOnly":true});
+    let replies = run(&input(vec![open.clone()]));
+    assert_eq!(replies[0]["stage"], "storage");
+    assert!(!path.exists());
+    drop(Database::open(&path).unwrap());
+    let bytes = std::fs::read(&path).unwrap();
+    let replies = run(&input(vec![
+        open,
+        json!({"id":2,"op":"execute","query":"CALL pavo.stats() RETURN *"}),
+        json!({"id":3,"op":"execute","query":"CREATE NODE TABLE N(id INT64 PRIMARY KEY)"}),
+    ]));
+    assert_eq!(replies[1]["rows"], json!([[0, 0, 0, 0]]));
+    assert_eq!(replies[2]["stage"], "transaction");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(path).unwrap();
+}

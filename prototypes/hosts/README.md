@@ -17,7 +17,7 @@ python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
 
 ## 二、数据与权限边界
 
-`viewer.py` 一次性打开文件，在只读事务中查询目录、节点和有向关系，回滚、关闭并等待子进程退出，之后才提供 HTTP 内存快照。文件打开仍遵循底层运行器的锁与恢复规则。仅在可信的单人开发机使用可写副本。数据更新后需要重启刷新。本服务仅监听 127.0.0.1，检查 Host 和 Origin，无账号认证，同机进程均可访问。不可代理到公网。
+`viewer.py` 一次性只读打开已有文件，在只读事务中查询目录、节点和有向关系，回滚、关闭并等待子进程退出，之后才提供 HTTP 内存快照。文件打开遵循底层运行器的锁规则，若需恢复则拒绝加载。仅在可信的单人开发机使用离线副本。数据更新后需要重启刷新。本服务仅监听 127.0.0.1，检查 Host 和 Origin，无账号认证，同机进程均可访问。不可代理到公网。
 
 - 默认 `off` 仅提供 `GET /health`，不启动数据库进程。
 - `viewer` 增加本地静态资源与 `GET /api/config`。用 JSON 对象 `{}` 调用 `POST /api/connect_db` 和 `POST /api/get_schema_stats`。

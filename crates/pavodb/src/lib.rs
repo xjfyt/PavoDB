@@ -1,4 +1,4 @@
-//! Embedded PavoDB M1 prototype. The on-disk format is experimental.
+//! Embedded PavoDB development preview. The on-disk format is experimental.
 //!
 //! ```
 //! use pavodb::{Database, Params, json};
@@ -10,6 +10,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod procedures;
 pub use pavodb_contracts::{Budget, Error, Output, Params, Result, Value, json};
 use pavodb_contracts::{Expr, Graph, Statement};
 use pavodb_storage::{Store, WriteTxn};
@@ -27,6 +28,29 @@ impl Database {
     /// Open or create an experimental database. Existing foreign files are refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self(Store::open(path.as_ref())?))
+    }
+    /// Opens a closed, consistent file without creating or repairing it.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self(Store::open_read_only(path.as_ref())?))
+    }
+
+    /// Copy one committed snapshot into a new directory. Verify it before returning.
+    /// Source files and active uncommitted changes are never modified.
+    pub fn copy_to(&self, directory: impl AsRef<Path>) -> Result<std::path::PathBuf> {
+        let directory = directory.as_ref();
+        let snapshot = self.0.snapshot()?;
+        std::fs::create_dir(directory).map_err(|e| Error::new("storage", e.to_string()))?;
+        let target = directory.join("graph.pavo");
+        {
+            let dest = Self::open(&target)?;
+            let mut tx = dest.0.begin()?;
+            *tx.graph() = (*snapshot).clone();
+            tx.commit()?;
+        }
+        if Self::open_read_only(&target)?.0.snapshot()? != snapshot {
+            return Err(Error::new("storage", "copied snapshot failed verification"));
+        }
+        Ok(target)
     }
     pub fn session(&self) -> Session {
         Session {
@@ -60,6 +84,17 @@ pub struct Session {
     failed: bool,
 }
 impl Session {
+    /// Call a registered read-only procedure without interpolating query text.
+    pub fn call(&mut self, name: &str, options: Params) -> Result<Output> {
+        let plan = Prepared(Statement::Call {
+            name: name.into(),
+            args: vec![Expr::Param("options".into())],
+        });
+        self.run(
+            &plan,
+            Params::from_iter([("options".into(), Value::Object(options))]),
+        )
+    }
     pub fn prepare(&self, query: &str) -> Result<Prepared> {
         pavodb_language::parse(query).map(Prepared)
     }
@@ -126,6 +161,11 @@ impl Session {
     fn dispatch(&mut self, stmt: &Statement, params: &Params, budget: &Budget) -> Result<Output> {
         budget.check()?;
         let read = |graph: &Graph| -> Result<Output> {
+            if let Statement::Call { name, args } = stmt
+                && name.contains('.')
+            {
+                return procedures::run(name, args, params, graph, budget);
+            }
             let plan = pavodb_binder::plan(stmt, graph, params)?;
             let stmt = plan.as_ref();
             let output = match stmt {

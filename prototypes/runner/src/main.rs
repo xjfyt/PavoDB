@@ -1,4 +1,4 @@
-//! M1 process boundary. One session and at most one outstanding result.
+//! Local process boundary. One session and at most one outstanding result.
 //! All output on stdout is protocol traffic.
 
 use pavodb::{Database, Error, Output, Params, Prepared, Result, Session};
@@ -26,6 +26,10 @@ fn protocol(message: &str) -> Error {
 enum Command {
     Open {
         path: String,
+        #[serde(default)]
+        existing: bool,
+        #[serde(default)]
+        read_only: bool,
     },
     Begin {
         #[serde(default)]
@@ -109,11 +113,16 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(path: String) -> Result<Self> {
+    fn open(path: String, existing: bool, read_only: bool) -> Result<Self> {
         if path.is_empty() {
             return Err(protocol("empty database path"));
         }
-        let database = if path == ":memory:" {
+        if existing && !std::path::Path::new(&path).is_file() {
+            return Err(Error::new("storage", "existing regular file required"));
+        }
+        let database = if read_only {
+            Database::open_read_only(&path)?
+        } else if path == ":memory:" {
             Database::memory()
         } else {
             Database::open(path)?
@@ -259,8 +268,12 @@ impl Runner {
                 self.connection = None;
                 Ok(Page::default())
             }
-            Command::Open { path } if self.connection.is_none() => {
-                self.connection = Some(Connection::open(path)?);
+            Command::Open {
+                path,
+                existing,
+                read_only,
+            } if self.connection.is_none() => {
+                self.connection = Some(Connection::open(path, existing, read_only)?);
                 Ok(Page::default())
             }
             op => self

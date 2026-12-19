@@ -400,6 +400,7 @@ dependencies = [
 name = "pavodb"
 version = "0.0.0"
 dependencies = [
+ "pavodb-analytics",
  "pavodb-binder",
  "pavodb-contracts",
  "pavodb-execution",

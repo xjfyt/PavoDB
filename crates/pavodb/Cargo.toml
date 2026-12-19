@@ -13,3 +13,8 @@ pavodb-contracts = { path = "../../prototypes/contracts" }
 pavodb-execution = { path = "../../prototypes/execution" }
 pavodb-language = { path = "../../prototypes/language" }
 pavodb-storage = { path = "../../prototypes/storage" }
+pavodb-analytics = { path = "../pavodb-analytics", optional = true }
+
+[features]
+default = ["analytics"]
+analytics = ["dep:pavodb-analytics"]

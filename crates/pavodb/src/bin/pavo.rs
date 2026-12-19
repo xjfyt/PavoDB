@@ -5,9 +5,17 @@ use std::io::{self, BufRead, Write};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| ":memory:".into());
+    if path == "--copy" {
+        let (Some(source), Some(target), None) = (args.next(), args.next(), args.next()) else {
+            return Err("usage: pavo --copy SOURCE NEW_DIRECTORY".into());
+        };
+        let output = Database::open_read_only(source)?.copy_to(target)?;
+        println!("{}", output.display());
+        return Ok(());
+    }
     if path == "--help" || args.next().is_some() {
         println!(
-            "pavo [DATABASE.pavo | :memory:]\nRead one Cypher statement per line. Transaction commands: :begin :commit :rollback"
+            "pavo [DATABASE.pavo | :memory:]\npavo --copy SOURCE NEW_DIRECTORY\nRead one Cypher statement per line. Transaction commands: :begin :commit :rollback"
         );
         return Ok(());
     }

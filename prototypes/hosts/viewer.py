@@ -19,9 +19,10 @@ def encode(data):
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
-def exchange(runner, database, requests):
+def exchange(runner, database, requests, *, read_only=False):
     """Bound the whole exchange and each response. Keep only complete results."""
-    commands = [dict(op="open", path=str(database)), *requests, dict(op="close")]
+    options = {"existing": True, "readOnly": True} if read_only else {}
+    commands = [dict(op="open", path=str(database), **options), *requests, dict(op="close")]
     results = []
     with subprocess.Popen([runner], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         deadline = Timer(30, proc.kill)
@@ -88,7 +89,7 @@ class Snapshot:
             dict(op="execute", query=f"MATCH (n) RETURN n LIMIT {NODE_CAP+1}"),
             dict(op="execute", query=f"MATCH (a)-[r]->(b) RETURN r LIMIT {EDGE_CAP+1}"),
             dict(op="rollback"),
-        ])
+        ], read_only=True)
         if len(nodes) > NODE_CAP or len(edges) > EDGE_CAP:
             raise ValueError("超出本地浏览器的快照规模")
         self.nodes, self.edges = {}, {}

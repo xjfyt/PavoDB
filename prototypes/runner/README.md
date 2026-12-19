@@ -32,3 +32,16 @@
 请求行含换行最多 4 MiB，每连接最多 64 个预编译句柄，文本总计最多 4 MiB。所有页合计按 `[columns,rows]` 的紧凑 JSON 计量，上限 16 MiB。自动提交写入在提交前检查该上限。此限额只约束协议结果，不保证查询期间进程内存峰值。
 
 集中验证时运行 `cargo test --locked -p pavodb-runner`。用例覆盖分页与句柄隔离、取消回滚、非法协议、超长请求恢复和结果转义开销。
+
+## 四、只读文件与分析调用
+
+本地调试已关闭文件时发送下列请求。文件以下例的相对路径从进程工作目录解析。使用可信绝对路径更稳妥。单独设置 `existing` 只在打开前检查普通文件，不能替代只读文件模式。`readOnly` 使用只读存储打开并禁止写事务。读请求可自动提交，也可以显式固定一个读快照。
+
+```jsonl
+{"op":"open","id":1,"path":"demo.pavo","existing":true,"readOnly":true}
+{"op":"begin","id":2,"readOnly":true}
+{"op":"execute","id":3,"query":"CALL pavo.procedures() RETURN *"}
+{"op":"execute","id":4,"query":"CALL algo.pagerank($options) RETURN *","params":{"options":{"topK":5}}}
+{"op":"rollback","id":5}
+{"op":"close","id":6}
+```
