@@ -279,7 +279,7 @@ def run(args, work):
     step("http", lambda c: c([PYTHON, "crates/pavodb-server/tests/smoke.py",
                               files["pavodb-server"]]), artifacts=["pavodb-server"])
     step("python", lambda c: c([PYTHON, "-m", "unittest", "discover", "-s", "tools/python"]),
-         artifacts=["pavo-runner"])
+         ["rustc"], ["pavo-runner"])
     step("viewer", lambda c: c([PYTHON, "prototypes/hosts/test_viewer.py", "--runner", runner]),
          artifacts=["pavo-runner"])
 

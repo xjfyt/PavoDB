@@ -54,7 +54,7 @@ class PlatformChecks(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PYTHONOPTIMIZE": "2"}):
             self.assertNotIn("PYTHONOPTIMIZE", checker.environment())
 
-    def simulate(self, smoke_only, stale):
+    def simulate(self, smoke_only, stale, tools=None):
         with tempfile.TemporaryDirectory() as name, redirect_stdout(io.StringIO()):
             root = Path(name)
             if stale:
@@ -65,11 +65,14 @@ class PlatformChecks(unittest.TestCase):
             opts = Namespace(smoke_only=smoke_only, release=False, offline=True)
             with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": name}), \
                     mock.patch.object(checker, "machine", return_value={}), \
-                    mock.patch.object(checker, "require_tools"), \
+                    mock.patch.object(checker, "require_tools", side_effect=tools), \
                     mock.patch.object(checker, "execute", return_value=(1, "failed")) as execute:
                 report = checker.run(opts, root)
                 for cmd in execute.call_args_list:
-                    self.assertIn(cmd.args[0][0], ["cargo", checker.PYTHON])
+                    allowed = ["cargo", checker.PYTHON]
+                    if smoke_only and stale:
+                        allowed.append(str(files["pavo"]))
+                    self.assertIn(cmd.args[0][0], allowed)
                     self.assertEqual(cmd.args[1]["CARGO_NET_OFFLINE"], "true")
                 return report
 
@@ -79,6 +82,16 @@ class PlatformChecks(unittest.TestCase):
         self.assertEqual(result["artifacts"], {})
         self.assertTrue(all(row["status"] == "BLOCKED" for row in result["checks"]
                             if row["id"] in {"cli-paths", "c-abi", "http", "jsonl"}))
+
+    def test_smoke_distinguishes_missing_compiler_from_client_failure(self):
+        def missing(tools):
+            if "rustc" in tools:
+                raise checker.Blocked("missing rustc")
+        result = self.simulate(smoke_only=True, stale=True, tools=missing)
+        python = next(r for r in result["checks"] if r["id"] == "python")
+        self.assertEqual(python["status"], "BLOCKED")
+        self.assertIn("rustc", python["reason"])
+        self.assertFalse(python["commands"])
 
     def test_missing_artifacts_skip_smoke(self):
         result = self.simulate(smoke_only=True, stale=False)

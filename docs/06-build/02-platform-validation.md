@@ -34,7 +34,7 @@ py -3 scripts/check-platform.py
 $LASTEXITCODE
 ```
 
-调试构建通过后再跑 `py -3 scripts/check-platform.py --release`。若 MSVC 或 DLL 加载报错，先核对 Rust host、开发者终端和 Python 位数。不要把 DLL 放进系统目录来掩盖依赖问题。若退出信号失败，记录终端类型、退出码、服务能否重新打开原测试文件。Python 客户端中的 POSIX 假运行器用例在 Windows 上会跳过。
+调试构建通过后再跑 `py -3 scripts/check-platform.py --release`。若 MSVC 或 DLL 加载报错，先核对 Rust host、开发者终端和 Python 位数。不要把 DLL 放进系统目录来掩盖依赖问题。若退出信号失败，记录终端类型、退出码、服务能否重新打开原测试文件。Python、TypeScript 与 MCP 的故障测试使用临时编译的 Rust 测试进程。Windows 和 Linux 均执行，详见[故障验收](03-core-acceptance.md)。
 
 ### 2、Linux 与 macOS
 
@@ -48,7 +48,7 @@ python3 scripts/check-platform.py
 echo "$?"
 ```
 
-调试构建通过后再跑 `python3 scripts/check-platform.py --release`。最低系统若无法安装构建工具，可先把可信的同架构发布产物及链接所需文件完整放入 `target/release`，执行 `python3 scripts/check-platform.py --release --smoke-only`，单独记录来源提交和原机文件摘要。缺失的 C 工具和未执行的构建检查不能记为通过。
+调试构建通过后再跑 `python3 scripts/check-platform.py --release`。最低系统若无法安装构建工具，可先把可信的同架构发布产物及链接所需文件完整放入 `target/release`，执行 `python3 scripts/check-platform.py --release --smoke-only`，单独记录来源提交和原机文件摘要。此模式的 Python 故障夹具仍需要 `rustc`，不影响已构建 SDK 的常规使用。缺失的 C 工具、夹具编译器和未执行的构建检查不能记为通过。
 
 ### 3、读报告与重跑
 
