@@ -1,0 +1,49 @@
+# 核心场景验收
+
+> **对应代码** — [入口](../../tools/acceptance/run_core.py) · [冻结清单](../../tools/acceptance/core-v1.json) · [来源复核](../../tools/acceptance/registry.py)
+> **维护提示** — 新增验收项或调整固定预期时单独评审版本、来源与分母。报告保留在隔离目录
+> **最后验证** — 2026-12-20
+
+## 一、固定范围
+
+`core-v1` 落实[主计划](../09-archive/plans/2026-12-19-roadmap.md)中独立的 200 个核心场景。下表编号仅在本清单内有效。每项可有多个断言，任一必需断言缺失或失败都不能通过。
+
+| 编号 | 分母 | 固定预期与观察点 |
+|---|---:|---|
+| [C01–C30](../../tools/acceptance/catalog_cases.py) | 30 | 表与端点内省、字段和标量类型、整数边界、时态开关 |
+| [R01–R40](../../tools/acceptance/read_cases.py) | 40 | 分组、空值、量词、联合、分页、计划与流式中止 |
+| [W01–W30](../../tools/acceptance/write_cases.py) | 30 | 更新、合并、删除、最终状态约束、批量写入 |
+| [P01–P30](../../tools/acceptance/path_cases.py) | 30 | 方向、平行边、零跳、环路、最短路径和带权证据 |
+| [T01–T25](../../tools/acceptance/recovery_cases.py) | 25 | 快照、提交、强制终止、异常恢复、索引修复和未知格式 |
+| [M01–M20](../../tools/acceptance/migration_cases.py) | 20 | 双原版往返、分片、续传、拒绝降级和重开核对 |
+| [H01–H25](../../tools/acceptance/host_cases.py) | 25 | 命令行、Python、TypeScript、C、只读浏览器、HTTP 和 Bolt |
+
+本清单沿用部分已有场景的独立断言。M01–M05 要求 Kuzu 和 Ladybug 两套[迁移往返](../../tools/migration/roundtrip.py)都达到对应观察点。同次验收复用各自的完整往返过程。M06–M20 用[独立暂存库](../../tools/acceptance/migration_checks.py)验证。H25 汇总[官方驱动](../../tools/conformance/BOLT.md)的完整候选套件，仅占一个编号。原版差分矩阵、官方 M23、专用语义扩展各自计数，不可拼接通过率。
+
+## 二、执行
+
+在仓库根目录操作。先按[平台检查](02-platform-validation.md)准备本机 Rust 工具链、C11 编译器及可写的临时空间。Windows 使用 x64 MSVC 开发者控制台并保留共享控制台供服务接收退出事件。Linux 准备 `cc` 与 `nm`。使用 Node.js 24 和装有三个指定包的同一个 Python 解释器。Windows 全量复验使用 Python 3.11.13。优先安装到独立虚拟环境。
+
+```bash
+python -m pip install --only-binary=:all: kuzu==0.11.1 ladybug==0.21.2 neo4j==6.0.3
+cargo build --locked -j 2 -p pavodb -p pavodb-runner -p pavodb-server -p pavodb-ffi
+python -m unittest discover -s tools/acceptance
+python tools/acceptance/run_core.py --bin-dir target/debug --report core-local.json
+```
+
+报告路径必须位于可写的已有目录，文件不得已存在。将示例中的 `core-local.json` 替换为独立报告目录下的新文件，不要提交。默认构建需要分析能力，H25 指定的三项分析检查不可跳过。C29 和 C30 分别用默认配置和显式 `temporal` 特性执行 Rust 测试。若验证发布配置，先在构建命令中加入 `--release`，再传 `--bin-dir target/release`。当目录末级名为 `release` 时，脚本也为具名 Rust 测试启用发布配置。此类测试由当前工作区的 Cargo 测试目标执行。JSONL、服务及动态库检查使用给定目录的二进制。
+
+测试启动本机子进程和回环随机端口，仅对测试生成的数据库执行写入、破坏性夹具和中断。T21、T22、T25 会终止测试自己启动的进程。T25 比较发送前、发送后多个时间点、确认后三类结果，要求至少观察到一次未确认提交，重开后只能得到完整旧版或新版，再追加并只读复查。此项覆盖进程中断，断电和介质耗尽另行验证。
+
+## 三、判定和复验
+
+[协议比较](../../tools/acceptance/runner_cases.py)逐条检查响应标识、列序、值类型、空结果、重复行、分页和事务标志。只有显式允许无序时按多重集比较。负例固定错误阶段，关键拒绝另核对诊断和后续状态。外部测试必须精确命中目标，检查结束状态和必要证据。零命中、跳过或空结果不能充当成功。
+
+每份报告保留全部 200 个编号、七组分母、各项状态、失败原因或观测、运行耗时、平台、版本和摘要。候选二进制在执行前后分别核对，变化时相关成功项降为证据不足。未选中标为 `not-run`，缺依赖或来源不符标为 `blocked`，断言差异为 `difference`，未观察到指定边界为 `inconclusive`，超时和进程异常分别为 `timeout` 和 `error`。仅 200/200 且清单完整时退出 0。部分选择全部成功时退出 2，其他验收失败退出 1。单项排查示例如下。
+
+```bash
+python tools/acceptance/run_core.py --ids T25 M18 H25 --report core-recheck.json
+python tools/acceptance/run_core.py --group C R --report core-read.json
+```
+
+清单独立存储输入与预期的联合 SHA-256，编号和标题不参与内容去重。复用测试另锁定断言文件的摘要，文本仅统一 CRLF 与 LF。执行时复核总清单摘要、编号顺序、固定分母、唯一性和来源。需要扩展或替换时，保留旧版清单、预期与实测报告，单列新的版本、变化缘由及独立复核证据。验收器不按候选输出更新预期。不同操作系统、构建或候选摘要的结果分别记录。全部通过只说明本清单的具体覆盖，其他方言、最低系统版本、真实断电和发布放行仍需各自证据。
