@@ -62,5 +62,7 @@ python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-lo
 
 [语言探针](k0_cases.py)由 `expressions.py --suite language` 和 `cypher.py --suite language` 共用。前者需分别指定 Kuzu 和 Ladybug，后者可选独立回环 Neo4j。均需提供 `--runner` 和新建的 `--report` 路径。量词短路、NULL、映射和切片等断言独立于 40 项主矩阵和默认 13 组对照。差异仍产生非零退出码。
 
+两者的 `--suite temporal` 使用[启用时态特性的运行器](../../prototypes/execution/TEMPORAL.md)，投影普通标量验证历法、亚秒、夏令时、时间戳与截断。另运行 `python3 tools/conformance/temporal_replay.py --runner target/release/pavo-runner --report "$work/temporal.json"`。该工具启动两个独立 Rust 进程，先在 Python 端核验导出的类型及完整 ISO 串，再以参数回导给第二个进程，逐值比较类型与精度。覆盖夏令时重叠的两个偏移和纪元前一纳秒。
+
 - [Bolt 驱动验证](BOLT.md)分别检查隔离的 Neo4j 参考实例和本机 PavoDB 直连子集。独立登记协议、类型、事务、书签及范围限制，不合并两个分母。
 - [openCypher M23 场景复验](TCK.md)从固定修订读取官方特性文件，单列执行、失败和未支持的前提或断言。它和本页自编用例使用不同的分母。

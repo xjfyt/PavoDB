@@ -20,9 +20,33 @@ SCALARS = [
 ]
 
 
-def scalar_probes():
-    return [(name, "RETURN " + expr + " AS k", [[expected]]) for name, expr, expected in SCALARS]
+TEMPORAL = [
+    ("civil-date", "toString(date('2024-02-29'))", "2024-02-29"),
+    ("ordinal-date", "date({year:2024,ordinalDay:60})=date('2024-02-29')", True),
+    ("week-date", "date('2021-01-01').weekYear", 2020),
+    ("local-nanos", "localtime('12:13:14.000000019').nanosecond", 19),
+    ("fraction", "localtime({hour:0,minute:0,second:0,millisecond:7,"
+                 "microsecond:8,nanosecond:9}).nanosecond", 7008009),
+    ("offset-seconds", "time('12:00-05:30').offsetSeconds", -19800),
+    ("summer-zone", "datetime('2024-07-01T12:00[Europe/Paris]').offsetSeconds", 7200),
+    ("winter-zone", "datetime('2024-01-12T12:00[Europe/Paris]').offsetSeconds", 3600),
+    ("zoned-fold", "datetime('2024-11-03T01:30-05:00[America/New_York]').epochSeconds - "
+                   "datetime('2024-11-03T01:30-04:00[America/New_York]').epochSeconds", 3600),
+    ("select-region", "datetime({date:date('2024-07-01'),"
+                      "time:datetime('2024-01-12T12:00[Europe/Paris]'),timezone:'Z'}).hour", 10),
+    ("epoch-floor", "datetime.fromEpoch(-1,999999999).epochMillis", -1),
+    ("epoch-millis", "datetime.fromEpochMillis(-1).nanosecond", 999000000),
+    ("trim-precision", "time.truncate('microsecond',time('12:13:14.987654321Z'),"
+                       "{nanosecond:8}).nanosecond", 987654008),
+    ("trim-region", "datetime.truncate('year',"
+                    "datetime('2024-07-01T15:45[Europe/Paris]')).offsetSeconds", 3600),
+    ("temporal-null", "date(null)", None),
+]
 
 
-def cases():
-    return {name: [sql(query, ["k"], rows)] for name, query, rows in scalar_probes()}
+def scalar_probes(entries=SCALARS):
+    return [(name, "RETURN " + expr + " AS k", [[expected]]) for name, expr, expected in entries]
+
+
+def cases(entries=SCALARS):
+    return {name: [sql(query, ["k"], rows)] for name, query, rows in scalar_probes(entries)}

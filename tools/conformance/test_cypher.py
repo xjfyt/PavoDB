@@ -7,9 +7,30 @@ from unittest.mock import MagicMock, patch
 import cypher
 import k0_cases
 import neo_local
+import temporal_replay
 
 
 class Harness(unittest.TestCase):
+    def test_temporal_reference_and_roundtrip_use_typed_rows(self):
+        probes = k0_cases.scalar_probes(k0_cases.TEMPORAL)
+        self.assertEqual(len(probes), len(cypher.SUITES["temporal"]))
+        for name, query, rows in probes:
+            step, = cypher.SUITES["temporal"][name]
+            self.assertEqual(step.request["query"], query)
+            self.assertEqual(step.rows, tuple(rows))
+        exports = [{"rows": [[{"_pavoTemporal": kind, "iso": iso}]]}
+                   for kind, iso in temporal_replay.SAMPLES]
+        with patch.object(temporal_replay, "fingerprint", return_value="stub"), \
+             patch.object(temporal_replay, "replay") as run:
+            first = {"status": "pass", "replies": [{}, *exports, {}]}
+            run.side_effect = [first, {"status": "pass"}]
+            self.assertTrue(temporal_replay.check("runner")["ok"])
+            exports[0]["rows"][0][0]["_pavoTemporal"] = "datetime"
+            run.side_effect = [first]
+            self.assertFalse(temporal_replay.check("runner")["ok"])
+            run.side_effect = [{"status": "difference"}]
+            self.assertFalse(temporal_replay.check("runner")["ok"])
+
     def test_language_probes_are_distinct_from_the_base_matrix(self):
         names = [name for name, _, _ in k0_cases.scalar_probes()]
         self.assertTrue(names)

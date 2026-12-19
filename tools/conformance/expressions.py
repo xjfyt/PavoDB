@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from cases import op, sql
-from k0_cases import scalar_probes
+from k0_cases import TEMPORAL, scalar_probes
 from run import BASE, PY, VERSIONS, fingerprint, replay
 
 # No comparison of physical IDs or result order. Explicit aliases keep expressions portable.
@@ -74,7 +74,8 @@ if __name__ == "__main__":
     cli.add_argument("--runner", type=Path, required=True)
     cli.add_argument("--reference", choices=VERSIONS, required=True)
     cli.add_argument("--report", type=Path, required=True)
-    suites = {"functions": PROBES, "conditional": CONDITIONAL, "language": scalar_probes()}
+    suites = {"functions": PROBES, "conditional": CONDITIONAL, "language": scalar_probes(),
+              "temporal": scalar_probes(TEMPORAL)}
     cli.add_argument("--suite", choices=suites, default="functions")
     args = cli.parse_args()
     probes = suites[args.suite]

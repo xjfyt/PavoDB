@@ -85,7 +85,8 @@ CASES = {
 }
 
 
-SUITES = {"base": CASES, "language": k0_cases.cases()}
+SUITES = {"base": CASES, "language": k0_cases.cases(),
+          "temporal": k0_cases.cases(k0_cases.TEMPORAL)}
 
 
 def candidate_steps(case):
