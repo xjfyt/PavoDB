@@ -478,6 +478,13 @@ impl Binder<'_> {
     fn node(&self, scope: &mut Scope, node: &NodePattern, write: bool) -> Result<Option<String>> {
         let existing = node.var.as_ref().and_then(|name| scope.get(name));
         let label = match existing {
+            // NULL never matches a node, so a mandatory match drops the row
+            // and an optional match retains it. Keep the binding NULL: it
+            // cannot grant an entity reference to subsequent writes.
+            Some(Kind::Null) if !write => {
+                self.attributes(scope, node.label.as_deref(), true, &node.props)?;
+                return Ok(node.label.clone());
+            }
             Some(Kind::Node(old)) => {
                 if let (Some(current), Some(new)) = (old, &node.label)
                     && current != new

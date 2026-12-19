@@ -20,6 +20,50 @@ fn run(s: &mut Session, query: &str) -> Result<Value> {
 }
 
 #[test]
+fn known_null_is_a_failed_match_and_does_not_become_an_entity() -> Result<()> {
+    let mut s = fixture()?;
+    assert_eq!(
+        run(
+            &mut s,
+            "WITH null AS a OPTIONAL MATCH p=(a)-[r]->(b)
+                RETURN a,b,r,nodes(p),nodes(null),relationships(p),relationships(null),length(p)"
+        )?,
+        json!([[null, null, null, null, null, null, null, null]])
+    );
+    assert_eq!(
+        run(
+            &mut s,
+            "WITH null AS a MATCH p=(a)-[r]->(b) RETURN count(p)"
+        )?,
+        json!([[0]])
+    );
+    for query in [
+        "WITH null AS end OPTIONAL MATCH (a:Person)-[:Lives]->(end)
+             RETURN a.id,end.code",
+        "WITH null AS end OPTIONAL MATCH p=(a:Person)-[:Lives*1..2]->(end)
+             RETURN a.id,nodes(p)",
+        "WITH null AS a OPTIONAL MATCH (c:City),(a:Person)-[:Lives]->(c)
+             RETURN a.id,c.id",
+    ] {
+        assert_eq!(run(&mut s, query)?, json!([[null, null]]), "{query}");
+    }
+    for query in [
+        "WITH null AS a OPTIONAL MATCH (a:Missing) RETURN a",
+        "WITH null AS a OPTIONAL MATCH (a:Person {invalid:7}) RETURN a",
+        "OPTIONAL MATCH (a:Missing) RETURN a",
+        "WITH null AS a CREATE (a:Person {id:4})",
+        "WITH null AS a OPTIONAL MATCH (a) SET a.age=0",
+        "WITH null AS a OPTIONAL MATCH (a) DELETE a",
+        "WITH null AS a OPTIONAL MATCH (a) CREATE (a)-[:Lives]->(:City {id:4})",
+        "WITH {_id:1} AS a OPTIONAL MATCH (a) RETURN a",
+    ] {
+        assert_eq!(run(&mut s, query).unwrap_err().stage, "bind", "{query}");
+    }
+    assert_eq!(run(&mut s, "MATCH (n) RETURN count(n)")?, json!([[3]]));
+    Ok(())
+}
+
+#[test]
 fn collect_unwind_retains_each_identity_across_with_and_named_paths() -> Result<()> {
     let mut s = fixture()?;
     let rows = run(

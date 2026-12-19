@@ -20,6 +20,22 @@ SCALARS = [
 ]
 
 
+PATHS = [
+    ("null-start", "WITH null AS a OPTIONAL MATCH p=(a)-[r]->() "
+                   "RETURN [nodes(p),relationships(p),length(p)] AS k", [[[None, None, None]]]),
+    ("null-end", "WITH null AS b OPTIONAL MATCH (a:PavoProbe)-[:PAVO_LINK]->(b) "
+                 "RETURN a.id AS k", [[None]]),
+    ("null-required", "WITH null AS a MATCH p=(a)-[r]->() RETURN count(p) AS k", [[0]]),
+    ("missing-path", "MATCH (a:PavoProbe {id:4}) OPTIONAL MATCH p=(a)-[:PAVO_LINK]->() "
+                     "RETURN [a.id,length(p)] AS k", [[[4, None]]]),
+    ("parallel-path", "MATCH p=(a:PavoProbe {id:1})-[:PAVO_LINK]->(b)-[:PAVO_LINK]->(c) "
+                      "RETURN [n IN nodes(p) | n.id] AS k", [[[1, 2, 3]], [[1, 2, 3]]]),
+    ("filtered-path", "MATCH (a:PavoProbe) OPTIONAL MATCH p=(a)-[:PAVO_LINK]->(b) "
+                      "WHERE b.id=3 RETURN [a.id,length(p)] AS k",
+                      [[[1, None]], [[2, 1]], [[3, None]], [[4, None]]]),
+]
+
+
 NUMERIC = [
     ("hex-negative", "-0x1e2", -482),
     ("octal", "0o755", 493),

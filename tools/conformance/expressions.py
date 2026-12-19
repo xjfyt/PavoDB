@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 
 from cases import op, sql
-from k0_cases import NUMERIC, TEMPORAL, list_probes, scalar_probes
+from k0_cases import NUMERIC, PATHS, TEMPORAL, list_probes, scalar_probes
+from cypher import candidate_steps
 from run import BASE, PY, VERSIONS, fingerprint, replay
 
 # No comparison of physical IDs or result order. Explicit aliases keep expressions portable.
@@ -57,10 +58,11 @@ CONDITIONAL = [
 ]
 
 
-def check(runner, reference, probes=PROBES):
+def check(runner, reference, probes=PROBES, *, graph=False):
     rows = {}
     for name, query, expected in probes:
-        steps = [op("open"), sql(query, ["k"], expected), op("close")]
+        statement = sql(query, ["k"], expected)
+        steps = candidate_steps([statement]) if graph else [op("open"), statement, op("close")]
         candidate = replay([runner], steps, 20)
         baseline = replay([PY, str(BASE / "reference.py"), reference], steps, 20, reference=True)
         rows[name] = dict(query=query, expected=expected, candidate=candidate, reference=baseline)
@@ -77,11 +79,12 @@ if __name__ == "__main__":
     suites = {"functions": PROBES, "conditional": CONDITIONAL, "language": scalar_probes(),
               "lists": list_probes(),
               "numeric": scalar_probes(NUMERIC),
+              "paths": PATHS,
               "temporal": scalar_probes(TEMPORAL)}
     cli.add_argument("--suite", choices=suites, default="functions")
     args = cli.parse_args()
     probes = suites[args.suite]
-    report = check(args.runner.resolve(strict=True), args.reference, probes)
+    report = check(args.runner.resolve(strict=True), args.reference, probes, graph=args.suite == "paths")
     report['suite'] = args.suite
     with args.report.open("x", encoding="utf-8") as out:
         json.dump(report, out, ensure_ascii=False, indent=2, allow_nan=False)

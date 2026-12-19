@@ -88,6 +88,7 @@ CASES = {
 SUITES = {"base": CASES, "language": k0_cases.cases(),
           "lists": k0_cases.from_probes(k0_cases.list_probes()),
           "numeric": k0_cases.cases(k0_cases.NUMERIC),
+          "paths": k0_cases.from_probes(k0_cases.PATHS),
           "temporal": k0_cases.cases(k0_cases.TEMPORAL)}
 
 

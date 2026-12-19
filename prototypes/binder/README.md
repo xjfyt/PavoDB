@@ -9,6 +9,8 @@
 
 列表推导式 `[x IN xs WHERE x > 0 | x * x]` 采用同样的作用域规则。过滤和投影可各自省略，至少保留一项。仅保留谓词为真的元素，再对其求值。输入为 NULL 时输出 NULL。投影或拼接列表含外部动态值时，不将其推断为已知实体列表。
 
+已知为 NULL 的节点变量在 `MATCH` 中没有候选。`OPTIONAL MATCH` 保留外层行并为本次新增变量填 NULL，包括路径及关系。仍检查表、属性和端点，不将 NULL 或外部映射视为可写实体。未知表在两种匹配中均报绑定错误。见[可选实体回归](../../crates/pavodb/tests/entity_scope.rs)。
+
 调用方解析语句后，在执行使用的同一事务视图上调用 `pavodb_binder::bind(&stmt, &graph, &params)`。成功返回 `Ok(())`。执行时须将 `pavodb_binder::plan` 的结果交给执行器。绑定器不扫描实体、不提交事务、也不保存跨快照的计划。预编译语句再次执行时需要用实际参数重新绑定。
 
 - [入口与模式](src/lib.rs) 按子句检查变量、表、属性、方向与端点对。建表复用 `Graph::check_schema`。内省接受 `show_tables`、`table_info`、`show_constraints` 和 `show_connection`。

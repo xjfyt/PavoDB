@@ -5,12 +5,24 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import cypher
+import expressions
 import k0_cases
 import neo_local
 import temporal_replay
 
 
 class Harness(unittest.TestCase):
+    def test_path_replays_share_graph_and_rollback(self):
+        with patch.object(expressions, "fingerprint", return_value="stub"), \
+             patch.object(expressions, "replay", return_value={"status":"pass"}) as run:
+            result = expressions.check("runner", "kuzu", k0_cases.PATHS, graph=True)
+        self.assertEqual(result["shared"], len(cypher.SUITES["paths"]))
+        for i, steps in enumerate(cypher.SUITES["paths"].values()):
+            candidate, reference = run.call_args_list[2*i:2*i+2]
+            self.assertEqual(candidate.args[1], cypher.candidate_steps(steps))
+            self.assertEqual(reference.args[1], candidate.args[1])
+            self.assertTrue(reference.kwargs["reference"])
+
     def test_temporal_reference_and_roundtrip_use_typed_rows(self):
         probes = k0_cases.scalar_probes(k0_cases.TEMPORAL)
         self.assertEqual(len(probes), len(cypher.SUITES["temporal"]))
