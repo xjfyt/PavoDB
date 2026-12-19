@@ -1,5 +1,5 @@
 //! Retain a bounded prefix for ORDER BY with a known nonnegative LIMIT.
-//! Always evaluate every sort expression, including on rows outside the page.
+//! The general path evaluates all expressions, even for rows outside the page.
 use super::*;
 
 // A column alias can be compared in place. Only keys computed against the
@@ -68,6 +68,109 @@ fn hint(expr: Option<&Expr>, params: &Params) -> Option<usize> {
     usize::try_from(v.as_u64()?).ok()
 }
 
+pub(crate) fn bounds(
+    proj: &Projection,
+    params: &Params,
+    budget: &Budget,
+) -> Result<(usize, usize)> {
+    let bound = |expr: &Option<Expr>, default| -> Result<usize> {
+        if let Some(e) = expr {
+            eval_with_budget(e, &Row::new(), params, budget)?
+                .as_u64()
+                .and_then(|x| usize::try_from(x).ok())
+                .ok_or_else(invalid)
+        } else {
+            Ok(default)
+        }
+    };
+    budget.check()?;
+    Ok((bound(&proj.skip, 0)?, bound(&proj.limit, usize::MAX)?))
+}
+
+fn select<T>(rows: &mut Vec<T>, capacity: usize, cmp: &impl Fn(&T, &T) -> Ordering) {
+    if rows.len() > capacity {
+        rows.select_nth_unstable_by(capacity, cmp);
+        rows.truncate(capacity);
+    }
+}
+
+// The caller supplies a total order with stable ties. Keep the skipped prefix
+// in place so that discarding it does not shift the selected page.
+fn sort_page<T>(
+    rows: &mut Vec<T>,
+    skip: usize,
+    take: usize,
+    cmp: &impl Fn(&T, &T) -> Ordering,
+    budget: &Budget,
+) -> Result<()> {
+    budget.check()?;
+    if take == 0 || skip >= rows.len() {
+        rows.clear();
+        return Ok(());
+    }
+    select(rows, skip.saturating_add(take), cmp);
+    if skip > 0 {
+        rows.select_nth_unstable_by(skip, cmp);
+        budget.check()?;
+    }
+    rows[skip..].sort_unstable_by(cmp);
+    budget.check()
+}
+
+// The fused path only admits direct property reads. Borrow the first key,
+// resolving additional keys only on ties. Input ordinals preserve duplicates.
+pub(crate) fn node_page<'g>(
+    graph: &'g Graph,
+    label: Option<&str>,
+    keys: &[(&str, bool)],
+    skip: usize,
+    take: usize,
+    budget: &Budget,
+) -> Result<impl Iterator<Item = &'g Value>> {
+    type Entry<'g> = (usize, &'g Value, &'g Value);
+    let (first, desc) = keys[0];
+    let cmp = |a: &Entry<'_>, b: &Entry<'_>| {
+        let order = compare(a.2, b.2);
+        if !order.is_eq() {
+            return if desc { order.reverse() } else { order };
+        }
+        for &(key, desc) in &keys[1..] {
+            let order = compare(&a.1[key], &b.1[key]);
+            if !order.is_eq() {
+                return if desc { order.reverse() } else { order };
+            }
+        }
+        a.0.cmp(&b.0)
+    };
+    let capacity = skip.saturating_add(take);
+    let mut candidates = Vec::new();
+    if take != 0 && skip < graph.node_count(label) {
+        for (ordinal, node) in graph.nodes.values().enumerate() {
+            budget.tick(1)?;
+            if label.is_some_and(|name| node["_label"].as_str() != Some(name)) {
+                continue;
+            }
+            // Charge only allocated candidate slots. Selection reuses the
+            // same backing vector even when scanning millions of rows.
+            if candidates.len() == candidates.capacity() {
+                let growth = candidates
+                    .capacity()
+                    .max(1)
+                    .min(capacity.saturating_mul(2) - candidates.len());
+                budget.charge(growth.saturating_mul(size_of::<Entry<'_>>()))?;
+                candidates.reserve_exact(growth);
+            }
+            candidates.push((ordinal, node, &node[first]));
+            if candidates.len() >= capacity.saturating_mul(2) {
+                select(&mut candidates, capacity, &cmp);
+                budget.check()?;
+            }
+        }
+    }
+    sort_page(&mut candidates, skip, take, &cmp, budget)?;
+    Ok(candidates.into_iter().skip(skip).map(|(_, node, _)| node))
+}
+
 pub(crate) struct Window<'a> {
     plan: SortPlan<'a>,
     skip: usize,
@@ -99,10 +202,6 @@ impl<'a> Window<'a> {
             plain: Vec::new(),
             candidates: Vec::new(),
         }
-    }
-
-    pub(crate) fn full_unordered(&self) -> bool {
-        self.plan.keys.is_empty() && self.accepted >= self.capacity
     }
 
     pub(crate) fn needs_scope(&self) -> bool {
@@ -142,18 +241,12 @@ impl<'a> Window<'a> {
         // No reservation based on a caller-supplied LIMIT. Each linear selection
         // drops at least half the accumulated rows, bounding the total work.
         if self.candidates.len() >= self.capacity.saturating_mul(2) {
-            self.select();
+            select(&mut self.candidates, self.capacity, &|a, b| {
+                self.plan.compare(a, b)
+            });
             budget.check()?;
         }
         Ok(())
-    }
-
-    fn select(&mut self) {
-        if self.candidates.len() > self.capacity {
-            self.candidates
-                .select_nth_unstable_by(self.capacity, |a, b| self.plan.compare(a, b));
-            self.candidates.truncate(self.capacity);
-        }
     }
 
     pub(crate) fn finish(
@@ -162,19 +255,7 @@ impl<'a> Window<'a> {
         params: &Params,
         budget: &Budget,
     ) -> Result<Vec<Vec<Value>>> {
-        let bound = |expr: &Option<Expr>, default| -> Result<usize> {
-            if let Some(e) = expr {
-                eval_with_budget(e, &Row::new(), params, budget)?
-                    .as_u64()
-                    .and_then(|x| usize::try_from(x).ok())
-                    .ok_or_else(invalid)
-            } else {
-                Ok(default)
-            }
-        };
-        budget.check()?;
-        let skip = bound(&proj.skip, 0)?;
-        let take = bound(&proj.limit, usize::MAX)?;
+        let (skip, take) = bounds(proj, params, budget)?;
         if self.plan.keys.is_empty() {
             // A known SKIP has already been applied to the unordered stream.
             if skip == self.skip && self.plain.len() <= take {
@@ -187,19 +268,13 @@ impl<'a> Window<'a> {
                 .take(take)
                 .collect());
         }
-        if take == 0 || skip >= self.candidates.len() {
-            return Ok(Vec::new());
-        }
-        self.capacity = skip.saturating_add(take);
-        self.select();
-        // Partition away skipped rows, then sort only the requested page.
-        if skip > 0 {
-            self.candidates
-                .select_nth_unstable_by(skip, |a, b| self.plan.compare(a, b));
-            budget.check()?;
-        }
-        self.candidates[skip..].sort_unstable_by(|a, b| self.plan.compare(a, b));
-        budget.check()?;
+        sort_page(
+            &mut self.candidates,
+            skip,
+            take,
+            &|a, b| self.plan.compare(a, b),
+            budget,
+        )?;
         Ok(self
             .candidates
             .into_iter()

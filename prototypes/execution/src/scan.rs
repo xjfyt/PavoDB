@@ -1,14 +1,13 @@
 //! Fused scans over snapshot records. Only expressions without data-dependent
 //! failures can bypass row construction or stop early at a page boundary.
 use super::*;
-use expr::order::Window;
-use std::borrow::Cow;
+use expr::order;
 
 enum Scan<'a> {
     Nodes(Option<&'a str>),
     NonNull(Option<&'a str>, &'a str),
     Edges(&'a Pattern),
-    Project(Option<&'a str>, Box<Cow<'a, Projection>>),
+    Project(Option<&'a str>, Vec<(&'a str, bool)>),
 }
 fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
     let [
@@ -75,25 +74,35 @@ fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
     {
         return None;
     }
-    let mut page = Cow::Borrowed(p);
-    for (i, (expr, _)) in p.order.iter().enumerate() {
-        if let Expr::Var(alias) = expr
-            && p.items.iter().any(|(_, name)| name == alias)
-        {
-            continue;
-        }
-        // ORDER BY sees aliases before input variables. Do not rewrite a
-        // property access if its base was shadowed by any projection.
-        if p.items.iter().any(|(_, name)| name == var) {
-            return None;
-        }
-        let (_, alias) = p.items.iter().find(|(e, _)| e == expr)?;
-        if p.items.iter().filter(|(_, name)| name == alias).count() != 1 {
-            return None;
-        }
-        page.to_mut().order[i].0 = Expr::Var(alias.clone());
+    // ORDER BY sees projected aliases before input variables. In particular
+    // RETURN v.score AS v ORDER BY v sorts scores, not whole nodes. Resolve
+    // node aliases separately so a shadowed input name is never reused.
+    let binding = |name: &str| {
+        p.items
+            .iter()
+            .rev()
+            .find(|(_, alias)| alias == name)
+            .map(|(expr, _)| expr)
+    };
+    let mut keys = Vec::with_capacity(p.order.len());
+    for (expr, desc) in &p.order {
+        let key = match expr {
+            Expr::Var(name) => {
+                let Expr::Property(_, key) = binding(name)? else {
+                    return None;
+                };
+                key
+            }
+            Expr::Property(name, key) => match binding(name) {
+                Some(Expr::Var(_)) => key,
+                None if name == var => key,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        keys.push((key.as_str(), *desc));
     }
-    Some((p, Scan::Project(label, Box::new(page))))
+    Some((p, Scan::Project(label, keys)))
 }
 
 pub fn scan_operator(clauses: &[Clause]) -> Option<&'static str> {
@@ -189,18 +198,12 @@ pub(super) fn execute(
             n
         }
         Scan::Edges(pat) => edge_count(g, pat, budget)?,
-        Scan::Project(label, page) => {
-            let mut window = Window::new(&page, &columns, params);
-            debug_assert!(!window.needs_scope());
-            let empty = Row::new();
-            for node in g.nodes.values() {
-                if window.full_unordered() {
-                    break;
-                }
-                budget.tick(1)?;
-                if !has_label(node, label) {
-                    continue;
-                }
+        Scan::Project(label, keys) => {
+            // The binder guarantees row-independent bounds. With no predicates
+            // or computed projections, discarded rows cannot raise errors.
+            let (skip, take) = order::bounds(proj, params, budget)?;
+            let mut rows = Vec::new();
+            let mut emit = |node: &Value| -> Result<()> {
                 let mut vals = Vec::with_capacity(proj.items.len());
                 for (expr, _) in &proj.items {
                     let v = if let Expr::Property(_, key) = expr {
@@ -211,9 +214,33 @@ pub(super) fn execute(
                     budget.charge(value_cost(v).saturating_add(32))?;
                     vals.push(v.clone());
                 }
-                window.push(vals, &empty, params, budget)?;
+                rows.push(vals);
+                Ok(())
+            };
+            if keys.is_empty() {
+                let mut skip = skip;
+                let mut take = take;
+                for node in g.nodes.values() {
+                    if take == 0 {
+                        break;
+                    }
+                    budget.tick(1)?;
+                    if !has_label(node, label) {
+                        continue;
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    emit(node)?;
+                    take -= 1;
+                }
+            } else {
+                for node in order::node_page(g, label, &keys, skip, take, budget)? {
+                    emit(node)?;
+                }
             }
-            let rows = window.finish(&page, params, budget)?;
+            budget.check()?;
             return Ok(Some(Output { columns, rows }));
         }
     };

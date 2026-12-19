@@ -152,3 +152,91 @@ fn histogram_is_snapshot_local_and_partial_counts_never_escape() -> Result<()> {
     assert_eq!(reader.run(&q, empty())?.rows[0][0], 2);
     reader.commit()
 }
+
+#[test]
+fn wide_columns_are_materialized_after_the_page_is_known() -> Result<()> {
+    let mut s = Database::memory().session();
+    s.execute(
+        "CREATE NODE TABLE Item(id INT64 PRIMARY KEY, payload STRING)",
+        empty(),
+    )?;
+    s.execute(
+        "UNWIND range(1,128) AS i CREATE (:Item {id:i,payload:$text})",
+        Params::from_iter([("text".into(), json!("x".repeat(16384)))]),
+    )?;
+    for (suffix, expected) in [
+        ("RETURN n.payload,n.id SKIP 99 LIMIT 1", 100),
+        (
+            "RETURN n.payload,n.id ORDER BY n.id DESC SKIP 3 LIMIT 1",
+            125,
+        ),
+        (
+            "RETURN n.payload,n.id AS n ORDER BY n DESC SKIP 4+2 LIMIT 1",
+            122,
+        ),
+    ] {
+        let p = s.prepare(&format!("MATCH (n:Item) {suffix}"))?;
+        let result = s.run_with_budget(&p, empty(), &Budget::new(200, 18000))?;
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0].as_str().unwrap().len(), 16384);
+        assert_eq!(result.rows[0][1], expected);
+    }
+    let q = s.prepare("MATCH (n:Item) RETURN n.payload ORDER BY n.id DESC LIMIT 1")?;
+    assert_eq!(s.explain(&q, empty())?.rows[0][1], "NodeProjection");
+    assert_eq!(
+        s.run_with_budget(&q, empty(), &Budget::new(200, 18000))?
+            .rows
+            .len(),
+        1
+    );
+    for budget in [Budget::new(4, 18000), Budget::new(200, 16000)] {
+        assert_eq!(
+            s.run_with_budget(&q, empty(), &budget).unwrap_err().stage,
+            "budget"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_sort_resolves_node_aliases_shadowing_ties_and_null_keys() -> Result<()> {
+    let mut s = Database::memory().session();
+    for q in [
+        DDL,
+        "UNWIND range(1,100) AS i CREATE (:V {id:i,score:i%3})",
+        "CREATE (:V {id:101}),(:V {id:102})",
+    ] {
+        s.execute(q, empty())?;
+    }
+    for suffix in [
+        "RETURN v.id AS id ORDER BY v.score DESC SKIP 1 LIMIT 6",
+        "RETURN v.id AS id,v.score AS v ORDER BY v DESC,id SKIP 1 LIMIT 6",
+        "RETURN v AS a,v.id AS v ORDER BY a.score,v DESC SKIP 7 LIMIT 5",
+        "RETURN v.score AS score ORDER BY score SKIP 12 LIMIT 18",
+        "RETURN v.score ORDER BY v.id SKIP 9223372036854775807 LIMIT 2",
+        "RETURN v.id ORDER BY v.score SKIP 100 LIMIT 9223372036854775807",
+    ] {
+        let p = s.prepare(&format!("MATCH (v:V) {suffix}"))?;
+        assert_eq!(s.explain(&p, empty())?.rows[0][1], "NodeProjection");
+        let fast = s.run(&p, empty())?;
+        let slow = s.execute(&format!("MATCH (v:V) WHERE true {suffix}"), empty())?;
+        assert_eq!(fast, slow, "{suffix}");
+    }
+    assert_eq!(
+        json!(
+            s.execute(
+                "MATCH (v:V) RETURN v.id AS id,v.score AS v ORDER BY v DESC SKIP 1 LIMIT 4",
+                empty()
+            )?
+            .rows
+        ),
+        json!([[102, null], [2, 2], [5, 2], [8, 2]])
+    );
+    for q in [
+        "MATCH (v:V) RETURN v.id ORDER BY 1/(v.id-99) LIMIT 0",
+        "MATCH (v:V) RETURN v.id ORDER BY v.score SKIP -1 LIMIT 0",
+    ] {
+        assert_eq!(s.execute(q, empty()).unwrap_err().stage, "execute", "{q}");
+    }
+    Ok(())
+}

@@ -35,7 +35,11 @@ fn endpoint<'a>(graph: &Graph, p: &'a Pattern) -> Option<Endpoint<'a>> {
     })
 }
 
-fn plan<'a>(graph: &Graph, tail: &'a [Clause]) -> Option<Link<'a>> {
+fn eligible<'a>(clauses: &'a [Clause], graph: &Graph) -> Option<Link<'a>> {
+    let (tail, unwind) = match clauses {
+        [Clause::Unwind { var, .. }, tail @ ..] => (tail, Some(var.as_str())),
+        _ => (clauses, None),
+    };
     let [
         Clause::Match {
             optional: false,
@@ -57,6 +61,8 @@ fn plan<'a>(graph: &Graph, tail: &'a [Clause]) -> Option<Link<'a>> {
         return None;
     };
     if left.name == right.name
+        || unwind == Some(left.name)
+        || unwind == Some(right.name)
         || p.var.is_some()
         || r.range.is_some()
         || r.direction == Direction::Both
@@ -71,7 +77,7 @@ fn plan<'a>(graph: &Graph, tail: &'a [Clause]) -> Option<Link<'a>> {
     // Do not bypass any expression depending on the matched entities.
     let independent = |expr: &Expr| match expr {
         Expr::Literal(_) | Expr::Param(_) => true,
-        Expr::Var(v) | Expr::Property(v, _) => v != left.name && v != right.name,
+        Expr::Var(v) | Expr::Property(v, _) => unwind == Some(v.as_str()),
         _ => false,
     };
     if !independent(left.key)
@@ -101,13 +107,21 @@ fn plan<'a>(graph: &Graph, tail: &'a [Clause]) -> Option<Link<'a>> {
 pub fn operator(clauses: &[Clause], graph: &Graph) -> bool {
     eligible(clauses, graph).is_some()
 }
-fn eligible<'a>(clauses: &'a [Clause], graph: &Graph) -> Option<Link<'a>> {
-    match clauses {
-        [Clause::Unwind { var, .. }, tail @ ..] => {
-            let plan = plan(graph, tail)?;
-            (var != plan.left.name && var != plan.right.name).then_some(plan)
-        }
-        _ => plan(graph, clauses),
+
+// Eligibility proves every variable in the keys and edge properties refers
+// to the single UNWIND item. Do not build a map or copy unrelated fields.
+fn value<'a>(expr: &'a Expr, item: &'a Value, params: &'a Params) -> Result<&'a Value> {
+    match expr {
+        Expr::Var(_) => Ok(item),
+        Expr::Property(_, key) => Ok(&item[key]),
+        Expr::Param(k) => params
+            .get(k)
+            .ok_or_else(|| Error::new("bind", format!("missing parameter {k}"))),
+        Expr::Literal(v) => Ok(v),
+        _ => Err(Error::new(
+            "execute",
+            "unexpected expression in primary key link",
+        )),
     }
 }
 
@@ -116,16 +130,25 @@ impl Context<'_> {
         let Some(link) = eligible(clauses, graph) else {
             return Ok(false);
         };
-        let mut input = vec![Row::new()];
-        if let Clause::Unwind { expr, var } = &clauses[0] {
-            input = self.unwind(input, expr, var)?
-        }
+        let empty = Row::new();
+        let source;
+        let input: &[Value] = if let Clause::Unwind { expr, .. } = &clauses[0] {
+            self.budget.tick(1)?;
+            source = expr::operand(expr, &empty, self.params, self.budget)?;
+            match source.as_ref() {
+                Value::Null => return Ok(true),
+                Value::Array(items) => items,
+                _ => return Err(Error::new("execute", "UNWIND expects a list")),
+            }
+        } else {
+            &[Value::Null]
+        };
         let mut matched = Vec::new();
         for (i, row) in input.iter().enumerate() {
             self.budget.tick(1)?;
             let lookup = |e: &Endpoint| -> Result<Option<u64>> {
-                let key = expr::operand(e.key, row, self.params, self.budget)?;
-                Ok(graph.lookup_id(e.table, &key))
+                let key = value(e.key, row, self.params)?;
+                Ok(graph.lookup_id(e.table, key))
             };
             if let Some(a) = lookup(&link.left)?
                 && let Some(b) = lookup(&link.right)?
@@ -136,7 +159,11 @@ impl Context<'_> {
         }
         for (i, a, b) in matched {
             self.budget.tick(1)?;
-            let props = expr::props_with_budget(link.props, &input[i], self.params, self.budget)?;
+            let mut props = Props::new();
+            for (key, expr) in link.props {
+                let field = value(expr, &input[i], self.params)?;
+                props.insert(key.clone(), field.clone());
+            }
             let (src, dst) = if link.reverse { (b, a) } else { (a, b) };
             let id = graph.insert_edge_id(link.label, src, dst, props)?;
             self.budget.charge(value_cost(&graph.edges[&id]))?;

@@ -70,3 +70,46 @@ fn link_preserves_order_misses_loops_and_reverse_endpoints() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn link_borrows_unwind_rows_and_preserves_missing_key_filters() -> Result<()> {
+    let mut s = Database::memory().session();
+    for q in [
+        "CREATE NODE TABLE V(id STRING PRIMARY KEY)",
+        "CREATE REL TABLE E(FROM V TO V, w INT64)",
+        "CREATE (:V {id:'a'}),(:V {id:'b'})",
+    ] {
+        s.execute(q, Params::new())?;
+    }
+    let p=s.prepare("UNWIND $rows AS row MATCH (a:V {id:row.source}),(b:V {id:$target}) CREATE (a)-[:E {w:row.weight}]->(b)")?;
+    let args = Params::from_iter([
+        (
+            "rows".into(),
+            json!([
+                {"source":"a","weight":42,"unused":"x".repeat(100000)},
+                {"source":"absent","weight":"ignored"},
+                {"source":"a","weight":43},
+                {"source":"b","weight":44},
+            ]),
+        ),
+        ("target".into(), json!("b")),
+    ]);
+    s.run_with_budget(&p, args, &Budget::new(64, 4096))?;
+    s.execute("UNWIND ['b','missing'] AS id MATCH (a:V {id:id}),(b:V {id:'a'}) CREATE (a)-[:E {w:45}]->(b)",Params::new())?;
+    assert_eq!(
+        json!(
+            s.execute(
+                "MATCH (a:V)-[r:E]->(b:V) RETURN a.id,b.id,r.w ORDER BY r.w",
+                Params::new()
+            )?
+            .rows
+        ),
+        json!([
+            ["a", "b", 42],
+            ["a", "b", 43],
+            ["b", "b", 44],
+            ["b", "a", 45]
+        ])
+    );
+    Ok(())
+}
