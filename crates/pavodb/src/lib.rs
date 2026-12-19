@@ -19,6 +19,8 @@ pub use bulk::{BulkEdge, BulkIds, BulkNode};
 mod disk_query;
 pub use disk_query::DiskQuery;
 mod explain;
+mod migration;
+pub use migration::{ColumnSource, MigrationPlan, TableChange, TableImpact};
 mod parameters;
 mod procedures;
 mod projection;

@@ -114,6 +114,14 @@ fn inspect(path: &std::path::Path, after: u64) -> Result<()> {
 - `has_indexes()` 报告当前文件能否直接定位。`get_by_primary_key(label, &key, &budget)` 按标签和有类型的主键查找。`adjacent_edges(id, Direction::Out, after, &budget)` 按边身份递增返回，`checked_neighbors` 同时给出对应的另一端节点。`Direction::In` 查看入边，`Direction::Both` 合并两个方向并保留每条平行边，自环只返回一次。旧文件可回退到记录扫描。
 - [DiskQuery](../../crates/pavodb/DISK_QUERY.md) 用独立只读入口在磁盘上执行有界查询子集。`DiskQuery::open_with_options(path, options)?.execute(query, params, &budget)` 使用同一目录绑定。不支持的形状直接报错，输入按需解码，最终输出仍在内存中收集。
 
+### 3、模式试迁移和回退
+
+`Database::plan_migration(&[TableChange], probes, &budget)` 固定源库的已提交快照，在内存里试建整图。每个变更给出源表、无 `IF NOT EXISTS` 的完整目标建表语句和目标列来源。默认取同名字段，也可指定 `ColumnSource::Field` 或 `Constant`。仅支持原类型或经字符串精确往返的标量，带前导零的整数文本会拒绝。未修改的关系自动跟随节点改名，显式关系定义写目标端点名。主键可以改变，已有节点号、关系号、平行边、自环和分配水位保留。空表也校验目标定义和列映射。
+
+检查 `impact()` 中的行数、列转换、删除、主键、端点和约束变化。试跑参数化语句只做解析与绑定，`invalid_queries()` 返回需修订语句的零基序号。业务方负责提供所用语句和复核实际结果。候选与原件同时驻留内存，使用默认图预算前先评估数据量。新副本重建并逐键核对主键和双向邻接，额外的可选索引需在副本上再次配置。
+
+`plan.publish_copy(&db, new_dir, accept_loss, &budget)` 在受信任的本地卷创建独立目录。源快照过期、另一写者活动、探针失败、删除列未获明确接受或超限时不发布。成功前先同步写入临时文件，重开比对完整图，再以硬链接排他创建 `graph.pavo`。文件系统需支持硬链接。中途失败的目录和 `candidate.tmp` 不可用作已验副本。原库始终保留，切换前停止业务写入，核对最终快照后再让应用选用新路径。未向新库写入时可直接选回原库。切换后的新增写入需另行回放。
+
 ## 六、批量写入与逻辑计划
 
 - [批量 API 与示例](../../crates/pavodb/src/bulk.rs)接收 `session.bulk_insert(nodes, edges, &budget)`，直接处理迭代器，先写 `BulkNode` 再写 `BulkEdge`。边用 `(表名, 主键值)` 指定两端，保留整数或字符串类型。目标表需要提前声明。重复主键、端点缺失、约束或预算错误回滚整批。`try_bulk_insert` 可接收有失败返回值的行解码器。迭代器工作期间占用单写者，取消点在行之间。大输入按事务规模选择分批策略。
