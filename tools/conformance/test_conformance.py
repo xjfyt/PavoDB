@@ -1,10 +1,20 @@
 import unittest
+from decimal import Decimal
+
+from reference import native_integer
 
 from cases import CORE, REGISTRY, SCENARIOS, sql
 from run import compare, equal_rows
 
 
 class Evidence(unittest.TestCase):
+    def test_native_integer(self):
+        for n in (0, 2**63 + 3, -(2**127), 2**127 - 1):
+            self.assertEqual(native_integer(Decimal(n)), n)
+        for x in ("0.1", "3.0", "NaN", "Infinity", str(2**127)):
+            with self.assertRaises(TypeError):
+                native_integer(Decimal(x))
+
     def test_registry(self):
         self.assertEqual(set(REGISTRY), {f"C{i:02}" for i in range(1, 41)})
         self.assertEqual(len(CORE), 10)

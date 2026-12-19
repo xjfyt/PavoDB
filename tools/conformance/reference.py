@@ -1,11 +1,20 @@
 """Run one pinned native reference engine, isolated from the candidate process."""
 import argparse
+from decimal import Decimal
 import importlib
 import importlib.metadata
 import json
 import sys
 
 VERSIONS = {"kuzu": "0.11.1", "ladybug": "0.21.2"}
+
+
+def native_integer(value):
+    """The native bindings expose INT128 sums as scale-zero Decimal."""
+    if (isinstance(value, Decimal) and value.is_finite()
+            and value.as_tuple().exponent == 0 and -(1 << 127) <= value < (1 << 127)):
+        return int(value)
+    raise TypeError("unsupported native result type or decimal scale")
 
 
 def classify(op, exc):
@@ -122,7 +131,7 @@ def main():
                 req = data
                 result = dict(id=req["id"], ok=True, columns=[], rows=[], more=False)
                 result.update(driver.request(req))
-                output = json.dumps(result, allow_nan=False)
+                output = json.dumps(result, allow_nan=False, default=native_integer)
             except Exception as exc:
                 output = json.dumps(dict(id=req.get("id"), ok=False,
                                          stage=classify(req.get("op"), exc), error=str(exc)))

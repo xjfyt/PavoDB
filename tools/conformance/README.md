@@ -22,7 +22,7 @@ python3.11 -m venv .local/oracle
 
 默认 `C07` 要求缺少主键参数在绑定阶段拒绝。附加 `--null-parameters` 时，直接查询组在候选 `open` 中设置 `missingParametersAsNull:true`，原版仍使用自身默认行为。`C07` 切换为独立预期，要求两个引擎均在约束阶段拒绝写入并保持零行，随后检查可空字段、`IS NULL` 和 `coalesce` 的缺参与显式空值。报告的 `directParameterPolicy` 和 `candidateOpen` 记录配置。此选项不会改变外部迁移、故障和宿主套件。不得合并两套结果或把一个阶段降格为另一阶段。
 
-[表达式探针](expressions.py) 单列 40 条 UNION 及函数用例。每条比较列别名、值和多重集。候选或原版任一不满足预期就计为差异并以非零状态退出，包括原版没有的函数和参数形式。使用同一隔离环境运行。
+[表达式探针](expressions.py) 默认单列 40 条 UNION 及函数用例。`--suite conditional` 独立比较 10 条 CASE、三值逻辑、IN 和大整数样例，不计入默认分母。Python 原版驱动对整型求和可能返回 Decimal，参考进程仅将标度为零且在 INT128 范围内的此类值无损转为 JSON 整数，未验证跨引擎原生列类型相同。每条比较列别名、值和多重集。候选或原版任一不满足预期就计为差异并以非零状态退出，包括原版没有的函数和参数形式。使用同一隔离环境运行。
 
 ```bash
 out=$(mktemp -d)

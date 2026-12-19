@@ -42,9 +42,23 @@ for name, expr, value in [
     PROBES.append((name, "RETURN " + expr + " AS k", [[value]]))
 
 
-def check(runner, reference):
+CONDITIONAL = [
+    ("simple", "RETURN CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END AS k", [["b"]]),
+    ("searched", "RETURN CASE WHEN 1>2 THEN 0 WHEN 1<2 THEN 1 ELSE 2 END AS k", [[1]]),
+    ("fallback", "RETURN CASE 3 WHEN 2 THEN 1 END AS k", [[None]]),
+    ("nested", "RETURN CASE WHEN true THEN CASE 3 WHEN 3 THEN 7 END ELSE 8 END AS k", [[7]]),
+    ("simple-null", "RETURN CASE NULL WHEN NULL THEN 1 ELSE 0 END AS k", [[0]]),
+    ("sum", "UNWIND [1,2,3] AS i RETURN sum(CASE WHEN i>1 THEN i ELSE 0 END) AS k", [[5]]),
+    ("in", "UNWIND [1,2,3,2] AS i WITH i WHERE i IN [2,3,3] RETURN i AS k", [[2],[2],[3]]),
+    ("in-null", "RETURN 2 IN [1,NULL] AS k", [[None]]),
+    ("in-match", "RETURN 2 IN [NULL,2] AS k", [[True]]),
+    ("large", "RETURN CASE 9007199254740993 WHEN 9007199254740992 THEN 1 ELSE 0 END AS k", [[0]]),
+]
+
+
+def check(runner, reference, probes=PROBES):
     rows = {}
-    for name, query, expected in PROBES:
+    for name, query, expected in probes:
         steps = [op("open"), sql(query, ["k"], expected), op("close")]
         candidate = replay([runner], steps, 20)
         baseline = replay([PY, str(BASE / "reference.py"), reference], steps, 20, reference=True)
@@ -59,8 +73,11 @@ if __name__ == "__main__":
     cli.add_argument("--runner", type=Path, required=True)
     cli.add_argument("--reference", choices=VERSIONS, required=True)
     cli.add_argument("--report", type=Path, required=True)
+    cli.add_argument("--suite", choices=("functions", "conditional"), default="functions")
     args = cli.parse_args()
-    report = check(args.runner.resolve(strict=True), args.reference)
+    probes = CONDITIONAL if args.suite == "conditional" else PROBES
+    report = check(args.runner.resolve(strict=True), args.reference, probes)
+    report['suite'] = args.suite
     with args.report.open("x", encoding="utf-8") as out:
         json.dump(report, out, ensure_ascii=False, indent=2, allow_nan=False)
     for key, result in report["cases"].items():
@@ -68,5 +85,5 @@ if __name__ == "__main__":
             run = result[engine]
             if run["status"] != "pass":
                 print(key, engine, run["status"], run.get("reason", "")[:120])
-    print(args.reference, report["shared"], "/", len(PROBES))
-    raise SystemExit(int(report["shared"] != len(PROBES)))
+    print(args.reference, report["shared"], "/", len(probes))
+    raise SystemExit(int(report["shared"] != len(probes)))
