@@ -1,6 +1,7 @@
-//! Read bound node and directed one-hop MATCH plans from owned records. The caller supplies
-//! a catalogue and fallible, budgeted readers from the exact same snapshot.
+//! Read a bound MATCH plan using owned records. The caller supplies a
+//! catalogue and fallible, budgeted readers from the same snapshot.
 use super::*;
+use std::borrow::Cow;
 
 fn unsupported() -> Error {
     Error::new(
@@ -9,132 +10,296 @@ fn unsupported() -> Error {
     )
 }
 
-/// Execute a pre-bound statement without building a resident graph. The source
-/// receives a possible primary key. It must return either the matching record
-/// or a scan in identity order. All predicates and pattern properties are
-/// checked again here. The source accounts for decoding, this plan for output.
-fn read_node_stream<I>(
-    stmt: &Statement,
-    catalogue: &Graph,
-    params: &Params,
-    budget: &Budget,
-    source: impl FnOnce(Option<(&str, &Value)>) -> Result<I>,
-) -> Result<Output>
-where
-    I: Iterator<Item = Result<Value>>,
-{
-    budget.check()?;
-    let Statement::Query(clauses) = stmt else {
-        return Err(unsupported());
-    };
-    let Plan {
-        projection,
-        scan,
-        predicate,
-    } = select(clauses, Source::Stream(params)).ok_or_else(unsupported)?;
-    let Clause::Match {
-        patterns, filter, ..
-    } = &clauses[0]
-    else {
-        return Err(unsupported());
-    };
-    let pattern = &patterns[0];
-    if !pattern.hops.is_empty() {
-        return Err(unsupported());
-    }
-    if !projection.order.is_empty() && projection.limit.is_none() {
-        return Err(Error::new("unsupported", "disk ORDER BY requires LIMIT"));
-    }
-    let start = &pattern.start;
-    budget.tick(1)?;
-    let empty = Row::new();
-    let props = expr::props_with_budget(&start.props, &empty, params, budget)?;
-    let seek = start.label.as_deref().and_then(|label| {
-        let pk = catalogue.tables.get(label)?.primary_key.as_deref()?;
-        let value = props.get(pk).or_else(|| {
-            traversal::seek_key(
-                filter.as_ref()?,
-                start.var.as_deref()?,
-                Some(pk),
-                params,
-                &empty,
-            )
-        })?;
-        Some((label, value))
-    });
-    let columns: Vec<_> = projection.items.iter().map(|(_, k)| k.clone()).collect();
-    let matches = |node: &Value| -> Result<bool> {
-        if !compatible(node, &start.label, &props) {
-            return Ok(false);
-        }
-        match &predicate {
-            Some(p) => Ok(p.evaluate(node, budget)? == Some(true)),
-            None => Ok(true),
-        }
-    };
+/// A direct lookup must preserve identity order and multiplicity. Every
+/// candidate goes through the same residual predicates as a full scan.
+#[derive(Clone, Copy)]
+pub enum StreamAccess<'a> {
+    Scan(Option<&'a str>),
+    Primary(&'a str, &'a Value),
+    Property {
+        label: &'a str,
+        field: &'a str,
+        value: &'a Value,
+        estimated: u64,
+    },
+}
 
-    match scan {
-        Scan::Edges(_) => Err(unsupported()),
-        Scan::Nodes(_) | Scan::NonNull(..) => {
-            let mut count = 0;
-            for entry in source(seek)? {
-                let node = entry?;
-                if matches(&node)? && !matches!(scan, Scan::NonNull(_, key) if node[key].is_null())
-                {
-                    count += 1;
-                }
-            }
-            count_output(count, columns, budget)
+struct Root<'a> {
+    label: String,
+    key: Cow<'a, Value>,
+    edge: RelPattern,
+    props: Props,
+}
+
+/// A pre-bound, validated stream plan shared by explanation and execution.
+/// Compiling normalizes the owned statement to its terminal node pattern.
+pub struct StreamMatch<'a> {
+    plan: Plan<'a>,
+    target: &'a NodePattern,
+    filter: Option<&'a Expr>,
+    params: &'a Params,
+    graph: &'a Graph,
+    root: Option<Root<'a>>,
+    props: Props,
+    skip: usize,
+    take: usize,
+}
+
+impl<'a> StreamMatch<'a> {
+    pub fn compile(
+        stmt: &'a mut Statement,
+        catalogue: &'a Graph,
+        params: &'a Params,
+        budget: &Budget,
+    ) -> Result<Self> {
+        budget.check()?;
+        let root = take_hop(stmt, catalogue, params, budget)?;
+        let Statement::Query(clauses) = stmt else {
+            return Err(unsupported());
+        };
+        let plan = select(clauses, Source::Stream(params)).ok_or_else(unsupported)?;
+        let Clause::Match {
+            patterns, filter, ..
+        } = &clauses[0]
+        else {
+            return Err(unsupported());
+        };
+        let target = &patterns[0].start;
+        if !patterns[0].hops.is_empty() || matches!(&plan.scan, Scan::Edges(_)) {
+            return Err(unsupported());
         }
-        Scan::Project(_, keys) => {
-            let (skip, take) = order::bounds(projection, params, budget)?;
-            let mut rows = Vec::new();
-            if take == 0 {
-                return Ok(Output { columns, rows });
-            }
-            if keys.is_empty() {
-                let mut remaining = skip;
-                for entry in source(seek)? {
-                    let node = entry?;
-                    if !matches(&node)? {
-                        continue;
-                    }
-                    if remaining > 0 {
-                        remaining -= 1;
-                        continue;
-                    }
-                    rows.push(project_node(projection, &node, budget)?);
-                    // Do not peek at the following entry. It may be expensive
-                    // or corrupt and is outside this page.
-                    if rows.len() == take {
-                        break;
-                    }
+        if !plan.projection.order.is_empty() && plan.projection.limit.is_none() {
+            return Err(Error::new("unsupported", "disk ORDER BY requires LIMIT"));
+        }
+        budget.tick(1)?;
+        let props = expr::props_with_budget(&target.props, &Row::new(), params, budget)?;
+        let (skip, take) = order::bounds(plan.projection, params, budget)?;
+        Ok(Self {
+            plan,
+            target,
+            filter: filter.as_ref(),
+            params,
+            graph: catalogue,
+            root,
+            props,
+            skip,
+            take,
+        })
+    }
+
+    // A disk scan has no already-bound variables. Use the same leftmost
+    // equality and mixed-numeric restrictions as the resident planner.
+    fn equality(&self, field: &str) -> Option<&Value> {
+        static EMPTY: std::sync::LazyLock<Row> = std::sync::LazyLock::new(Row::new);
+        self.props.get(field).or_else(|| {
+            traversal::seek_key(
+                self.filter?,
+                self.target.var.as_deref()?,
+                Some(field),
+                self.params,
+                &EMPTY,
+            )
+        })
+    }
+
+    fn primary(&self) -> Option<(&str, &Value)> {
+        if let Some(root) = &self.root {
+            return Some((&root.label, &root.key));
+        }
+        let label = self.target.label.as_deref()?;
+        let pk = self.graph.tables.get(label)?.primary_key.as_deref()?;
+        Some((label, self.equality(pk)?))
+    }
+
+    /// Choose among safe equality lookups on the supplied active indexes
+    /// (label, field, non-null count, distinct count). Estimates assume a
+    /// uniform distribution and are never used to infer an empty result.
+    pub fn access<'s>(
+        &'s self,
+        indexes: impl Iterator<Item = (&'s str, &'s str, u64, u64)>,
+    ) -> StreamAccess<'s> {
+        if let Some((label, key)) = self.primary() {
+            return StreamAccess::Primary(label, key);
+        }
+        let Some(label) = self.target.label.as_deref() else {
+            return StreamAccess::Scan(None);
+        };
+        let candidate = indexes
+            .filter_map(|(table, field, count, distinct)| {
+                if table != label {
+                    return None;
                 }
+                let value = self.equality(field)?;
+                let schema = self.graph.tables.get(table)?;
+                let ty = &schema.fields.iter().find(|f| f.name == field)?.ty;
+                let valid = match ty.as_str() {
+                    "STRING" => value.is_string(),
+                    "INT64" => value.is_i64(),
+                    "BOOLEAN" => value.is_boolean(),
+                    _ => false,
+                };
+                valid.then_some((count.div_ceil(distinct.max(1)), field, value))
+            })
+            .min_by_key(|(estimate, field, _)| (*estimate, *field));
+        match candidate {
+            Some((estimated, field, value)) => StreamAccess::Property {
+                label,
+                field,
+                value,
+                estimated,
+            },
+            None => StreamAccess::Scan(Some(label)),
+        }
+    }
+
+    /// Explain the same access choice and bounded operators as execution,
+    /// without reading records or disclosing parameter values.
+    pub fn explain(
+        &self,
+        access: StreamAccess<'_>,
+        indexed: bool,
+        nodes: u64,
+        edges: u64,
+        budget: &Budget,
+    ) -> Result<Output> {
+        let mut output = Output {
+            columns: vec!["operator".into(), "detail".into(), "estimatedReads".into()],
+            rows: Vec::new(),
+        };
+        let mut step = |operator: &str, detail: &str, estimate: Option<u64>| -> Result<()> {
+            budget.charge(
+                operator
+                    .len()
+                    .saturating_add(detail.len())
+                    .saturating_add(96),
+            )?;
+            output
+                .rows
+                .push(vec![json!(operator), json!(detail), json!(estimate)]);
+            Ok(())
+        };
+        if self.take == 0 {
+            step("Empty", "", Some(0))?;
+            return Ok(output);
+        }
+        match access {
+            StreamAccess::Scan(label) => step("NodeScan", label.unwrap_or("*"), Some(nodes))?,
+            StreamAccess::Primary(label, _) if indexed => step("PrimaryKeySeek", label, Some(1))?,
+            StreamAccess::Primary(label, _) => step("PrimaryKeyScan", label, Some(nodes))?,
+            StreamAccess::Property {
+                label,
+                field,
+                estimated,
+                ..
+            } => step("PropertySeek", &format!("{label}.{field}"), Some(estimated))?,
+        }
+        if let Some(dir) = self.direction() {
+            let detail = if dir == Direction::Out { "out" } else { "in" };
+            if indexed {
+                step("AdjacencySeek", detail, None)?
             } else {
-                let mut window = order::Window::with_capacity(
-                    projection,
-                    &columns,
-                    skip,
-                    skip.saturating_add(take),
-                );
-                for entry in source(seek)? {
+                step("EdgeScan", detail, Some(edges))?
+            }
+        }
+        step(self.plan.name(), "", None)?;
+        let p = self.plan.projection;
+        if !p.order.is_empty() {
+            step("TopK", "", None)?;
+        }
+        if p.skip.is_some() || p.limit.is_some() {
+            step("Slice", "", None)?;
+        }
+        Ok(output)
+    }
+
+    pub fn direction(&self) -> Option<Direction> {
+        self.root.as_ref().map(|r| r.edge.direction)
+    }
+
+    pub fn accepts_edge(&self, edge: &Value) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|r| compatible(edge, &r.edge.label, &r.props))
+    }
+
+    /// Pass a lazy source of checked candidate nodes from the bound snapshot.
+    /// The source accounts for record decoding, this plan for filtering and output.
+    pub fn project<I>(&self, budget: &Budget, source: impl FnOnce() -> Result<I>) -> Result<Output>
+    where
+        I: Iterator<Item = Result<Value>>,
+    {
+        budget.check()?;
+        let projection = self.plan.projection;
+        let columns: Vec<_> = projection.items.iter().map(|(_, k)| k.clone()).collect();
+        let matches = |node: &Value| -> Result<bool> {
+            if !compatible(node, &self.target.label, &self.props) {
+                return Ok(false);
+            }
+            match &self.plan.predicate {
+                Some(p) => Ok(p.evaluate(node, budget)? == Some(true)),
+                None => Ok(true),
+            }
+        };
+        let (skip, take) = (self.skip, self.take);
+        match &self.plan.scan {
+            Scan::Edges(_) => Err(unsupported()),
+            Scan::Nodes(_) | Scan::NonNull(..) => {
+                let mut count = 0;
+                for entry in source()? {
                     let node = entry?;
-                    if matches(&node)? {
-                        let values = project_node(projection, &node, budget)?;
-                        // Column aliases already refer to projected values.
-                        // The recognizer only admits direct properties for
-                        // other keys, including a projected node's alias.
-                        window.push_with(values, budget, |expr| {
-                            let Expr::Property(_, key) = expr else {
-                                return Err(unsupported());
-                            };
-                            Ok(node[key].clone())
-                        })?;
+                    if matches(&node)?
+                        && !matches!(&self.plan.scan, Scan::NonNull(_, key) if node[*key].is_null())
+                    {
+                        count += 1;
                     }
                 }
-                rows = window.finish_page(skip, take, budget)?;
+                count_output(count, columns, budget)
             }
-            Ok(Output { columns, rows })
+            Scan::Project(_, keys) => {
+                let mut rows = Vec::new();
+                if take == 0 {
+                    return Ok(Output { columns, rows });
+                }
+                if keys.is_empty() {
+                    let mut remaining = skip;
+                    for entry in source()? {
+                        let node = entry?;
+                        if !matches(&node)? {
+                            continue;
+                        }
+                        if remaining > 0 {
+                            remaining -= 1;
+                            continue;
+                        }
+                        rows.push(project_node(projection, &node, budget)?);
+                        // Never peek beyond this page.
+                        if rows.len() == take {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut window = order::Window::with_capacity(
+                        projection,
+                        &columns,
+                        skip,
+                        skip.saturating_add(take),
+                    );
+                    for entry in source()? {
+                        let node = entry?;
+                        if matches(&node)? {
+                            let values = project_node(projection, &node, budget)?;
+                            window.push_with(values, budget, |expr| {
+                                let Expr::Property(_, key) = expr else {
+                                    return Err(unsupported());
+                                };
+                                Ok(node[key].clone())
+                            })?;
+                        }
+                    }
+                    rows = window.finish_page(skip, take, budget)?;
+                }
+                Ok(Output { columns, rows })
+            }
         }
     }
 }
@@ -154,44 +319,30 @@ where
     I: Iterator<Item = Result<Value>>,
     J: Iterator<Item = Result<(Value, Value)>>,
 {
-    budget.check()?;
-    let Some((root, rel)) = take_hop(&mut stmt)? else {
-        return read_node_stream(&stmt, catalogue, params, budget, nodes);
-    };
-    let label = root.label.as_deref().ok_or_else(unsupported)?;
-    let [(name, expr)] = root.props.as_slice() else {
-        return Err(unsupported());
-    };
-    if catalogue
-        .tables
-        .get(label)
-        .and_then(|s| s.primary_key.as_ref())
-        != Some(name)
-    {
-        return Err(unsupported());
+    let plan = StreamMatch::compile(&mut stmt, catalogue, params, budget)?;
+    if let Some(root) = &plan.root {
+        return plan.project(budget, || {
+            Ok(
+                neighbors(&root.label, &root.key, root.edge.direction)?.filter_map(|entry| {
+                    match entry {
+                        Ok((edge, node)) => plan.accepts_edge(&edge).then_some(Ok(node)),
+                        Err(e) => Some(Err(e)),
+                    }
+                }),
+            )
+        });
     }
-    let key = match expr {
-        Expr::Literal(v) => v,
-        Expr::Param(k) => params.get(k).ok_or_else(unsupported)?,
-        _ => return Err(unsupported()),
-    };
-    let props = expr::props_with_budget(&rel.props, &Row::new(), params, budget)?;
-    // A predicate on the target must not turn into a unique seek here:
-    // parallel edges to the same neighbor all contribute a result.
-    read_node_stream(&stmt, catalogue, params, budget, |_| {
-        Ok(
-            neighbors(label, key, rel.direction)?.filter_map(|entry| match entry {
-                Ok((edge, node)) => compatible(&edge, &rel.label, &props).then_some(Ok(node)),
-                Err(e) => Some(Err(e)),
-            }),
-        )
-    })
+    plan.project(budget, || nodes(plan.primary()))
 }
 
 // Normalize only the bound plan we own. Its remaining node recognizer rejects
-// predicates, sort keys and projections referring to the removed variables.
-// Dynamic properties could depend on such a variable and must not be hoisted.
-fn take_hop(stmt: &mut Statement) -> Result<Option<(NodePattern, RelPattern)>> {
+// predicates, sort keys and projections referring to removed variables.
+fn take_hop<'a>(
+    stmt: &mut Statement,
+    catalogue: &Graph,
+    params: &'a Params,
+    budget: &Budget,
+) -> Result<Option<Root<'a>>> {
     let Statement::Query(clauses) = stmt else {
         return Ok(None);
     };
@@ -225,5 +376,27 @@ fn take_hop(stmt: &mut Statement) -> Result<Option<(NodePattern, RelPattern)>> {
     {
         return Err(unsupported());
     }
-    Ok(Some((std::mem::replace(&mut pattern.start, end), rel)))
+    let root = std::mem::replace(&mut pattern.start, end);
+    let label = root.label.ok_or_else(unsupported)?;
+    let [(name, expr)] = <[_; 1]>::try_from(root.props).map_err(|_| unsupported())?;
+    if catalogue
+        .tables
+        .get(&label)
+        .and_then(|s| s.primary_key.as_ref())
+        != Some(&name)
+    {
+        return Err(unsupported());
+    }
+    let key = match expr {
+        Expr::Literal(v) => Cow::Owned(v),
+        Expr::Param(k) => Cow::Borrowed(params.get(&k).ok_or_else(unsupported)?),
+        _ => return Err(unsupported()),
+    };
+    let props = expr::props_with_budget(&rel.props, &Row::new(), params, budget)?;
+    Ok(Some(Root {
+        label,
+        key,
+        edge: rel,
+        props,
+    }))
 }

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
-pavo --disk-query DATABASE -c QUERY [--query-bytes N] [OPTIONS]
+pavo --disk-query DATABASE -c QUERY [--explain] [--query-steps N] [--query-bytes N] [OPTIONS]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
 pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties]
@@ -26,6 +26,8 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
+  --explain            Show the disk plan without visiting records
+  --query-steps N      Cumulative work budget for --disk-query (default 2000000)
   --indexes            Verify all v2 index keys, or exclusively rebuild from records
   --property T FIELD   Replace the entire optional equality index set (repeatable)
   --clear-properties   Remove all optional property indexes during rebuild
@@ -67,6 +69,8 @@ struct Options {
     copy: Option<(String, String)>,
     store: Option<StoreOptions>,
     disk_query: bool,
+    explain: bool,
+    query_steps: Option<usize>,
     query_bytes: Option<usize>,
     source: Option<Source>,
     params: Option<Params>,
@@ -108,6 +112,17 @@ impl Options {
                 "--" => positional = true,
                 "--copy" => once(&mut opts.copy, (value()?, value()?), "use only one --copy")?,
                 "--disk-query" => opts.disk_query = true,
+                "--explain" => opts.explain = true,
+                "--query-steps" => {
+                    let steps = value()?
+                        .parse::<std::num::NonZeroUsize>()
+                        .map_err(|_| "expected a positive --query-steps value")?;
+                    once(
+                        &mut opts.query_steps,
+                        steps.get(),
+                        "use only one --query-steps",
+                    )?;
+                }
                 "--query-bytes" => {
                     let bytes = value()?
                         .parse::<std::num::NonZeroUsize>()
@@ -173,6 +188,9 @@ impl Options {
         if opts.query_bytes.is_some() && !opts.disk_query {
             return Err("--query-bytes requires --disk-query".into());
         }
+        if (opts.explain || opts.query_steps.is_some()) && !opts.disk_query {
+            return Err("--explain and --query-steps require --disk-query".into());
+        }
         if opts.disk_query {
             if opts.copy.is_some() || opts.atomic || opts.create {
                 return Err("--disk-query conflicts with --copy, --atomic and --create".into());
@@ -200,6 +218,8 @@ impl Options {
                         | "--max-graph-bytes"
                         | "--disk-query"
                         | "--query-bytes"
+                        | "--query-steps"
+                        | "--explain"
                         | "--indexes"
                 )
             }) {
@@ -402,10 +422,16 @@ fn run() -> Result<()> {
             return Err("--disk-query requires one statement via -c or --execute".into());
         };
         let db = DiskQuery::open_with_options(path, store)?;
-        let budget = opts
-            .query_bytes
-            .map_or_else(Budget::default, |bytes| Budget::new(2_000_000, bytes));
-        let result = db.execute(query.trim(), opts.params.unwrap_or_default(), &budget)?;
+        let budget = Budget::new(
+            opts.query_steps.unwrap_or(2_000_000),
+            opts.query_bytes.unwrap_or(128 * 1024 * 1024),
+        );
+        let params = opts.params.unwrap_or_default();
+        let result = if opts.explain {
+            db.explain(query.trim(), params, &budget)?
+        } else {
+            db.execute(query.trim(), params, &budget)?
+        };
         let mut writer = BufWriter::new(io::stdout().lock());
         format.write(&mut writer, result)?;
         writer.flush()?;

@@ -1,4 +1,6 @@
-use crate::{Budget, Error, Output, Params, RecordKind, RecordReader, Result, StoreOptions};
+use crate::{Budget, Error, Output, Params, RecordKind, RecordReader, Result, StoreOptions, Value};
+use pavodb_contracts::Statement;
+use pavodb_execution::{StreamAccess, StreamMatch};
 use pavodb_language::Parsed;
 use std::borrow::Cow;
 use std::path::Path;
@@ -17,10 +19,7 @@ impl DiskQuery {
         Ok(Self(RecordReader::open_with_options(path, options)?))
     }
 
-    /// Run a single-node or rooted one-hop MATCH with projection or count. ORDER BY
-    /// requires LIMIT. The budget charges all decoded records, including
-    /// filtered and skipped inputs, as well as projected values.
-    pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
+    fn bind(&self, query: &str, params: &Params, budget: &Budget) -> Result<Statement> {
         budget.check()?;
         let parsed = pavodb_language::parse_compound(query)?;
         if parsed.is_write() {
@@ -33,35 +32,65 @@ impl DiskQuery {
             ));
         };
         let graph = self.0.catalogue();
-        if let Cow::Owned(expanded) = pavodb_binder::plan(&stmt, graph, &params)? {
+        if let Cow::Owned(expanded) = pavodb_binder::plan(&stmt, graph, params)? {
             stmt = expanded;
         }
-        let output = pavodb_execution::read_match_stream(
-            stmt,
-            graph,
-            &params,
-            budget,
-            |seek| {
-                let (one, scan) = match seek {
-                    Some((label, key)) => (self.0.get_by_primary_key(label, key, budget)?, None),
-                    None => (None, Some(self.0.scan(RecordKind::Node, 0, budget)?)),
-                };
-                Ok(one.into_iter().map(Ok).chain(scan.into_iter().flatten()))
-            },
-            |label, key, direction| {
-                let root = self.0.get_by_primary_key(label, key, budget)?;
-                let edges = root
-                    .map(|node| {
-                        let id = node["_id"]
-                            .as_u64()
-                            .ok_or_else(|| Error::new("storage", "invalid node identity"))?;
-                        self.0.checked_neighbors(id, direction, 0, budget)
-                    })
-                    .transpose()?;
-                Ok(edges.into_iter().flatten())
-            },
-        )?;
+        Ok(stmt)
+    }
+
+    /// Show the physical disk plan for this snapshot without visiting entities.
+    /// Estimates describe candidate reads, never an exact result cardinality.
+    pub fn explain(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
+        let mut stmt = self.bind(query, &params, budget)?;
+        let plan = StreamMatch::compile(&mut stmt, self.0.catalogue(), &params, budget)?;
+        let access = plan.access(self.0.property_indexes());
+        let info = self.0.info();
+        plan.explain(access, self.0.has_indexes(), info.nodes, info.edges, budget)
+    }
+
+    /// Run a single-node or rooted one-hop MATCH with projection or count. ORDER BY
+    /// requires LIMIT. The budget charges all decoded records, including
+    /// filtered and skipped inputs, as well as projected values.
+    pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
+        let mut stmt = self.bind(query, &params, budget)?;
+        let plan = StreamMatch::compile(&mut stmt, self.0.catalogue(), &params, budget)?;
+        let output = plan.project(budget, || self.candidates(&plan, budget))?;
         budget.check()?;
         Ok(output)
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        plan: &'a StreamMatch<'_>,
+        budget: &'a Budget,
+    ) -> Result<Box<dyn Iterator<Item = Result<Value>> + 'a>> {
+        match plan.access(self.0.property_indexes()) {
+            StreamAccess::Scan(_) => Ok(Box::new(self.0.scan(RecordKind::Node, 0, budget)?)),
+            StreamAccess::Property {
+                label,
+                field,
+                value,
+                ..
+            } => Ok(Box::new(
+                self.0.seek_property(label, field, value, 0, budget)?,
+            )),
+            StreamAccess::Primary(label, key) => {
+                let root = self.0.get_by_primary_key(label, key, budget)?;
+                let Some(direction) = plan.direction() else {
+                    return Ok(Box::new(root.into_iter().map(Ok)));
+                };
+                let Some(node) = root else {
+                    return Ok(Box::new(std::iter::empty()));
+                };
+                let id = node["_id"]
+                    .as_u64()
+                    .ok_or_else(|| Error::new("storage", "invalid node identity"))?;
+                let neighbors = self.0.checked_neighbors(id, direction, 0, budget)?;
+                Ok(Box::new(neighbors.filter_map(|entry| match entry {
+                    Ok((edge, node)) => plan.accepts_edge(&edge).then_some(Ok(node)),
+                    Err(error) => Some(Err(error)),
+                })))
+            }
+        }
     }
 }

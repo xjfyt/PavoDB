@@ -27,9 +27,7 @@ struct Column {
 impl Column {
     fn key<'a>(&self, value: &'a Value) -> Result<Cow<'a, [u8]>> {
         Ok(match (self.ty.as_str(), value) {
-            ("STRING", Value::String(v)) if v.len() <= records::MAX_RECORD => {
-                Cow::Borrowed(v.as_bytes())
-            }
+            ("STRING", Value::String(v)) => Cow::Borrowed(v.as_bytes()),
             ("INT64", _) if value.is_i64() => {
                 Cow::Owned(value.as_i64().unwrap().to_be_bytes().to_vec())
             }
@@ -164,7 +162,8 @@ impl Reader {
             .ok_or_else(|| storage("no property index on this column"))?;
         let key = col.key(value)?;
         budget.charge(key.len().saturating_add(9))?;
-        let range = (after != u64::MAX)
+        // An oversized query literal cannot occur in a valid v2 record.
+        let range = (after != u64::MAX && key.len() <= records::MAX_RECORD)
             .then(|| {
                 self.rows.range(
                     (slot as u8, key.as_ref(), after + 1)..=(slot as u8, key.as_ref(), u64::MAX),

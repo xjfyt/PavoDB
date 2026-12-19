@@ -29,7 +29,15 @@ fn inspect(path: &Path) -> Result<()> {
 }
 ```
 
-`DiskQuery::open_with_options(path, options)` 接受与 [RecordReader](../../prototypes/storage/README.md) 相同的 `StoreOptions`。路径不存在、写锁冲突、格式不符或超出文件逻辑容量均拒绝打开。目录和行数在打开时校验，实体在访问时逐条校验。需要验证全部行、主键唯一性和邻接时，请用 `Database::open_read_only_with_options` 完整打开。
+`DiskQuery::open_with_options(path, options)` 接受与 [RecordReader](../../prototypes/storage/README.md) 相同的 `StoreOptions`。路径不存在、写锁冲突、格式不符或超出文件逻辑容量均拒绝打开。目录和行数在打开时校验，实体在访问时逐条校验。需要验证全部行、主键唯一性和邻接时，请用 `Database::open_read_only_with_options` 完整打开。离线核对磁盘索引使用 [verify_indexes](../../prototypes/storage/INDEX.md)。
+
+### 1、查看当前快照的访问计划
+
+调用 `reader.explain(query, params, &budget)` 或在 CLI 的 `--disk-query` 参数后附加 `--explain`。与执行共享解析、绑定、形状检查、查询参数、分页边界和访问选择，不读取实体。返回 `operator`、`detail`、`estimatedReads` 三列，不返回绑定的参数值。最后一列仅指访问算子的候选读取数估计。全表路径按总记录数估计，每个有索引的主键按一次估计，其余无法估计的算子填 NULL。没有匹配到主键或提前完成分页时，实际读取数可能更低。
+
+单节点优先主键，其次选择已显式维护的[属性等值索引](../../prototypes/storage/INDEX.md)。只接受明确标签和同类型的非空等值条件。模式属性与安全的最左侧 `WHERE` 等式可作为候选。多个可用属性按非空数除以不同值数向上取整，优先选较小者，同值时按字段名选。零值列估计为零。分布不均会影响估计，仍按实际键定位、逐条校验完整过滤条件和重数。范围、混合浮点比较、仅含 `OR` 的过滤及未维护属性等情况按记录扫描。
+
+例如 `MATCH (n:V) WHERE n.title=$title RETURN n.id` 在配置标题索引后首步为 `PropertySeek`。无该索引时为 `NodeScan`。可定位的主键与邻接分别为 `PrimaryKeySeek` 和 `AdjacencySeek`，旧文件需扫描时为 `PrimaryKeyScan` 和 `EdgeScan`。分页上限为零时显示 `Empty`。该选择只在已显式打开的磁盘只读入口生效。
 
 ## 二、语句范围
 
@@ -73,5 +81,5 @@ MATCH (a:V {id:$id})<-[:E]-(b:V) RETURN count(*)
 输入按需解码，最终 `Output` 仍在内存中汇集。优先返回少量属性并限制页长。连续导出建议使用 `RecordReader::scan` 按内部身份续读，反复增大 `SKIP` 会重复扫描前缀。
 
 ```bash
-cargo test --locked -p pavodb --test disk_query --test filtered_scans
+cargo test --locked -p pavodb --test disk_query --test disk_plans --test filtered_scans
 ```
