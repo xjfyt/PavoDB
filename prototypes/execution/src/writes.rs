@@ -37,8 +37,9 @@ impl Context<'_> {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         if pattern.var.is_some() {
-            self.budget.charge(value_cost(&current))?;
-            nodes.push(current.clone());
+            let root = &graph.nodes[&current];
+            self.budget.charge(value_cost(root))?;
+            nodes.push(root.clone());
         }
         for (rel, node) in &pattern.hops {
             self.budget.tick(1)?;
@@ -47,23 +48,25 @@ impl Context<'_> {
             }
             let target = self.create_node(graph, row, node)?;
             let (from, to) = match rel.direction {
-                Direction::In => (&target, &current),
-                _ => (&current, &target),
+                Direction::In => (target, current),
+                _ => (current, target),
             };
             let label = rel
                 .label
                 .as_deref()
                 .ok_or_else(|| Error::new("bind", "missing edge type"))?;
             let props = expr::props_with_budget(&rel.props, row, self.params, self.budget)?;
-            let edge = graph.insert_edge(label, identity(from)?, identity(to)?, props)?;
-            self.budget.charge(value_cost(&edge))?;
+            let id = graph.insert_edge_id(label, from, to, props)?;
+            let edge = &graph.edges[&id];
+            self.budget.charge(value_cost(edge))?;
             if let Some(name) = &rel.var {
                 row.insert(name.clone(), edge.clone());
             }
             if pattern.var.is_some() {
-                self.budget.charge(value_cost(&target))?;
-                nodes.push(target.clone());
-                edges.push(edge);
+                let dest = &graph.nodes[&target];
+                self.budget.charge(value_cost(dest))?;
+                nodes.push(dest.clone());
+                edges.push(edge.clone());
             }
             current = target;
         }
@@ -75,7 +78,7 @@ impl Context<'_> {
         Ok(())
     }
 
-    fn create_node(&self, graph: &mut Graph, row: &mut Row, node: &NodePattern) -> Result<Value> {
+    fn create_node(&self, graph: &mut Graph, row: &mut Row, node: &NodePattern) -> Result<u64> {
         self.budget.tick(1)?;
         let props = expr::props_with_budget(&node.props, row, self.params, self.budget)?;
         if let Some(value) = node.var.as_ref().and_then(|name| row.get(name)) {
@@ -86,18 +89,19 @@ impl Context<'_> {
                     "bound node does not satisfy write pattern",
                 ));
             }
-            return Ok(value.clone());
+            return Ok(id);
         }
         let label = node
             .label
             .as_deref()
             .ok_or_else(|| Error::new("bind", "missing node label"))?;
-        let value = graph.insert_node(label, props)?;
-        self.budget.charge(value_cost(&value))?;
+        let id = graph.insert_node_id(label, props)?;
+        let value = &graph.nodes[&id];
+        self.budget.charge(value_cost(value))?;
         if let Some(name) = &node.var {
             row.insert(name.clone(), value.clone());
         }
-        Ok(value)
+        Ok(id)
     }
 
     pub(super) fn delete(

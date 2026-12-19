@@ -5,7 +5,7 @@ fn bad(message: impl Into<String>) -> Error {
     Error::new("bind", message)
 }
 
-fn registry() -> Vec<&'static str> {
+pub(super) fn registry() -> Vec<&'static str> {
     let mut names = vec!["pavo.procedures", "pavo.stats", "pavo.tables"];
     #[cfg(feature = "analytics")]
     names.extend(pavodb_analytics::names());
@@ -64,32 +64,28 @@ pub(super) fn run(
                 json!(graph.epoch),
             ]],
         )),
-        "pavo.tables" => {
-            let mut counts = std::collections::BTreeMap::new();
-            for entity in graph.nodes.values().chain(graph.edges.values()) {
-                budget.tick(1)?;
-                let label = entity["_label"]
-                    .as_str()
-                    .ok_or_else(|| Error::new("storage", "missing label"))?;
-                *counts.entry(label).or_insert(0usize) += 1;
-            }
-            Ok(table(
-                &["name", "kind", "count", "primaryKey", "endpoints"],
-                graph
-                    .tables
-                    .values()
-                    .map(|s| {
-                        vec![
-                            json!(s.name),
-                            json!(if s.is_node() { "NODE" } else { "REL" }),
-                            json!(counts.get(s.name.as_str()).copied().unwrap_or_default()),
-                            json!(s.primary_key),
-                            json!(s.endpoints),
-                        ]
-                    })
-                    .collect(),
-            ))
-        }
+        "pavo.tables" => Ok(table(
+            &["name", "kind", "count", "primaryKey", "endpoints"],
+            graph
+                .tables
+                .values()
+                .map(|s| {
+                    budget.tick(1)?;
+                    let count = if s.is_node() {
+                        graph.node_count(Some(&s.name))
+                    } else {
+                        graph.edges.label_count(&s.name, budget)?
+                    };
+                    Ok(vec![
+                        json!(s.name),
+                        json!(if s.is_node() { "NODE" } else { "REL" }),
+                        json!(count),
+                        json!(s.primary_key),
+                        json!(s.endpoints),
+                    ])
+                })
+                .collect::<Result<_>>()?,
+        )),
         _ => Err(bad(format!("unknown procedure {name}"))),
     }
 }

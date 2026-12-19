@@ -2,8 +2,12 @@
 //! The caller must discard all writes on failure. No operator commits a transaction.
 
 pub mod expr;
+mod link;
+pub use link::operator as link_operator;
 mod traversal;
 pub use traversal::start_operator;
+mod scan;
+pub use scan::scan_operator;
 mod updates;
 mod writes;
 
@@ -78,6 +82,14 @@ impl Context<'_> {
                 }
                 _ => {}
             }
+        }
+        if let Some(output) = scan::execute(clauses, access.graph(), self.params, self.budget)? {
+            return Ok(output);
+        }
+        if let Access::Writer(g) = &mut access
+            && self.link(clauses, g)?
+        {
+            return Ok(Output::default());
         }
         let mut rows = vec![Row::new()];
         for clause in clauses {

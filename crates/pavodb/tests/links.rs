@@ -1,0 +1,72 @@
+use pavodb::{Budget, Database, Params, Result, json};
+
+#[test]
+fn link_preserves_order_misses_loops_and_reverse_endpoints() -> Result<()> {
+    let mut s = Database::memory().session();
+    for q in [
+        "CREATE NODE TABLE V(id INT64 PRIMARY KEY)",
+        "CREATE REL TABLE E(FROM V TO V, w INT64)",
+        "CREATE (:V {id:1}),(:V {id:2})",
+    ] {
+        s.execute(q, Params::new())?;
+    }
+    let args = Params::from_iter([(
+        "batch".into(),
+        json!([
+ {"a":1,"b":2,"w":7},{"a":1,"b":2,"w":8},{"a":2,"b":2,"w":9},
+ {"a":null,"b":2,"w":10},{"a":1,"b":5,"w":11}]),
+    )]);
+    for (create, expected) in [
+        (
+            "(a)-[:E {w:d.w}]->(b)",
+            json!([[1, 2, 7], [1, 2, 8], [2, 2, 9]]),
+        ),
+        (
+            "(a)<-[:E {w:d.w}]-(b)",
+            json!([[2, 1, 7], [2, 1, 8], [2, 2, 9]]),
+        ),
+        (
+            "(b)<-[:E {w:d.w}]-(a)",
+            json!([[1, 2, 7], [1, 2, 8], [2, 2, 9]]),
+        ),
+    ] {
+        s.begin(false)?;
+        let p = s.prepare(&format!(
+            "UNWIND $batch AS d MATCH (a:V {{id:d.a}}),(b:V {{id:d.b}}) CREATE {create}"
+        ))?;
+        assert_eq!(s.explain(&p, args.clone())?.rows[1][1], "PrimaryKeyLink");
+        s.run(&p, args.clone())?;
+        let rows = s
+            .execute(
+                "MATCH (a:V)-[r:E]->(b:V) RETURN a.id,b.id,r.w ORDER BY r.w",
+                Params::new(),
+            )?
+            .rows;
+        assert_eq!(json!(rows), expected);
+        s.rollback()?;
+    }
+    let p = s.prepare(
+        "UNWIND $batch AS d MATCH (a:V {id:d.a}),(b:V {id:d.b}) CREATE (a)-[:E {w:d.w}]->(b)",
+    )?;
+    assert!(s.run_with_budget(&p, args, &Budget::new(1, 128)).is_err());
+    let bad = Params::from_iter([(
+        "batch".into(),
+        json!([{"a":1,"b":2,"w":7},{"a":2,"b":2,"w":"bad"}]),
+    )]);
+    assert!(s.run(&p, bad).is_err());
+    assert_eq!(
+        s.execute("MATCH ()-[r:E]->() RETURN count(r)", Params::new())?
+            .rows[0][0],
+        0
+    );
+    s.execute(
+        "MATCH (a:V {id:1}),(b:V {id:a.id}) CREATE (a)-[:E {w:b.id}]->(b)",
+        Params::new(),
+    )?;
+    assert_eq!(
+        s.execute("MATCH ()-[r:E]->() RETURN r.w", Params::new())?
+            .rows[0][0],
+        1
+    );
+    Ok(())
+}

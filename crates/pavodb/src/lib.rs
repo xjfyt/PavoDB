@@ -16,6 +16,7 @@ mod index;
 pub use index::SearchIndex;
 mod bulk;
 pub use bulk::{BulkEdge, BulkIds, BulkNode};
+mod explain;
 mod parameters;
 mod procedures;
 mod unions;

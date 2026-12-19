@@ -1,0 +1,226 @@
+//! Fused scans over snapshot records. Only expressions without data-dependent
+//! failures can bypass row construction or stop early at a page boundary.
+use super::*;
+use expr::order::Window;
+use std::borrow::Cow;
+
+enum Scan<'a> {
+    Nodes(Option<&'a str>),
+    NonNull(Option<&'a str>, &'a str),
+    Edges(&'a Pattern),
+    Project(Option<&'a str>, Box<Cow<'a, Projection>>),
+}
+fn select(clauses: &[Clause]) -> Option<(&Projection, Scan<'_>)> {
+    let [
+        Clause::Match {
+            patterns,
+            optional: false,
+            filter: None,
+        },
+        Clause::Return(p),
+    ] = clauses
+    else {
+        return None;
+    };
+    let [pat] = patterns.as_slice() else {
+        return None;
+    };
+    let start = &pat.start;
+    if pat.var.is_some() || !start.props.is_empty() || p.distinct || p.filter.is_some() {
+        return None;
+    }
+    let label = start.label.as_deref();
+    if let [(Expr::Call(name, args), _)] = p.items.as_slice()
+        && name.eq_ignore_ascii_case("count")
+        && p.skip.is_none()
+        && p.limit.is_none()
+        && p.order.is_empty()
+    {
+        let [arg] = args.as_slice() else { return None };
+        let matches_var =
+            |var: &Option<String>| matches!(arg,Expr::Var(v) if Some(v)==var.as_ref());
+        let all = matches!(arg, Expr::Star) || matches_var(&start.var);
+        let scan = match pat.hops.as_slice() {
+            [] if all => Scan::Nodes(label),
+            [] => {
+                let Expr::Property(v, key) = arg else {
+                    return None;
+                };
+                if start.var.as_ref() != Some(v) {
+                    return None;
+                }
+                Scan::NonNull(label, key)
+            }
+            [(rel, end)]
+                if rel.range.is_none()
+                    && rel.props.is_empty()
+                    && end.props.is_empty()
+                    && (all || matches_var(&rel.var) || matches_var(&end.var))
+                    && (start.var.is_none() || start.var != end.var)
+                    && (rel.var.is_none() || (rel.var != start.var && rel.var != end.var)) =>
+            {
+                Scan::Edges(pat)
+            }
+            _ => return None,
+        };
+        return Some((p, scan));
+    }
+    let var = start.var.as_ref()?;
+    if !pat.hops.is_empty()
+        || p.items.is_empty()
+        || !p
+            .items
+            .iter()
+            .all(|(e, _)| matches!(e,Expr::Var(v)|Expr::Property(v,_) if v==var))
+    {
+        return None;
+    }
+    let mut page = Cow::Borrowed(p);
+    for (i, (expr, _)) in p.order.iter().enumerate() {
+        if let Expr::Var(alias) = expr
+            && p.items.iter().any(|(_, name)| name == alias)
+        {
+            continue;
+        }
+        // ORDER BY sees aliases before input variables. Do not rewrite a
+        // property access if its base was shadowed by any projection.
+        if p.items.iter().any(|(_, name)| name == var) {
+            return None;
+        }
+        let (_, alias) = p.items.iter().find(|(e, _)| e == expr)?;
+        if p.items.iter().filter(|(_, name)| name == alias).count() != 1 {
+            return None;
+        }
+        page.to_mut().order[i].0 = Expr::Var(alias.clone());
+    }
+    Some((p, Scan::Project(label, Box::new(page))))
+}
+
+pub fn scan_operator(clauses: &[Clause]) -> Option<&'static str> {
+    Some(match select(clauses)?.1 {
+        Scan::Nodes(_) => "NodeCount",
+        Scan::NonNull(..) => "NonNullCount",
+        Scan::Edges(_) => "EdgeCount",
+        Scan::Project(..) => "NodeProjection",
+    })
+}
+
+fn has_label(entity: &Value, label: Option<&str>) -> bool {
+    label.is_none_or(|l| entity["_label"].as_str() == Some(l))
+}
+
+fn edge_count(g: &Graph, pat: &Pattern, budget: &Budget) -> Result<usize> {
+    let (r, end) = &pat.hops[0];
+    let (left, right) = (pat.start.label.as_deref(), end.label.as_deref());
+    if r.label.is_none() && left.is_none() && right.is_none() {
+        return Ok(g.edges.len() * if r.direction == Direction::Both { 2 } else { 1 });
+    }
+    // The declared endpoint set may prove an orientation without either
+    // random node lookup. Multi-pair tables still need record-level checks.
+    let fixed = r
+        .label
+        .as_ref()
+        .and_then(|l| g.tables.get(l))
+        .and_then(|s| {
+            let [(a, b)] = s.endpoints.as_slice() else {
+                return None;
+            };
+            Some((a.as_str(), b.as_str()))
+        });
+    if let Some(label) = r.label.as_deref()
+        && (fixed.is_some() || (left.is_none() && right.is_none()))
+    {
+        let accepts = |a: Option<&str>, b: Option<&str>| {
+            fixed.is_none_or(|(src, dst)| a.is_none_or(|l| l == src) && b.is_none_or(|l| l == dst))
+        };
+        let forward = r.direction != Direction::In && accepts(left, right);
+        let reverse = r.direction != Direction::Out && accepts(right, left);
+        return Ok(
+            g.edges.label_count(label, budget)? * (usize::from(forward) + usize::from(reverse))
+        );
+    }
+    let mut count = 0;
+    for edge in g.edges.values() {
+        budget.tick(1)?;
+        if !has_label(edge, r.label.as_deref()) {
+            continue;
+        }
+        let accepts = |a: Option<&str>, b: Option<&str>| {
+            let check = |key: &str, label: Option<&str>| {
+                label.is_none()
+                    || edge[key]
+                        .as_u64()
+                        .and_then(|i| g.nodes.get(&i))
+                        .is_some_and(|v| has_label(v, label))
+            };
+            check("_src", a) && check("_dst", b)
+        };
+        if r.direction != Direction::In && accepts(left, right) {
+            count += 1
+        }
+        if r.direction != Direction::Out && accepts(right, left) {
+            count += 1
+        }
+    }
+    Ok(count)
+}
+
+pub(super) fn execute(
+    clauses: &[Clause],
+    g: &Graph,
+    params: &Params,
+    budget: &Budget,
+) -> Result<Option<Output>> {
+    let Some((proj, scan)) = select(clauses) else {
+        return Ok(None);
+    };
+    budget.tick(1)?;
+    let columns: Vec<_> = proj.items.iter().map(|(_, k)| k.clone()).collect();
+    let count = match scan {
+        Scan::Nodes(label) => g.node_count(label),
+        Scan::NonNull(label, key) => {
+            let mut n = 0;
+            for v in g.nodes.values() {
+                budget.tick(1)?;
+                if has_label(v, label) && !v[key].is_null() {
+                    n += 1
+                }
+            }
+            n
+        }
+        Scan::Edges(pat) => edge_count(g, pat, budget)?,
+        Scan::Project(label, page) => {
+            let mut window = Window::new(&page, &columns, params);
+            debug_assert!(!window.needs_scope());
+            let empty = Row::new();
+            for node in g.nodes.values() {
+                if window.full_unordered() {
+                    break;
+                }
+                budget.tick(1)?;
+                if !has_label(node, label) {
+                    continue;
+                }
+                let mut vals = Vec::with_capacity(proj.items.len());
+                for (expr, _) in &proj.items {
+                    let v = if let Expr::Property(_, key) = expr {
+                        &node[key]
+                    } else {
+                        node
+                    };
+                    budget.charge(value_cost(v).saturating_add(32))?;
+                    vals.push(v.clone());
+                }
+                window.push(vals, &empty, params, budget)?;
+            }
+            let rows = window.finish(&page, params, budget)?;
+            return Ok(Some(Output { columns, rows }));
+        }
+    };
+    let v = json!(count);
+    budget.charge(value_cost(&v) + 32)?;
+    Ok(Some(Output {
+        columns,
+        rows: vec![vec![v]],
+    }))
+}
