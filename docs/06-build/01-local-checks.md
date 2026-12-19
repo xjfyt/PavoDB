@@ -6,6 +6,8 @@
 
 ## 一、集中检查
 
+换机后请先看[跨系统验证与交接](02-platform-validation.md)，可在根目录用 `python3 scripts/check-platform.py` 生成验证报告。
+
 在根目录执行。首次构建需要下载 Rust 依赖。默认 `cargo build --locked` 仅构建嵌入式项目及其命令行。全工作区额外包含 C 动态库、独立服务、JSONL 与 Relate 对照，建议独立记录两种耗时。
 
 ```bash
@@ -20,11 +22,13 @@ cargo clippy --locked -p pavodb-ffi -p pavodb-server --no-default-features --all
 cargo doc --locked --workspace --no-deps
 cargo tree --locked -p pavodb -e normal,build
 python3 crates/pavodb-ffi/tests/smoke.py target/debug
-# macOS / Linux，固定版本参考包齐备时可追加 --wheels
+# Windows 使用 MSVC 开发者控制台。固定版本参考包齐备时可追加 --wheels
 python3 crates/pavodb-ffi/tests/coexist.py target/debug
 python3 crates/pavodb-server/tests/smoke.py target/debug/pavodb-server
 python3 scripts/check-docs.py
 python3 scripts/test_check_docs.py
+python3 scripts/test_check_platform.py
+python3 -m unittest discover -s crates/pavodb-ffi/tests
 python3 -m unittest discover -s tools/conformance
 python3 -m unittest discover -s tools/migration
 python3 -m unittest discover -s tools/bench
