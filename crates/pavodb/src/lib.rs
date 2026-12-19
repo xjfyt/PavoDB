@@ -23,6 +23,7 @@ mod unions;
 pub use pavodb_contracts::{Budget, Error, Output, Params, Result, Value, json};
 use pavodb_contracts::{Expr, Graph, Statement};
 use pavodb_language::Parsed;
+pub use pavodb_storage::StoreOptions;
 use pavodb_storage::{Store, WriteTxn};
 use std::path::Path;
 use std::sync::Arc;
@@ -55,6 +56,43 @@ impl Database {
         Ok(Self(Store::open_read_only(path.as_ref())?))
     }
 
+    /// Open or create a file with an explicit v2 logical size limit.
+    pub fn open_with_options(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
+        Ok(Self(Store::open_with_options(path.as_ref(), options)?))
+    }
+    /// Create exclusively, applying the limit to each commit.
+    pub fn create_new_with_options(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
+        Ok(Self(Store::create_new_with_options(
+            path.as_ref(),
+            options,
+        )?))
+    }
+    /// Refuse missing paths and v2 files exceeding the supplied limit.
+    pub fn open_existing_with_options(
+        path: impl AsRef<Path>,
+        options: StoreOptions,
+    ) -> Result<Self> {
+        Ok(Self(Store::open_existing_with_options(
+            path.as_ref(),
+            options,
+        )?))
+    }
+    /// Read an existing file with an explicit v2 logical size limit.
+    pub fn open_read_only_with_options(
+        path: impl AsRef<Path>,
+        options: StoreOptions,
+    ) -> Result<Self> {
+        Ok(Self(Store::open_read_only_with_options(
+            path.as_ref(),
+            options,
+        )?))
+    }
+
+    /// Current v2 options, also used when copying a snapshot to a new file.
+    pub fn options(&self) -> StoreOptions {
+        self.0.options()
+    }
+
     /// Copy one committed snapshot into a new directory. Verify it before returning.
     /// Source files and active uncommitted changes are never modified.
     pub fn copy_to(&self, directory: impl AsRef<Path>) -> Result<std::path::PathBuf> {
@@ -63,12 +101,16 @@ impl Database {
         std::fs::create_dir(directory).map_err(|e| Error::new("storage", e.to_string()))?;
         let target = directory.join("graph.pavo");
         {
-            let dest = Self::create_new(&target)?;
+            let dest = Self::create_new_with_options(&target, self.options())?;
             let mut tx = dest.0.begin()?;
             *tx.graph() = (*snapshot).clone();
             tx.commit()?;
         }
-        if Self::open_read_only(&target)?.0.snapshot()? != snapshot {
+        if Self::open_read_only_with_options(&target, self.options())?
+            .0
+            .snapshot()?
+            != snapshot
+        {
             return Err(Error::new("storage", "copied snapshot failed verification"));
         }
         Ok(target)

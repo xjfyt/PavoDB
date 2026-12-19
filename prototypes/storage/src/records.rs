@@ -1,21 +1,22 @@
 //! v2 logical record layout. The only committing handle is returned to the
 //! publisher. Dropping a partially staged redb transaction rolls it back.
-use super::{CommitStats, storage};
-use pavodb_contracts::{Error, Graph, Records, Result, Value};
+use super::{CommitStats, StoreOptions, storage};
+use pavodb_contracts::{Error, Graph, Records, Result, Schema, Value};
 use redb::{
-    Database, Durability, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction,
+    Database, Durability, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
+    TableDefinition, WriteTransaction,
 };
 use std::collections::BTreeMap;
+use std::io;
 
-const CATALOG: TableDefinition<&str, &[u8]> = TableDefinition::new("catalog");
-const NODES: TableDefinition<u64, &[u8]> = TableDefinition::new("nodes");
-const EDGES: TableDefinition<u64, &[u8]> = TableDefinition::new("edges");
-const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const KEY: &str = "v2";
-const MAX_GRAPH: u64 = 256 * 1024 * 1024;
-const MAX_RECORD: usize = 8 * 1024 * 1024;
+pub(super) const CATALOG: TableDefinition<&str, &[u8]> = TableDefinition::new("catalog");
+pub(super) const NODES: TableDefinition<u64, &[u8]> = TableDefinition::new("nodes");
+pub(super) const EDGES: TableDefinition<u64, &[u8]> = TableDefinition::new("edges");
+pub(super) const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+pub(super) const KEY: &str = "v2";
+pub(super) const MAX_RECORD: usize = 8 * 1024 * 1024;
 
-fn inconsistent() -> Error {
+pub(super) fn inconsistent() -> Error {
     storage("inconsistent v2 record set")
 }
 
@@ -32,74 +33,96 @@ fn signature(graph: &Graph, bytes: u64) -> [u64; 6] {
     ]
 }
 
-fn decode(bytes: &[u8]) -> Result<[u64; 6]> {
+pub(super) fn decode(bytes: &[u8], options: StoreOptions) -> Result<[u64; 6]> {
     if bytes.len() > 256 {
         return Err(inconsistent());
     }
     let stamp: [u64; 6] = serde_json::from_slice(bytes).map_err(storage)?;
-    if stamp[5] > MAX_GRAPH {
+    if stamp[5] > StoreOptions::MAX_GRAPH_BYTES
+        || stamp[0] != stamp[2]
+        || stamp[3].checked_add(stamp[4]).is_none_or(|n| n > stamp[1])
+    {
         return Err(inconsistent());
     }
+    options.check(stamp[5])?;
     Ok(stamp)
 }
 
-fn account(total: &mut u64, len: usize) -> Result<()> {
+pub(super) fn account(total: &mut u64, len: usize, declared: u64) -> Result<()> {
     if len > MAX_RECORD {
         return Err(storage("v2 record exceeds 8 MiB"));
     }
     *total = total.checked_add(len as u64).ok_or_else(inconsistent)?;
-    if *total > MAX_GRAPH {
-        return Err(storage("v2 combined record values exceed 256 MiB"));
+    if *total > declared {
+        return Err(inconsistent());
     }
     Ok(())
 }
 
-pub(super) fn load(tx: &ReadTransaction) -> Result<Graph> {
+pub(super) fn read_stamp(tx: &ReadTransaction, options: StoreOptions) -> Result<[u64; 6]> {
     let table = tx.open_table(META).map_err(storage)?;
-    let stamp = decode(
+    decode(
         table
             .get(KEY)
             .map_err(storage)?
             .ok_or_else(inconsistent)?
             .value(),
-    )?;
-    let mut total = 0;
-    let mut tables = BTreeMap::new();
+        options,
+    )
+}
+
+pub(super) fn read_catalog(
+    tx: &ReadTransaction,
+    total: &mut u64,
+    declared: u64,
+) -> Result<BTreeMap<String, Schema>> {
     let catalog = tx.open_table(CATALOG).map_err(storage)?;
+    let mut tables = BTreeMap::new();
     for row in catalog.iter().map_err(storage)? {
         let (key, val) = row.map_err(storage)?;
-        account(&mut total, val.value().len())?;
+        account(total, val.value().len(), declared)?;
         if key.value().len() > val.value().len() {
             return Err(inconsistent());
         }
-        tables.insert(
-            key.value().to_owned(),
-            serde_json::from_slice(val.value()).map_err(storage)?,
-        );
+        let schema: Schema = serde_json::from_slice(val.value()).map_err(storage)?;
+        if key.value() != schema.name {
+            return Err(inconsistent());
+        }
+        tables.insert(schema.name.clone(), schema);
     }
-    let mut entities = |def: TableDefinition<'static, u64, &'static [u8]>| -> Result<Records> {
-        let table = tx.open_table(def).map_err(storage)?;
+    Ok(tables)
+}
+
+pub(super) fn load(tx: &ReadTransaction, options: StoreOptions) -> Result<Graph> {
+    let stamp = read_stamp(tx, options)?;
+    // Reject count mismatches before decoding entities. Do not use
+    // untrusted metadata to size a heap allocation.
+    let nodes = tx.open_table(NODES).map_err(storage)?;
+    let edges = tx.open_table(EDGES).map_err(storage)?;
+    let mut total = 0;
+    let tables = read_catalog(tx, &mut total, stamp[5])?;
+    if tables.len() as u64 != stamp[2]
+        || nodes.len().map_err(storage)? != stamp[3]
+        || edges.len().map_err(storage)? != stamp[4]
+    {
+        return Err(inconsistent());
+    }
+    let mut entities = |table: ReadOnlyTable<u64, &'static [u8]>| -> Result<Records> {
         Records::try_from_ordered(table.iter().map_err(storage)?.map(|row| {
             let (key, val) = row.map_err(storage)?;
-            account(&mut total, val.value().len())?;
+            account(&mut total, val.value().len(), stamp[5])?;
             Ok((
                 key.value(),
                 serde_json::from_slice(val.value()).map_err(storage)?,
             ))
         }))
     };
-    let graph = Graph::from_records(
-        stamp[0],
-        stamp[1],
-        tables,
-        entities(NODES)?,
-        entities(EDGES)?,
-    )
-    .map_err(storage)?;
-    if stamp != signature(&graph, total) {
+    let nodes = entities(nodes)?;
+    let edges = entities(edges)?;
+    if total != stamp[5] {
         return Err(inconsistent());
     }
-    Ok(graph)
+    Graph::from_records(stamp[0], stamp[1], tables, nodes, edges).map_err(storage)
 }
 
 // Merge sorted streams without collecting a changed-key set. A record present
@@ -129,52 +152,71 @@ fn changes<'a, K: Ord + 'a, V: 'a>(
     Ok(())
 }
 
-#[derive(Default)]
+// Reuse one serialization buffer. Enforce limits while JSON is emitted,
+// including escaped strings, rather than after allocating an oversized Vec.
+// All inserted/replaced values coexist in the final graph. The final total
+// also includes unchanged records and is checked before updating metadata.
 struct Delta {
+    options: StoreOptions,
     stats: CommitStats,
     removed: u64,
+    buf: Vec<u8>,
 }
 
-impl Delta {
-    fn change(&mut self, existed: bool, old_len: Option<usize>, new_len: usize) -> Result<()> {
-        if existed != old_len.is_some() {
-            return Err(inconsistent());
+impl io::Write for Delta {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_RECORD - self.buf.len() {
+            return Err(io::Error::other("v2 record exceeds 8 MiB"));
         }
-        self.removed += old_len.unwrap_or_default() as u64;
-        self.stats.changed_records += 1;
-        self.stats.encoded_bytes = self
-            .stats
-            .encoded_bytes
-            .checked_add(new_len)
-            .ok_or_else(inconsistent)?;
-        if self.stats.encoded_bytes as u64 > MAX_GRAPH {
-            return Err(storage("v2 combined record values exceed 256 MiB"));
-        }
+        let written = self.stats.encoded_bytes as u64 + (self.buf.len() + bytes.len()) as u64;
+        self.options
+            .check(written)
+            .map_err(|e| io::Error::other(e.message))?;
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
-fn check_size(bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_RECORD {
-        return Err(storage("v2 record exceeds 8 MiB"));
+impl Delta {
+    fn change(&mut self, existed: bool, old_len: Option<usize>) -> Result<()> {
+        if existed != old_len.is_some() {
+            return Err(inconsistent());
+        }
+        self.removed = self
+            .removed
+            .checked_add(old_len.unwrap_or_default() as u64)
+            .ok_or_else(inconsistent)?;
+        self.stats.changed_records += 1;
+        self.stats.encoded_bytes += self.buf.len();
+        self.buf.clear();
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn stage(
     db: &Database,
     before: Option<&Graph>,
     after: &Graph,
+    options: StoreOptions,
 ) -> Result<(WriteTransaction, CommitStats)> {
     let mut tx = db.begin_write().map_err(storage)?;
     tx.set_durability(Durability::Immediate).map_err(storage)?;
-    let mut delta = Delta::default();
+    let mut delta = Delta {
+        options,
+        stats: CommitStats::default(),
+        removed: 0,
+        buf: Vec::new(),
+    };
     {
         let mut meta = tx.open_table(META).map_err(storage)?;
         let existing = meta
             .get(KEY)
             .map_err(storage)?
-            .map(|v| decode(v.value()))
+            .map(|v| decode(v.value(), options))
             .transpose()?;
         let base = match (before, existing) {
             (None, None) => 0,
@@ -186,24 +228,21 @@ pub(super) fn stage(
         if after.next_id() < old.next_id() || after.epoch < old.epoch {
             return Err(inconsistent());
         }
-        let mut buf = Vec::new();
         let mut catalog = tx.open_table(CATALOG).map_err(storage)?;
         changes(
             &old.tables,
             &after.tables,
             PartialEq::eq,
             |key, existed, value| {
-                buf.clear();
                 let prev = if let Some(schema) = value {
-                    serde_json::to_writer(&mut buf, schema).map_err(storage)?;
-                    check_size(&buf)?;
+                    serde_json::to_writer(&mut delta, schema).map_err(storage)?;
                     catalog
-                        .insert(key.as_str(), buf.as_slice())
+                        .insert(key.as_str(), delta.buf.as_slice())
                         .map_err(storage)?
                 } else {
                     catalog.remove(key.as_str()).map_err(storage)?
                 };
-                delta.change(existed, prev.map(|v| v.value().len()), buf.len())
+                delta.change(existed, prev.map(|v| v.value().len()))
             },
         )?;
         for (def, left, right) in [
@@ -212,15 +251,13 @@ pub(super) fn stage(
         ] {
             let mut table = tx.open_table(def).map_err(storage)?;
             let mut apply = |key: &u64, existed: bool, value: Option<&Value>| {
-                buf.clear();
                 let prev = if let Some(entity) = value {
-                    serde_json::to_writer(&mut buf, entity).map_err(storage)?;
-                    check_size(&buf)?;
-                    table.insert(*key, buf.as_slice()).map_err(storage)?
+                    serde_json::to_writer(&mut delta, entity).map_err(storage)?;
+                    table.insert(*key, delta.buf.as_slice()).map_err(storage)?
                 } else {
                     table.remove(*key).map_err(storage)?
                 };
-                delta.change(existed, prev.map(|v| v.value().len()), buf.len())
+                delta.change(existed, prev.map(|v| v.value().len()))
             };
             if let Some(ids) = right.touched_since(left) {
                 for id in ids {
@@ -243,9 +280,7 @@ pub(super) fn stage(
         }
         let total = base.checked_sub(delta.removed).ok_or_else(inconsistent)?
             + delta.stats.encoded_bytes as u64;
-        if total > MAX_GRAPH {
-            return Err(storage("v2 combined record values exceed 256 MiB"));
-        }
+        options.check(total)?;
         let record = serde_json::to_vec(&signature(after, total)).map_err(storage)?;
         meta.insert(KEY, record.as_slice()).map_err(storage)?;
     }

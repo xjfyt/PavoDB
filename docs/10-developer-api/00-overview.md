@@ -68,6 +68,12 @@ RETURN n.id, n.name
 
 `Database::open_read_only(path)` 使用文件只读模式，不创建缺失文件，不修复不干净的库。调用 `db.copy_to(new_directory)` 将最近已提交的快照复制到新目录的 `graph.pavo`，关闭重开后核对图内容及身份。返回路径前不切换使用者。目标目录必须不存在，失败时可能留下半成品，请换新路径。v1 文件通过此方式写出 v2 格式。
 
+### 1、显式文件容量
+
+`StoreOptions::new(bytes)` 控制单个句柄允许的 v2 表定义、节点与关系 JSON 总字节。默认 256 MiB，最小 1 字节。64 位平台最大 4 GiB，32 位最大 256 MiB。单条仍限制 8 MiB。`Database::{open_with_options, create_new_with_options, open_existing_with_options, open_read_only_with_options}` 接受路径和选项。`db.options()` 读取配置，`copy_to` 将其用于目标的写入和重开验证。
+
+容量不写入文件，超过默认值的库每次打开均须显式指定足够的额度。v1 按原 64 MiB 只读约定。内存图不受磁盘容量限制。提高容量前应给全部记录、索引、写快照和查询分配预留内存。C ABI v1 当前使用默认容量。
+
 ## 六、批量写入与逻辑计划
 
 - [批量 API 与示例](../../crates/pavodb/src/bulk.rs)接收 `session.bulk_insert(nodes, edges, &budget)`，直接处理迭代器，先写 `BulkNode` 再写 `BulkEdge`。边用 `(表名, 主键值)` 指定两端，保留整数或字符串类型。目标表需要提前声明。重复主键、端点缺失、约束或预算错误回滚整批。`try_bulk_insert` 可接收有失败返回值的行解码器。迭代器工作期间占用单写者，取消点在行之间。大输入按事务规模选择分批策略。

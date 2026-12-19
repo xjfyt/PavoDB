@@ -600,3 +600,5 @@ fn no_op_writes_preserve_the_snapshot_but_not_an_advanced_watermark() -> Result<
     );
     Ok(())
 }
+
+mod capacity;

@@ -36,8 +36,27 @@ fn inspect(path: &Path) -> pavodb_contracts::Result<()> {
 创建直接使用排他创建标志。打开已有文件时，Unix 拒绝跟随末级符号链接，Windows 拒绝末级重解析点。上级目录需由调用者保护。文件类型、锁和后端使用同一文件描述符。锁定后验证 8 字节魔数 `PavoDB\r\n`、小端 u64 版本和有效载荷。空文件、符号链接、未知版本及缺失载荷返回 `storage`。文件格式仍处于实验期。
 
 - v1 保留 16 字节文件头和 redb 表 `pavodb` 的 `graph` 完整 JSON 快照，读取上限 64 MiB。需要恢复的 v1 应先在离线副本上使用原版程序完成恢复和正常关闭。禁止直接修改版本号。写入新格式请在独立目录做逻辑迁移。
-- v2 文件头另含 8 字节 `RECORDS\0` 标记。后续为 redb 5.0.1，缓存 16 MiB。`catalog` 以表名为键，`nodes`、`edges` 以物理 u64 身份为键。每个值单独编码为 JSON，单值上限 8 MiB，三张表的值合计上限 256 MiB。键、元数据、页面开销和工作内存另计。
+- v2 文件头另含 8 字节 `RECORDS\0` 标记。后续为 redb 5.0.1，缓存 16 MiB。`catalog` 以表名为键，`nodes`、`edges` 以物理 u64 身份为键。每个值单独编码为 JSON，单值上限 8 MiB，三张表的值合计默认上限 256 MiB，可在打开时配置。键、元数据、页面开销和工作内存另计。
 - `meta` 表的 `v2` 键按序记录目录代际、历史最大已分配身份、表数、节点数、边数和逻辑值字节数。删除最高身份或先建后删也要保留分配进度。重开时检验记录数和字节数，复核图约束并重建主键与双向邻接索引。
+
+### 1、按文件句柄配置容量
+
+`StoreOptions::new(max_graph_bytes)` 以字节为单位。64 位构建允许从 1 字节到 4 GiB 的整数值，32 位构建的上限为 256 MiB。传入 0 或超过 `StoreOptions::MAX_GRAPH_BYTES` 会返回 `storage` 错误。四个文件入口都提供后缀为 `_with_options` 的对应方法，第二个参数接受已校验的配置。
+
+```rust
+use pavodb_storage::{Store, StoreOptions};
+use std::path::Path;
+
+fn reopen(path: &Path) -> pavodb_contracts::Result<Store> {
+    let policy = StoreOptions::new(512 * 1024 * 1024)?;
+    Store::open_existing_with_options(path, policy)
+}
+```
+
+- 上限随句柄及其克隆生效。用 `store.options().max_graph_bytes()` 读取当前策略。文件不记录该策略，关闭重开须重新提供足够大的值。空库的逻辑值字节数为零。
+- 打开时先检查元数据中的合计大小。加载目录与实体记录时逐条复核实际字节数，累积不得超过已声明值，最终必须相等。元数据、目录与行数不匹配时拒绝打开。放宽容量不会放宽单条记录、格式或一致性校验。
+- 提交时对 JSON 编码后的实际字节数计费，包括转义开销。编码期间限制单条和累计新增或替换的记录值字节数。发布前再核对旧总量扣除删除与替换的原值、加上新值后的总量。超限返回 `storage` 错误，丢弃整个写事务，原快照仍可读，写者释放。限制只约束 v2 逻辑值，v1 仍固定 64 MiB，内存库不受此限制。
+- 默认不启用更大容量。常规 `Store` 会把实体、主键和邻接载入内存，旧快照还可能保留已改动的数据。配置上限不会预留物理内存，也无法保证该尺寸一定可加载。放宽限制前需测量目标设备的内存和磁盘余量，并确保后续使用的所有客户端都能明确传入同等容量。
 
 ## 三、提交与恢复
 
@@ -55,6 +74,6 @@ fn inspect(path: &Path) -> pavodb_contracts::Result<()> {
 
 ## 四、集中验证
 
-在仓库根目录运行 `cargo test --locked -p pavodb-contracts -p pavodb-storage`。用例覆盖显式创建与已有库模式、变更集来源与上限、索引分区共享、写者冲突、旧快照、只读共享锁、版本拒绝、v1 字节保留、v2 重开与增量计数、删除后身份、重建索引后的不可变字段、空写快照复用、浮点负零、超限回滚及模拟发布故障。可单独执行 `cargo test --locked -p pavodb-storage touched_page`。该用例在 600 条各含 2 KiB 文本的记录中只改一行，核对剩余 599 条仍与旧读快照共享实体，并验证整页删除和重开。实际占用需按相同工具链、构建配置、图摘要和批量参数比较基准报告中的 `childrenMaxRssBytes`。
+在仓库根目录运行 `cargo test --locked -p pavodb-contracts -p pavodb-storage`。用例覆盖显式创建与已有库模式、变更集来源与上限、索引分区共享、写者冲突、旧快照、只读共享锁、版本拒绝、v1 字节保留、v2 重开与增量计数、删除后身份、重建索引后的不可变字段、空写快照复用、浮点负零、超限回滚及模拟发布故障。容量专项执行 `cargo test --locked -p pavodb-storage capacity`，覆盖上限校验、字节边界、整图复制、增量回滚、重开、损坏元数据和 v1 隔离。可单独执行 `cargo test --locked -p pavodb-storage touched_page`。该用例在 600 条各含 2 KiB 文本的记录中只改一行，核对剩余 599 条仍与旧读快照共享实体，并验证整页删除和重开。实际占用需按相同工具链、构建配置、图摘要和批量参数比较基准报告中的 `childrenMaxRssBytes`。
 
 另用 [进程故障工具](../../tools/bench/README.md) 测试提交前后终止。

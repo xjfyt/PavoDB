@@ -15,6 +15,58 @@ fn storage(err: impl std::fmt::Display) -> Error {
     Error::new("storage", err.to_string())
 }
 
+/// Per-open policy for the sum of serialized v2 table definitions, nodes and
+/// relationships. Never stored in the file. This is not a memory limit:
+/// all records and their indexes are still loaded at open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreOptions {
+    max_graph_bytes: u64,
+}
+
+impl StoreOptions {
+    pub const DEFAULT_MAX_GRAPH_BYTES: u64 = 256 * 1024 * 1024;
+    /// Opt-in ceiling. Avoid accepting more bytes than the platform can
+    /// represent in CommitStats, even for a full snapshot import.
+    pub const MAX_GRAPH_BYTES: u64 = if usize::BITS >= 64 {
+        4 * 1024 * 1024 * 1024
+    } else {
+        Self::DEFAULT_MAX_GRAPH_BYTES
+    };
+
+    /// Validate a nonzero v2 logical size limit before touching any file.
+    pub fn new(max_graph_bytes: u64) -> Result<Self> {
+        if !(1..=Self::MAX_GRAPH_BYTES).contains(&max_graph_bytes) {
+            return Err(storage(format!(
+                "max_graph_bytes must be between 1 and {}",
+                Self::MAX_GRAPH_BYTES
+            )));
+        }
+        Ok(Self { max_graph_bytes })
+    }
+
+    pub fn max_graph_bytes(self) -> u64 {
+        self.max_graph_bytes
+    }
+
+    fn check(self, size: u64) -> Result<()> {
+        if size > self.max_graph_bytes {
+            return Err(storage(format!(
+                "v2 combined record values exceed max_graph_bytes={}",
+                self.max_graph_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            max_graph_bytes: Self::DEFAULT_MAX_GRAPH_BYTES,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
@@ -23,47 +75,75 @@ struct Inner {
     current: RwLock<Option<Arc<Graph>>>,
     writing: AtomicBool,
     disk: Option<Disk>,
+    options: StoreOptions,
 }
 
 impl Store {
     pub fn memory() -> Self {
-        Self::new(Graph::default(), None)
+        Self::new(Graph::default(), None, StoreOptions::default())
     }
 
     /// 新建 v2 或打开现有本地文件。v1 只读，不自动升级。
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_mode(path, Mode::OpenOrCreate)
+        Self::open_with_options(path, StoreOptions::default())
+    }
+
+    /// Same as [`Self::open`] with an explicit v2 size policy.
+    pub fn open_with_options(path: &Path, options: StoreOptions) -> Result<Self> {
+        Self::open_mode(path, Mode::OpenOrCreate, options)
     }
 
     /// Atomically create an exclusively locked v2 file. Never open an existing path.
     pub fn create_new(path: &Path) -> Result<Self> {
-        Self::open_mode(path, Mode::CreateNew)
+        Self::create_new_with_options(path, StoreOptions::default())
+    }
+
+    /// Same as [`Self::create_new`] with an explicit v2 size policy.
+    pub fn create_new_with_options(path: &Path, options: StoreOptions) -> Result<Self> {
+        Self::open_mode(path, Mode::CreateNew, options)
     }
 
     /// Exclusively lock an existing database. Never create a missing path.
     pub fn open_existing(path: &Path) -> Result<Self> {
-        Self::open_mode(path, Mode::Existing)
+        Self::open_existing_with_options(path, StoreOptions::default())
+    }
+
+    /// Same as [`Self::open_existing`] with an explicit v2 size policy.
+    pub fn open_existing_with_options(path: &Path, options: StoreOptions) -> Result<Self> {
+        Self::open_mode(path, Mode::Existing, options)
     }
 
     /// Open an existing file without creation, recovery, or write access.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        Self::open_mode(path, Mode::ReadOnly)
+        Self::open_read_only_with_options(path, StoreOptions::default())
     }
 
-    fn open_mode(path: &Path, mode: Mode) -> Result<Self> {
-        let (disk, graph) = Disk::open(path, mode)?;
-        Ok(Self::new(graph, Some(disk)))
+    /// Same as [`Self::open_read_only`] with an explicit v2 size policy.
+    pub fn open_read_only_with_options(path: &Path, options: StoreOptions) -> Result<Self> {
+        Self::open_mode(path, Mode::ReadOnly, options)
+    }
+
+    fn open_mode(path: &Path, mode: Mode, options: StoreOptions) -> Result<Self> {
+        let (disk, graph) = Disk::open(path, mode, options)?;
+        Ok(Self::new(graph, Some(disk), options))
+    }
+
+    /// Policy held by this owner and all its clones. The limit applies to
+    /// v2 storage only, not an in-memory graph or the legacy v1 reader.
+    pub fn options(&self) -> StoreOptions {
+        self.0.options
     }
 
     pub fn is_read_only(&self) -> bool {
         self.0.disk.as_ref().is_some_and(Disk::is_read_only)
     }
 
-    fn new(graph: Graph, disk: Option<Disk>) -> Self {
+    fn new(graph: Graph, disk: Option<Disk>, options: StoreOptions) -> Self {
         Self(Arc::new(Inner {
             current: RwLock::new(Some(Arc::new(graph))),
             writing: AtomicBool::new(false),
             disk,
+            options,
         }))
     }
 
@@ -169,7 +249,7 @@ impl WriteTxn {
             return Ok(CommitStats::default());
         }
         if let Some(disk) = &self.lease.0.disk {
-            let (txn, stats) = disk.stage(&baseline, &self.graph)?;
+            let (txn, stats) = disk.stage(&baseline, &self.graph, self.lease.0.options)?;
             Arc::make_mut(&mut self.graph).forget_changes();
             self.publish(|| txn.commit().map_err(storage))?;
             Ok(stats)

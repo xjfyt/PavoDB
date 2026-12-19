@@ -1,5 +1,5 @@
 //! The redb address space starts after the versioned PavoDB header.
-use super::{CommitStats, records, storage};
+use super::{CommitStats, StoreOptions, records, storage};
 use pavodb_contracts::{Graph, Result};
 use redb::{
     BackendError, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, StorageBackend,
@@ -30,7 +30,7 @@ pub(super) enum Disk {
 }
 
 impl Disk {
-    pub(super) fn open(path: &Path, mode: Mode) -> Result<(Self, Graph)> {
+    pub(super) fn open(path: &Path, mode: Mode, options: StoreOptions) -> Result<(Self, Graph)> {
         let (backend, fresh) = Payload::open(path, mode)?;
         let mut builder = Database::builder();
         builder
@@ -55,18 +55,18 @@ impl Disk {
                 graph.rebuild().map_err(storage)?;
                 graph
             } else {
-                records::load(&txn)?
+                records::load(&txn, options)?
             };
             return Ok((Self::ReadOnly { _handle: handle }, graph));
         }
         let db = builder.create_with_backend(backend).map_err(storage)?;
         let graph = if fresh {
             let graph = Graph::default();
-            let (txn, _) = records::stage(&db, None, &graph)?;
+            let (txn, _) = records::stage(&db, None, &graph, options)?;
             txn.commit().map_err(storage)?;
             graph
         } else {
-            records::load(&db.begin_read().map_err(storage)?)?
+            records::load(&db.begin_read().map_err(storage)?, options)?
         };
         Ok((Self::Writable(Box::new(db)), graph))
     }
@@ -79,11 +79,12 @@ impl Disk {
         &self,
         before: &Graph,
         after: &Graph,
+        options: StoreOptions,
     ) -> Result<(WriteTransaction, CommitStats)> {
         let Self::Writable(db) = self else {
             return Err(storage("read-only database"));
         };
-        records::stage(db, Some(before), after)
+        records::stage(db, Some(before), after, options)
     }
 }
 
