@@ -41,6 +41,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pavodb-execution"
+version = "0.0.0"
+dependencies = [
+ "pavodb-contracts",
+ "pavodb-language",
+]
+
+[[package]]
 name = "pavodb-language"
 version = "0.0.0"
 dependencies = [
