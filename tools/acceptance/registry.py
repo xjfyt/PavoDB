@@ -12,7 +12,7 @@ from scenarios import GROUPS
 
 
 MANIFEST = Path(__file__).with_name("core-v1.json")
-PIN = "cffc9d0284bc62299950ed1ca235bfb2243ed2660db0c8857051ffcd02747c33"
+PIN = "7f14524b255109429a932a4c5d970e694f65ec146758298fae3d8da3d00873d7"
 MODULES = ["catalog_cases", "read_cases", "write_cases", "path_cases",
            "recovery_cases", "migration_cases", "host_cases"]
 IDS = [f"{group}{n:02d}" for group, (_, count) in GROUPS.items() for n in range(1, count + 1)]

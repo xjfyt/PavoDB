@@ -67,7 +67,7 @@ class Runner:
                     stdin.write(data)
                     stdin.flush()
                     if sent is not None:
-                        sent.put(time.monotonic())
+                        sent.put(time.perf_counter_ns())
                     self.replies.put(stdout.readline(MAX_LINE + 1))
         except OSError:
             self.replies.put(b"")

@@ -6,7 +6,7 @@ import json
 import sys
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from bench import Failure, Runner
 import commit_crash as crash
@@ -100,6 +100,30 @@ class KillTests(unittest.TestCase):
             db.cleanup()
             self.assertIsNotNone(db.child.poll())
             self.assertFalse(db.worker.is_alive())
+
+    def test_short_delay_with_coarse_deadline_clock(self):
+        db = Mock(deadline=30.0, timeout=5)
+        db.send.side_effect = lambda op, args, sent: sent.put(5_000_000_000)
+        db.replies.get.return_value = b""
+        info = {}
+        with patch.object(crash, "time") as clock:
+            clock.monotonic.return_value = 20.0
+            clock.perf_counter_ns.side_effect = [5_000_250_000, 5_000_950_000, 5_001_050_000]
+            self.assertEqual(crash.interrupt(db, 1, info), "missing")
+            self.assertEqual([c.args[0] for c in clock.sleep.call_args_list], [0.00075, 0.00005])
+        db.kill.assert_called_once_with()
+        self.assertEqual(info["flushToKillRequestMs"], 1.05)
+
+    def test_delay_cannot_overrun_deadline(self):
+        db = Mock(deadline=20.0005, timeout=5)
+        db.send.side_effect = lambda op, args, sent: sent.put(5_000_000_000)
+        with patch.object(crash, "time") as clock:
+            clock.monotonic.return_value = 20.0
+            clock.perf_counter_ns.return_value = 5_000_000_000
+            with self.assertRaisesRegex(Failure, "delay exceeds remaining time"):
+                crash.interrupt(db, 1, {})
+            clock.sleep.assert_not_called()
+        db.kill.assert_not_called()
 
     def test_limits(self):
         for option in (["--nodes", "4097"], ["--rounds", "0"], ["--budget", "0"],

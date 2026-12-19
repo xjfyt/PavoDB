@@ -104,17 +104,22 @@ def interrupt(db, delay_ms, details):
     sent = queue.Queue()
     deadline = min(db.deadline, time.monotonic() + db.timeout)
     db.send("commit", {}, sent)
-    flushed = receive(sent, deadline)
-    due = flushed + delay_ms / 1000
-    if due >= deadline:
-        raise Failure("timeout", "delay exceeds remaining time")
-    remaining = due - time.monotonic()
-    if remaining > 0:
+    # Python 3.11 on Windows can give monotonic() a coarser tick than
+    # the 1 ms fault window. Keep the suite deadline on its own clock.
+    flushed_ns = receive(sent, deadline)
+    due_ns = flushed_ns + delay_ms * 1_000_000
+    while True:
+        now_ns = time.perf_counter_ns()
+        remaining = (due_ns - now_ns) / 1_000_000_000
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise Failure("timeout", "missed kill deadline")
+        if remaining <= 0:
+            break
+        if remaining >= budget:
+            raise Failure("timeout", "delay exceeds remaining time")
         time.sleep(remaining)
-    now = time.monotonic()
-    if now >= deadline:
-        raise Failure("timeout", "missed kill deadline")
-    details["flushToKillRequestMs"] = round((now - flushed) * 1000, 3)
+    details["flushToKillRequestMs"] = round((now_ns - flushed_ns) / 1_000_000, 3)
     db.kill()
     return reply_status(db, receive(db.replies, deadline))
 
