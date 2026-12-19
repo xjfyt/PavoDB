@@ -45,7 +45,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "{}",
             json!({"format":2, "epoch":i.epoch,
             "highWaterMark":i.high_water_mark, "nodes":i.nodes, "edges":i.edges,
-            "logicalBytes":i.logical_bytes, "tables":db.schemas().collect::<Vec<_>>() })
+            "hasIndexes":db.has_indexes(), "logicalBytes":i.logical_bytes, "tables":db.schemas().collect::<Vec<_>>() })
         )?;
     }
     out.flush()?;
