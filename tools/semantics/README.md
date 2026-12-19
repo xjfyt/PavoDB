@@ -13,3 +13,15 @@ python tools/semantics/rdf11.py --checkout "$fixtures/rdf-tests" --cli target/re
 ```
 
 按 RDF 1.1 目录的三个原始 manifest 枚举 70 个 N-Triples、87 个 N-Quads 和 313 个 Turtle 用例。正例必须成功，负例必须在解析阶段被拒绝，带预期图的用例还须验证图同构。语法正例只要求可解析。独立 RDFLib 结果按同构、双方拒绝、额外接受、额外拒绝和图差异分别记录，不能用某个实现的宽松解析替换语料的预期。语言标签忽略大小写，简单字符串与 xsd:string 同义，其他词法形式保留。N-Quads 以独立陈述节点编码四元组，保留图名、默认图与跨位置空白节点身份。
+
+## 二、SHACL Core
+
+固定 [W3C data-shapes](https://github.com/w3c/data-shapes/tree/41980211ea54266a7d882ecd82844e99ba3d8bc4) 干净工作树和 [Apache Jena 5.5.0](https://archive.apache.org/dist/jena/binaries/) 二进制目录。在本地使用 Java 21。使用与上一节相同的 Python 环境。
+
+```bash
+python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli target/release/pavo-knowledge --java "$JAVA_HOME/bin/java" --jena "$JENA_HOME" --report "$reports/shacl.json"
+```
+
+[清单](shacl_core.py)枚举七个 Core 目录的 98 项。固定 47 个约束、路径和目标样本，其他项记录分组与跳过原因。形状和数据文件按 manifest 分开读取。合一文件从形状图中移出预期报告，数据和 Jena 保持原样。逐项比较是否符合、报告条数、焦点、路径及方向、组件、值和严重度，以同构校验空白节点的共享关系。Jena 诊断单独走标准错误，不混入 Turtle。使用 `--candidate-only` 替代 `--jena` 只对照 W3C。
+
+保留三方比较。标准预期和独立参考分别记数，任一不一致严格模式返回非零。已知 `property/uniqueLang-001` 的三条违规在 W3C 预期中没有具体值，Jena 另附三个值。诊断中的 `sameExceptValue` 只用于定位，不能免除差异。该工具不把跳过、报告对照或 RDF 样本合入 200 个核心场景。
