@@ -3,11 +3,11 @@
 > **维护提示** — 当前能力、限制和运行命令变化时更新
 > **最后验证** — 2026-12-20
 
-**PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or an optional HTTP transaction server.
+**PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or a local HTTP or Bolt 5.4 server.
 
-PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **M2 开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
+PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
+[文档中心](docs/README.md) · [K0 至 K8 实施结果](docs/08-progress/09-knowledge-roadmap.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
 
 ## 一、运行一个图
 
@@ -48,6 +48,10 @@ python3 tools/python/graphrag.py --runner target/debug/pavo-runner
 | 应用场景 | 入口 |
 |---|---|
 | 按需查询已关闭的 v2 文件 | [磁盘 Cypher 子集](crates/pavodb/DISK_QUERY.md) · [主键与邻接索引](prototypes/storage/INDEX.md) · `pavo --disk-query database.pavo -c 'MATCH (n) RETURN count(*)'` |
+| 从现有客户端接入本地服务 | [Bolt 5.4 子集与授权](docs/11-hosts/02-bolt.md) · [HTTP 服务](docs/11-hosts/01-http.md) |
+| 追溯知识、更正和撤回 | [独立账本命令](crates/pavodb-knowledge/README.md) · [来源及双时间](docs/04-modules/08-knowledge-journal.md) · [撤权与检索](docs/04-modules/12-knowledge-search.md) |
+| 交换双语词表和核对质量 | [RDF 与 SKOS](docs/04-modules/09-rdf-skos.md) · [形状校验](docs/04-modules/11-validation.md) · [规则证明](docs/04-modules/10-inference.md) |
+| 复验切换与回退 | [200 项核心与 38 项扩展](docs/06-build/03-core-acceptance.md) · [恢复演练](docs/05-maintenance/02-recovery.md) |
 | 保存倒排表与 HNSW 索引 | [Rust 索引接口](docs/04-modules/07-indexed-search.md) · `cargo run --locked --example indexed_search` |
 | 连接 Agent | [只读 MCP 服务](tools/mcp/README.md) · [Skill](skills/pavodb-integrate/SKILL.md) |
 | 在脚本中使用 | [Python 标准库客户端](tools/python/README.md) · [Node.js 24+ TypeScript 客户端](tools/typescript/README.md) |
@@ -68,5 +72,5 @@ fi
 
 - 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值默认总计 256 MiB，64 位进程可显式设置至 4 GiB。常规查询仍需载入全图。按需读取 v2 文件可用 [RecordReader](docs/10-developer-api/00-overview.md)、`pavo --records` 或上表的 `--disk-query` 子集。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
-- [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，独立 HTTP 服务默认只监听回环地址，暂不提供生产部署和集群保证。
+- [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，HTTP 与 Bolt 为两种独立启动模式，均只用于可信本地验证，暂不提供生产部署和集群保证。
 - 版本 `0.0.0` 尚未发行。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。

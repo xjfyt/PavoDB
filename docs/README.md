@@ -14,8 +14,8 @@
 | 建立知识库 | [身份与变更](04-modules/08-knowledge-journal.md) · [RDF 和词表](04-modules/09-rdf-skos.md) · [推理](04-modules/10-inference.md) · [形状检查](04-modules/11-validation.md) · [检索与撤权](04-modules/12-knowledge-search.md) |
 | 接入应用 | [Agent Skill](../skills/pavodb-integrate/SKILL.md) · [MCP](../tools/mcp/README.md) · [TypeScript](../tools/typescript/README.md) · [RDF](../tools/rdf/README.md) · [Python 客户端](../tools/python/README.md) · [图分析与知识应用](04-modules/01-overview.md) |
 | 维护与验证 | [文档规范](00-doc-rules.md) · [变更检查](05-maintenance/01-change-review.md) · [升级、回退与恢复](05-maintenance/02-recovery.md) · [构建](06-build/01-local-checks.md) · [跨系统验证清单](06-build/02-platform-validation.md) · [200 个核心场景](06-build/03-core-acceptance.md) |
-| 阅读研究 | [借鉴台账](07-inspired/00-overview.md) · [知识图谱与本体调研](09-archive/specs/2026-12-19-knowledge-engines-design.md) · [长期迭代提案](09-archive/plans/2026-12-20-knowledge-roadmap.md) · [规格与实施计划](09-archive/00-overview.md) |
-| 查看落地 | [里程碑](08-progress/01-status.md) · [M2 应用接入](08-progress/04-m2-integration.md) · [M2 首轮验证](08-progress/03-m2-results.md) · [M1 实测](08-progress/02-m1-results.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
+| 阅读研究 | [借鉴台账](07-inspired/00-overview.md) · [知识图谱与本体调研](09-archive/specs/2026-12-19-knowledge-engines-design.md) · [K0 至 K8 原始计划](09-archive/plans/2026-12-20-knowledge-roadmap.md) · [规格与实施计划](09-archive/00-overview.md) |
+| 查看落地 | [里程碑](08-progress/01-status.md) · [K0 至 K8 结果](08-progress/09-knowledge-roadmap.md) · [M2 应用接入](08-progress/04-m2-integration.md) · [M2 首轮验证](08-progress/03-m2-results.md) · [M1 实测](08-progress/02-m1-results.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
 
 ## 二、规划与设计的阅读顺序
 

@@ -9,7 +9,7 @@
 
 | 日期 | 状态 | 阅读入口 |
 |---|---|---|
-| 2026-12-20 | DRAFT | [长期迭代提案与验收场景](plans/2026-12-20-knowledge-roadmap.md) |
+| 2026-12-20 | ARCHIVED | [知识图谱与本体验收场景](plans/2026-12-20-knowledge-roadmap.md) · [实施结果](../08-progress/09-knowledge-roadmap.md) |
 | 2026-12-19 | DRAFT | [知识图谱引擎与本体系统调研](specs/2026-12-19-knowledge-engines-design.md) |
 | 2026-12-19 | CURRENT | [实施计划与决策条件](plans/2026-12-19-roadmap.md) |
 | 2026-12-19 | CURRENT | [十个工作包与并行顺序](plans/2026-12-19-agent-work-packages.md) |
