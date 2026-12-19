@@ -136,6 +136,23 @@ class Replay(unittest.TestCase):
 
 
 class Tracking(unittest.TestCase):
+    def test_temporal_types_are_expected_before_replay(self):
+        def expected(feature, i):
+            step = tck.sql("RETURN time('00:00Z') AS t", ["t"], [["00:00Z"], [None]])
+            tck.temporal_expected(dict(feature=feature, scenario=i), step)
+            return step.rows
+        zoned = ([{"_pavoTemporal": "time", "iso": "00:00Z"}], [None])
+        prefix = "features/expressions/temporal/Temporal"
+        self.assertEqual(expected(prefix + "1.feature", 13), zoned)
+        self.assertEqual(expected(prefix + "2.feature", 3), zoned)
+        self.assertEqual(expected("features/clauses/with-orderBy/WithOrderBy1.feature", 16), zoned)
+        self.assertEqual(expected(prefix + "6.feature", 3), (["00:00Z"], [None]))
+        step = tck.sql("RETURN dur, dur.days", ["dur", "dur.days"], [["P1D", 1]])
+        tck.temporal_expected(dict(feature=prefix+"10.feature", scenario=1), step)
+        self.assertEqual(step.rows, ([{"_pavoTemporal": "duration", "iso": "P1D"}, 1],))
+        with self.assertRaisesRegex(ValueError, "value profile"):
+            tck.compare_baseline({"valueProfile": "temporal-1"}, {})
+
     def test_categories_are_disjoint(self):
         for entry, expected in [
             (dict(status="skip", reason="setup"), "not-adapted"),

@@ -33,6 +33,7 @@ python3 tools/conformance/tck.py --checkout "$work/openCypher" --runner target/r
 - `total` 为完整分母，`executed` 为实际尝试数，`counts` 分列通过、失败、跳过。`skipReasons` 只记录每项首先遇到的限制，包括单文件复查时未选择的其他特性。失败项的 `stage` 对应主体查询的引擎阶段，返回表差异、进程退出、超时及协议问题见 `reason` 和可用的 `detail`。引擎拒绝查询也算失败。
 - 格式 2 的 `categories` 按互斥原因分桶。`parse`、`bind`、`execute`、`resource`、`unsupported` 记录引擎拒绝。`wrong-result` 表示主体结果列或行与断言不符。`side-effects`、`protocol`、`exit`、`timeout` 分别记录目录核对、协议或事务状态、进程退出和超时问题。`not-adapted` 为适配器跳过，`pass` 为通过。
 - 使用 `--baseline 旧报告.json` 逐位置核对修订、清单、特性筛选与查询摘要，格式 2 的 `fixtureSha256` 还覆盖参数、列名和期望结果。已尝试场景被跳过或输入断言变化时拒绝比较。报告中的 `baseline.transitions` 记录每类迁移，`baseline.regressions` 列出由通过变为失败的场景。
+- 对启用 `temporal` 的运行器使用 `--temporal-values`。该模式在发出请求前按固定特性及场景编号把直接时态列的期望文本标为相应时态值，要求类型与 ISO 文本同时匹配。显式 `toString`、布尔及 NULL 列不转换。报告记为 `valueProfile=temporal-1`，基线也须用这一选项重放。历史未标类型的 `scalar` 报告不得直接对比。
 
 ## 三、适配范围
 

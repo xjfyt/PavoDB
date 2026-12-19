@@ -162,6 +162,48 @@ def statement(body, args):
     return sql(substitute(query, args), cols, rows, params=params, ordered=ORDER[after[0]])
 
 
+def temporal_expected(entry, step):
+    """Map M23's quoted temporal cells to explicit JSON types before execution."""
+    feature, i = entry["feature"], entry["scenario"]
+    # The pinned revision fixes all scenario identifiers. Only direct temporal
+    # results use these tags. toString, component and comparison rows stay scalar.
+    instant = ("date", "localtime", "time", "localdatetime", "datetime")
+    families = {
+        1: ("date", "localdatetime", "datetime", "date", "localtime", "time",
+            "localdatetime", "datetime", "datetime", "datetime", "datetime", "duration"),
+        2: (*instant, "datetime", "duration"),
+        3: ("date", "localtime", "time", *("localdatetime",) * 4, *("datetime",) * 4),
+        9: ("date", "datetime", "localdatetime", "localtime", "time"),
+        10: ("duration",) * 13,
+    }
+    match = re.fullmatch(r"features/expressions/temporal/Temporal(\d+)\.feature", feature)
+    if match and int(match[1]) in families:
+        number = int(match[1])
+        if number == 1 and i == 13:
+            # This mixed outline supplies its constructor in the input column.
+            kind = step.request["query"].split("(", 1)[0].split()[-1]
+            if kind not in ("time", "datetime"):
+                raise ValueError("unknown temporal example")
+        else:
+            kinds = families[number]
+            if not 1 <= i <= len(kinds):
+                raise ValueError("unexpected temporal scenario")
+            kind = kinds[i-1]
+    elif feature == "features/clauses/with-orderBy/WithOrderBy1.feature" and 11 <= i <= 20:
+        kind = instant[(i-11)//2]
+    else:
+        return
+    for row in step.rows:
+        for index, value in enumerate(row):
+            if match and number == 10 and i == 1 and index > 0:
+                # The remaining three columns hold decomposed integer components.
+                continue
+            if isinstance(value, str):
+                row[index] = {"_pavoTemporal": kind, "iso": value}
+            elif value is not None:
+                raise ValueError("expected temporal string or null")
+
+
 def evaluate(runner, step):
     # A write-shaped query may legitimately have no effect. Confirm the empty
     # catalogue after commit. PavoDB entities cannot exist outside tables.
@@ -217,6 +259,8 @@ def category(entry):
 
 def compare_baseline(report, previous):
     """Compare exact locations. Never trade a prior attempt for an adapter skip."""
+    if previous.get("valueProfile", "scalar") != report.get("valueProfile", "scalar"):
+        raise ValueError("value profile does not match baseline")
     if any(previous.get(key) != report[key]
            for key in ("revision", "corpusSha256", "feature", "total")):
         raise ValueError("report inventory does not match baseline")
@@ -249,7 +293,7 @@ def compare_baseline(report, previous):
                 regressions=regressions)
 
 
-def inspect(corpus, runner, feature):
+def inspect(corpus, runner, feature, temporal=False):
     if feature is not None and feature not in corpus:
         raise ValueError("unknown feature path")
     items = [case for name, source in corpus.items() for case in scenarios(name, source)]
@@ -258,7 +302,7 @@ def inspect(corpus, runner, feature):
         raise ValueError("incomplete M23 inventory")
     report = dict(format=2, utc=datetime.now(timezone.utc).isoformat(), revision=REVISION,
                   corpusSha256=DIGEST, runnerSha256=fingerprint(runner), feature=feature,
-                  total=len(items), cases=[])
+                  valueProfile="temporal-1" if temporal else "scalar", total=len(items), cases=[])
     for entry, skip, body, args in items:
         try:
             if feature is not None and entry["feature"] != feature:
@@ -266,6 +310,8 @@ def inspect(corpus, runner, feature):
             if skip:
                 raise Skip(skip)
             step = statement(body, args)
+            if temporal:
+                temporal_expected(entry, step)
             entry["querySha256"] = hashlib.sha256(step.request["query"].encode()).hexdigest()
             entry["fixtureSha256"] = hashlib.sha256(encoded(asdict(step)).encode()).hexdigest()
             entry.update(evaluate(runner, step))
@@ -290,12 +336,15 @@ def main():
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--feature", help="one exact features/.../*.feature path")
     parser.add_argument("--baseline", type=Path, help="compare against a prior report")
+    parser.add_argument("--temporal-values", action="store_true",
+                        help="require tagged temporal values instead of untyped ISO text")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.report.exists():
             raise ValueError("report already exists")
-        report = inspect(checkout(args.checkout), args.runner.resolve(strict=True), args.feature)
+        report = inspect(checkout(args.checkout), args.runner.resolve(strict=True), args.feature,
+                         args.temporal_values)
         if args.baseline is not None:
             previous = json.loads(args.baseline.read_text(encoding="utf-8"))
             report["baseline"] = compare_baseline(report, previous)
