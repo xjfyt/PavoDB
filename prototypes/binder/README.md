@@ -11,6 +11,8 @@
 
 已知为 NULL 的节点变量在 `MATCH` 中没有候选。`OPTIONAL MATCH` 保留外层行并为本次新增变量填 NULL，包括路径及关系。仍检查表、属性和端点，不将 NULL 或外部映射视为可写实体。未知表在两种匹配中均报绑定错误。见[可选实体回归](../../crates/pavodb/tests/entity_scope.rs)。
 
+相关子查询 `EXISTS { … }`、`COUNT { … }` 只能出现在只读语句的 `WITH`、`RETURN` 投影和 `WHERE` 中。起点必须是外层节点，或显式写出表名和主键等值属性。变长路径必须写明上限。子查询内不能重新绑定外层关系或路径，新增变量只在子查询内可见。字段、参数和标签会在读取前校验。见[只读子查询回归](../../crates/pavodb/tests/read_subquery.rs)。
+
 调用方解析语句后，在执行使用的同一事务视图上调用 `pavodb_binder::bind(&stmt, &graph, &params)`。成功返回 `Ok(())`。执行时须将 `pavodb_binder::plan` 的结果交给执行器。绑定器不扫描实体、不提交事务、也不保存跨快照的计划。预编译语句再次执行时需要用实际参数重新绑定。
 
 - [入口与模式](src/lib.rs) 按子句检查变量、表、属性、方向与端点对。建表复用 `Graph::check_schema`。内省接受 `show_tables`、`table_info`、`show_constraints` 和 `show_connection`。

@@ -20,6 +20,26 @@ SCALARS = [
 ]
 
 
+SUBQUERIES = [
+    ("exists-edge", "MATCH (a:PavoProbe) WHERE EXISTS { MATCH (a)-[:PAVO_LINK]->(b) "
+                    "WHERE b.id=2 } RETURN a.id AS k", [[1]]),
+    ("anti-join", "MATCH (a:PavoProbe) WHERE NOT EXISTS { (a)-[:PAVO_LINK]->() } "
+                  "RETURN a.id AS k", [[3], [4]]),
+    ("count-parallel", "MATCH (a:PavoProbe) RETURN COUNT { MATCH (a)-[:PAVO_LINK]->() } "
+                       "AS k", [[2], [1], [0], [0]]),
+    ("count-path", "RETURN COUNT { MATCH p=(:PavoProbe {id:1})-[:PAVO_LINK*1..2]->() "
+                   "WHERE length(p)=2 } AS k", [[2]]),
+    ("exists-key", "RETURN EXISTS { MATCH (:PavoProbe {id:9}) } AS k", [[False]]),
+    ("exists-projection", "MATCH (a:PavoProbe) WITH a, EXISTS { (a)-[:PAVO_LINK]->() } AS ok "
+                          "WHERE ok RETURN a.id AS k", [[1], [2]]),
+    ("exists-optional", "MATCH (a:PavoProbe) OPTIONAL MATCH (a)-[:PAVO_LINK]->(b) "
+                        "WHERE EXISTS { (b)-[:PAVO_LINK]->() } RETURN b.id AS k",
+                        [[2], [2], [None], [None], [None]]),
+    ("count-aggregate", "MATCH (a:PavoProbe) RETURN sum(COUNT { (a)-[:PAVO_LINK]->() }) AS k",
+                        [[3]]),
+]
+
+
 PATHS = [
     ("null-start", "WITH null AS a OPTIONAL MATCH p=(a)-[r]->() "
                    "RETURN [nodes(p),relationships(p),length(p)] AS k", [[[None, None, None]]]),

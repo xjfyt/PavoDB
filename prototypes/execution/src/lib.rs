@@ -104,13 +104,26 @@ impl Context<'_> {
                 } => self.select(access.graph(), rows, *optional, patterns, filter.as_ref())?,
                 Clause::Unwind { expr, var } => self.unwind(rows, expr, var)?,
                 Clause::With(proj) => {
-                    let Output { columns, rows } =
-                        expr::project(proj, rows, self.params, self.budget)?;
+                    let Output { columns, rows } = expr::project_on(
+                        proj,
+                        rows,
+                        self.params,
+                        self.budget,
+                        Some(access.graph()),
+                    )?;
                     rows.into_iter()
                         .map(|row| columns.iter().cloned().zip(row).collect())
                         .collect()
                 }
-                Clause::Return(proj) => return expr::project(proj, rows, self.params, self.budget),
+                Clause::Return(proj) => {
+                    return expr::project_on(
+                        proj,
+                        rows,
+                        self.params,
+                        self.budget,
+                        Some(access.graph()),
+                    );
+                }
                 Clause::Create(patterns) => {
                     for row in &mut rows {
                         for pattern in patterns {

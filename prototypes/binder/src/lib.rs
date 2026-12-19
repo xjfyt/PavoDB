@@ -10,9 +10,11 @@ use pavodb_contracts::*;
 
 type Scope = BTreeMap<String, Kind>;
 
+#[derive(Clone, Copy)]
 struct Binder<'a> {
     graph: &'a Graph,
     params: &'a Params,
+    subqueries: bool,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -52,7 +54,11 @@ pub fn plan<'a>(
     use std::borrow::Cow;
     #[cfg(feature = "temporal")]
     params.values().try_for_each(|v| external(v, 0))?;
-    let binder = Binder { graph, params };
+    let binder = Binder {
+        graph,
+        params,
+        subqueries: false,
+    };
     let mut expanded = Cow::Borrowed(stmt);
     match stmt {
         Statement::CreateTable {
@@ -131,7 +137,11 @@ pub fn union_plans<'a>(
 ) -> Result<(Vec<std::borrow::Cow<'a, Statement>>, UnionTypes)> {
     #[cfg(feature = "temporal")]
     params.values().try_for_each(|v| external(v, 0))?;
-    let binder = Binder { graph, params };
+    let binder = Binder {
+        graph,
+        params,
+        subqueries: false,
+    };
     let mut types = Vec::new();
     let mut plans = Vec::new();
     let mut references = Vec::new();
@@ -224,6 +234,10 @@ impl Binder<'_> {
         expanded: &mut std::borrow::Cow<Statement>,
     ) -> Result<Scope> {
         let mut scope = Scope::new();
+        let read = Self {
+            subqueries: !expanded.is_write(),
+            ..*self
+        };
         let mut reference_bytes = 8 * 1024 * 1024;
         for (i, clause) in clauses.iter().enumerate() {
             if let Clause::With(p) | Clause::Return(p) = clause
@@ -271,7 +285,7 @@ impl Binder<'_> {
                     for p in patterns {
                         self.pattern(&mut scope, p, false)?;
                     }
-                    self.predicate(&scope, filter.as_ref())?;
+                    read.predicate(&scope, filter.as_ref())?;
                     for var in restore {
                         scope.insert(var.clone(), Kind::Node(None));
                     }
@@ -322,12 +336,12 @@ impl Binder<'_> {
                     list.expect(&Kind::List(None), "UNWIND")?;
                     declare(&mut scope, var, list.element())?;
                 }
-                Clause::With(projection) => scope = self.project(&scope, projection)?,
+                Clause::With(projection) => scope = read.project(&scope, projection)?,
                 Clause::Return(projection) => {
                     if i + 1 != clauses.len() {
                         return Err(invalid("RETURN must be the last clause"));
                     }
-                    return self.project(&scope, projection);
+                    return read.project(&scope, projection);
                 }
             }
         }
@@ -402,16 +416,21 @@ impl Binder<'_> {
             return Err(invalid("empty projection"));
         }
         self.predicate(&output, p.filter.as_ref())?;
+        let scalar = Self {
+            subqueries: false,
+            ..*self
+        };
         if !p.order.is_empty() {
             let mut visible = input.clone();
             visible.extend(output.clone());
             for (expr, _) in &p.order {
-                self.infer(&visible, expr, false)?;
+                scalar.infer(&visible, expr, false)?;
             }
         }
         for expr in p.skip.iter().chain(&p.limit) {
             // Pagination must not depend on an individual row.
-            self.infer(&Scope::new(), expr, false)?
+            scalar
+                .infer(&Scope::new(), expr, false)?
                 .expect(&Kind::Int, "SKIP/LIMIT")?;
         }
         Ok(output)
@@ -423,6 +442,48 @@ impl Binder<'_> {
                 .expect(&Kind::Bool, "WHERE")?;
         }
         Ok(())
+    }
+
+    fn subquery(&self, scope: &Scope, query: &ReadSubquery) -> Result<Kind> {
+        if !self.subqueries {
+            return Err(invalid(
+                "subqueries require a read-only projection or WHERE",
+            ));
+        }
+        let inner = Self {
+            subqueries: false,
+            ..*self
+        };
+        let mut local = scope.clone();
+        inner.pattern(&mut local, &query.pattern, false)?;
+        inner.predicate(&local, query.filter.as_ref())?;
+        // Every invocation must start from a known identity or exact primary
+        // key. A nested evaluation cannot silently multiply a graph scan.
+        let start = &query.pattern.start;
+        let bound = start.var.as_ref().is_some_and(|v| scope.contains_key(v));
+        let keyed = start
+            .label
+            .as_ref()
+            .and_then(|label| self.graph.tables.get(label))
+            .and_then(|schema| schema.primary_key.as_ref())
+            .is_some_and(|pk| start.props.iter().any(|(key, _)| key == pk));
+        if !bound && !keyed {
+            return Err(invalid(
+                "read subquery requires a bound start node or a primary key",
+            ));
+        }
+        if query
+            .pattern
+            .hops
+            .iter()
+            .any(|(rel, _)| rel.range.as_ref().is_some_and(|r| r.max.is_none()))
+        {
+            return Err(invalid("read subquery paths require an upper bound"));
+        }
+        Ok(match query.kind {
+            ReadKind::Exists => Kind::Bool,
+            ReadKind::Count => Kind::Int,
+        })
     }
 
     fn pattern(&self, scope: &mut Scope, p: &Pattern, write: bool) -> Result<()> {

@@ -50,7 +50,13 @@ impl Context<'_> {
             for candidate in group {
                 self.budget.tick(1)?;
                 if let Some(predicate) = filter {
-                    match expr::eval_with_budget(predicate, &candidate, self.params, self.budget)? {
+                    match expr::evaluate(
+                        predicate,
+                        &candidate,
+                        self.params,
+                        self.budget,
+                        Some(graph),
+                    )? {
                         Value::Bool(true) => {}
                         Value::Bool(false) | Value::Null => continue,
                         _ => return Err(Error::new("execute", "WHERE expects a boolean")),

@@ -271,6 +271,33 @@ impl Parser<'_> {
             return Ok(Expr::Unary(op.into(), Box::new(self.binary(9, depth)?)));
         }
         let name = self.ident()?;
+        if self.take("{") {
+            let kind = match name.to_ascii_lowercase().as_str() {
+                "exists" => super::ReadKind::Exists,
+                "count" => super::ReadKind::Count,
+                _ => return Err(self.err("expected EXISTS or COUNT before read pattern")),
+            };
+            if self.in_subquery {
+                return Err(self.err("nested read subqueries are not supported"));
+            }
+            self.in_subquery = true;
+            // Pattern properties and the inner WHERE have their own expression
+            // limits. Preserve the enclosing limit across those calls to expr().
+            let operators = self.operators;
+            if self.raw() != "(" {
+                self.expect("MATCH")?;
+            }
+            let pattern = self.pattern()?;
+            let filter = self.after("WHERE")?;
+            self.expect("}")?;
+            self.operators = operators;
+            self.in_subquery = false;
+            return Ok(Expr::Subquery(Box::new(super::ReadSubquery {
+                kind,
+                pattern,
+                filter,
+            })));
+        }
         if self.take("(") {
             let kind = match name.to_ascii_lowercase().as_str() {
                 "all" => Some(Quantifier::All),

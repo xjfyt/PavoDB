@@ -64,7 +64,7 @@ python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-lo
 
 `--suite lists` 覆盖列表推导、拼接、排序和采样。采样只比较每个值均处于 [0, 1) 区间的断言。`--suite numeric` 验证八进制、十六进制和乘方结合顺序。
 
-`--suite paths` 在三类对照中复用四节点、三关系的合成图，核对 NULL 起终点、平行边、可选匹配及命名路径。每次检查回滚后图为空。
+`--suite paths` 在三类对照中复用四节点、三关系的合成图，核对 NULL 起终点、平行边、可选匹配及命名路径。`--suite subqueries` 用同一图验证相关存在性、取反、计数与有界路径。每次检查回滚后图为空。
 
 两者的 `--suite temporal` 使用[启用时态特性的运行器](../../prototypes/execution/TEMPORAL.md)，投影普通标量验证历法、亚秒、夏令时、时间戳与截断。另运行 `python3 tools/conformance/temporal_replay.py --runner target/release/pavo-runner --report "$work/temporal.json"`。该工具启动两个独立 Rust 进程，先在 Python 端核验导出的类型及完整 ISO 串，再以参数回导给第二个进程，逐值比较类型与精度。覆盖夏令时重叠的两个偏移和纪元前一纳秒。
 

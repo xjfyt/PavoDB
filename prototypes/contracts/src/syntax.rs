@@ -169,6 +169,21 @@ pub enum Expr {
     Case(Box<CaseExpr>),
     Quantified(Box<QuantifierExpr>),
     Comprehension(Box<ComprehensionExpr>),
+    Subquery(Box<ReadSubquery>),
+}
+
+/// A read-only pattern, with no representation for procedures or writes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReadSubquery {
+    pub kind: ReadKind,
+    pub pattern: Pattern,
+    pub filter: Option<Expr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadKind {
+    Exists,
+    Count,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

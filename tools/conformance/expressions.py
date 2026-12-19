@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from cases import op, sql
-from k0_cases import NUMERIC, PATHS, TEMPORAL, list_probes, scalar_probes
+from k0_cases import NUMERIC, PATHS, SUBQUERIES, TEMPORAL, list_probes, scalar_probes
 from cypher import candidate_steps
 from run import BASE, PY, VERSIONS, fingerprint, replay
 
@@ -80,11 +80,13 @@ if __name__ == "__main__":
               "lists": list_probes(),
               "numeric": scalar_probes(NUMERIC),
               "paths": PATHS,
+              "subqueries": SUBQUERIES,
               "temporal": scalar_probes(TEMPORAL)}
     cli.add_argument("--suite", choices=suites, default="functions")
     args = cli.parse_args()
     probes = suites[args.suite]
-    report = check(args.runner.resolve(strict=True), args.reference, probes, graph=args.suite == "paths")
+    report = check(args.runner.resolve(strict=True), args.reference, probes,
+                   graph=args.suite in ("paths", "subqueries"))
     report['suite'] = args.suite
     with args.report.open("x", encoding="utf-8") as out:
         json.dump(report, out, ensure_ascii=False, indent=2, allow_nan=False)

@@ -248,6 +248,7 @@ impl Binder<'_> {
                     .expect(&Kind::Bool, "quantifier predicate")?;
                 Ok(Kind::Bool)
             }
+            Expr::Subquery(query) => self.subquery(scope, query),
             Expr::Comprehension(c) => {
                 let (local, item) = self.iteration_scope(scope, &c.input, &c.var)?;
                 if let Some(filter) = &c.filter {

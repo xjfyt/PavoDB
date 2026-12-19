@@ -94,6 +94,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     operators: usize,
+    in_subquery: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -106,6 +107,7 @@ impl<'a> Parser<'a> {
             tokens: lexer::lex(source)?,
             pos: 0,
             operators: 0,
+            in_subquery: false,
         })
     }
 

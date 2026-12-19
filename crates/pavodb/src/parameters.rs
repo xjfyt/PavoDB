@@ -21,6 +21,17 @@ fn missing(expr: &Expr, params: &Params) -> bool {
         }
         Expr::Unary(_, child) => missing(child, params),
         Expr::Quantified(q) => missing(&q.input, params) || missing(&q.predicate, params),
+        Expr::Subquery(q) => {
+            let absent = |(_, expr): &(String, Expr)| missing(expr, params);
+            q.pattern.start.props.iter().any(absent)
+                || q.pattern
+                    .hops
+                    .iter()
+                    .any(|(r, n)| r.props.iter().chain(&n.props).any(absent))
+                || q.filter
+                    .as_ref()
+                    .is_some_and(|filter| missing(filter, params))
+        }
         Expr::Comprehension(c) => {
             missing(&c.input, params)
                 || c.filter

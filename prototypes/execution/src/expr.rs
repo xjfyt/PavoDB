@@ -246,6 +246,7 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
 }
 mod containers;
 mod scalars;
+mod subquery;
 #[cfg(feature = "temporal")]
 mod temporal;
 
@@ -257,6 +258,16 @@ pub fn eval_with_budget(expr: &Expr, row: &Row, params: &Params, budget: &Budget
     Ok(operand(expr, row, params, budget)?.into_owned())
 }
 
+pub(super) fn evaluate(
+    expr: &Expr,
+    row: &Row,
+    params: &Params,
+    budget: &Budget,
+    graph: Option<&Graph>,
+) -> Result<Value> {
+    Ok(scoped(expr, Scope::Row(row, graph), params, budget)?.into_owned())
+}
+
 // Predicates can inspect a bound list or property directly. In particular,
 // matching a single item in $ids must not clone the entire list per input row.
 pub(crate) fn operand<'a>(
@@ -265,21 +276,21 @@ pub(crate) fn operand<'a>(
     params: &'a Params,
     budget: &Budget,
 ) -> Result<Cow<'a, Value>> {
-    scoped(expr, Scope::Row(row), params, budget)
+    scoped(expr, Scope::Row(row, None), params, budget)
 }
 
 // Quantifiers may nest and shadow one another. Borrow each element and the
 // outer row for the duration of a single predicate, including owned inputs.
 #[derive(Clone, Copy)]
 enum Scope<'a> {
-    Row(&'a Row),
+    Row(&'a Row, Option<&'a Graph>),
     Local(&'a str, &'a Value, &'a Scope<'a>),
 }
 
 impl<'a> Scope<'a> {
     fn get(self, name: &str) -> Option<&'a Value> {
         match self {
-            Self::Row(row) => row.get(name),
+            Self::Row(row, _) => row.get(name),
             Self::Local(key, value, _) if key == name => Some(value),
             Self::Local(_, _, outer) => outer.get(name),
         }
@@ -376,6 +387,7 @@ fn scoped<'a>(
         }
         Expr::Slice(slice) => containers::slice(slice, row, params, budget)?,
         Expr::Quantified(q) => quantified(q, row, params, budget)?,
+        Expr::Subquery(q) => subquery::evaluate(q, row, params, budget)?,
         Expr::Comprehension(c) => containers::comprehension(c, row, params, budget)?,
         Expr::Star => return Err(invalid()),
         Expr::Unary(op, e) => {
@@ -474,7 +486,14 @@ fn aggregate(e: &Expr) -> Option<(String, &Expr)> {
     }
     None
 }
-fn reduce(name: &str, arg: &Expr, rows: &[Row], params: &Params, budget: &Budget) -> Result<Value> {
+fn reduce(
+    name: &str,
+    arg: &Expr,
+    rows: &[Row],
+    params: &Params,
+    budget: &Budget,
+    graph: Option<&Graph>,
+) -> Result<Value> {
     if name == "count" && matches!(arg, Expr::Star) {
         return Ok(json!(rows.len()));
     }
@@ -487,7 +506,7 @@ fn reduce(name: &str, arg: &Expr, rows: &[Row], params: &Params, budget: &Budget
     };
     for r in rows {
         budget.tick(1)?;
-        let v = eval_with_budget(arg, r, params, budget)?;
+        let v = evaluate(arg, r, params, budget, graph)?;
         if v.is_null() {
             continue;
         }
@@ -521,6 +540,16 @@ pub fn project(
     params: &Params,
     budget: &Budget,
 ) -> Result<Output> {
+    project_on(proj, rows, params, budget, None)
+}
+
+pub(super) fn project_on(
+    proj: &Projection,
+    rows: Vec<Row>,
+    params: &Params,
+    budget: &Budget,
+    graph: Option<&Graph>,
+) -> Result<Output> {
     let mut items = Vec::new();
     for (expr, alias) in &proj.items {
         if matches!(expr, Expr::Star) {
@@ -548,22 +577,25 @@ pub fn project(
         let mut vals = Vec::with_capacity(items.len());
         for ((expr, _), reduction) in items.iter().zip(&reductions) {
             let v = if let Some((name, arg)) = reduction {
-                reduce(name, arg, group, params, budget)?
+                reduce(name, arg, group, params, budget, graph)?
             } else if consume_var && let Expr::Var(k) = expr {
                 scope.remove(k).ok_or_else(invalid)?
             } else {
-                eval_with_budget(expr, &scope, params, budget)?
+                evaluate(expr, &scope, params, budget, graph)?
             };
             budget.charge(super::value_cost(&v).saturating_add(32))?;
             vals.push(v);
         }
-        if needs_scope {
+        if let Some(f) = &proj.filter {
+            // WITH WHERE sees only the projected names. An older variable
+            // hidden by WITH must not capture a fresh inner pattern binding.
+            let projected = columns.iter().cloned().zip(vals.iter().cloned()).collect();
+            if boolean(&evaluate(f, &projected, params, budget, graph)?)? != Some(true) {
+                return Ok(());
+            }
+            scope.extend(projected);
+        } else if needs_scope {
             scope.extend(columns.iter().cloned().zip(vals.iter().cloned()));
-        }
-        if let Some(f) = &proj.filter
-            && boolean(&eval_with_budget(f, &scope, params, budget)?)? != Some(true)
-        {
-            return Ok(());
         }
         if proj.distinct {
             // Keep the same serialized key, without cloning nested values.
@@ -598,7 +630,7 @@ pub fn project(
                 budget.tick(1)?;
                 let key = keys
                     .iter()
-                    .map(|e| eval_with_budget(e, &row, params, budget))
+                    .map(|e| evaluate(e, &row, params, budget, graph))
                     .collect::<Result<Vec<_>>>()?;
                 groups
                     .entry(Value::Array(key).to_string())
