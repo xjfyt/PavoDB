@@ -13,7 +13,9 @@ extern "C" {
 #define PAVODB_V1_INTERNAL 2u
 #define PAVODB_V1_MEMORY 0u
 #define PAVODB_V1_READ_ONLY 1u
-#define PAVODB_V1_READ_WRITE 2u
+#define PAVODB_V1_READ_WRITE 2u     /* open or create */
+#define PAVODB_V1_CREATE_NEW 3u     /* never overwrite an existing path */
+#define PAVODB_V1_OPEN_EXISTING 4u  /* never create; legacy v1 stays read-only */
 
 typedef uint64_t pavodb_v1_handle;
 typedef struct pavodb_v1_reply {
@@ -40,8 +42,13 @@ pavodb_v1_reply pavodb_v1_begin(pavodb_v1_handle session, uint32_t read_only);
 pavodb_v1_reply pavodb_v1_commit(pavodb_v1_handle session);
 pavodb_v1_reply pavodb_v1_rollback(pavodb_v1_handle session);
 
-/* Writes require begin(session,0). Errors from query/run in an explicit
- * transaction require rollback. Empty params means {}. Output is a JSON
+/* One Cypher statement per query or prepare, with an optional trailing ';'.
+ * Extra statements fail before any execution. Run sequentially in one explicit
+ * transaction for atomic scripts. A failed prepare does not abort it.
+ * Writes require begin(session,0). Errors from query/run in an explicit
+ * transaction discard private writes and release the writer once the call
+ * has acquired the session. The host must still roll back that session.
+ * Empty params means {}. Output is a JSON
  * object with columns and rows. Plans bind anew for each run. */
 pavodb_v1_reply pavodb_v1_prepare(pavodb_v1_handle session, const char *query, size_t query_len);
 pavodb_v1_reply pavodb_v1_query(pavodb_v1_handle session, const char *query, size_t query_len,

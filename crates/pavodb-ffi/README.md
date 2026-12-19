@@ -13,9 +13,14 @@
 ```bash
 cargo build --locked -p pavodb-ffi
 python3 crates/pavodb-ffi/tests/smoke.py target/debug
+python3 crates/pavodb-ffi/tests/coexist.py target/debug
 ```
 
 C 客户端包含 `pavodb.h` 并链接 `-lpavodb_ffi`。动态绑定使用 C 调用约定，加载后先确认 `pavodb_v1_version() == 1`。下文省略符号前缀 `pavodb_v1_`。
+
+macOS 安装名为 `@rpath/libpavodb_ffi.dylib`。宿主应指定实际分发位置，例如库和可执行文件同目录时使用 `-Wl,-rpath,@loader_path`。直接通过 ctypes 加载时传入库的绝对路径。升级旧二进制时请重新链接曾经写入构建路径的宿主。
+
+[共存检查](tests/coexist.py)使用 `nm` 对照头文件导出清单，将库复制到临时目录并运行 C 客户端。macOS 还检查安装名。安装参考引擎后追加 `--wheels`，分别按两种顺序加载 PavoDB 和一个参考引擎并交错读写。`--triple` 是额外诊断，先检查两个参考引擎能否单独共存。当前 macOS 固定版本在此步出现类型注册冲突。迁移工具应隔离参考进程，不能共享数据文件。详见[兼容边界](../../docs/07-inspired/projects/ladybug.md)。
 
 ## 二、打开数据库与执行
 
@@ -24,13 +29,18 @@ C 客户端包含 `pavodb.h` 并链接 `-lpavodb_ffi`。动态绑定使用 C 调
 | `PAVODB_V1_MEMORY` | `NULL, 0` | 新建独立内存库 |
 | `PAVODB_V1_READ_ONLY` | 已有文件 | 只读打开已关闭且一致的库，不创建或修复 |
 | `PAVODB_V1_READ_WRITE` | 文件路径 | 打开或创建，拒绝未知文件格式 |
+| `PAVODB_V1_CREATE_NEW` | 新文件路径 | 排他创建 v2 文件。路径已存在时返回错误，不覆盖原库 |
+| `PAVODB_V1_OPEN_EXISTING` | 已有文件 | 独占打开已有库。路径缺失时返回错误，不会创建新文件 |
+
+内存库必须显式选择 `PAVODB_V1_MEMORY`。磁盘模式下路径参数按文件名处理，不识别 CLI 的 `:memory:` 别名。旧版 v1 格式始终只读，显式只读访问优先使用 `PAVODB_V1_READ_ONLY`。较早的 v1 动态库只接受模式 0 至 2。使用新模式前请配套部署新版动态库，遇到不支持的模式切勿自动改用打开或创建。
 
 对同一数据库句柄调用 `session(db)` 创建独立会话。每个会话串行执行，重叠调用会返回 `session busy`，并行读取请分配不同会话。
 
 - 输入为 UTF-8 地址和字节数，长度不含 C 结束符。路径上限 64 KiB，语句 1 MiB，参数 4 MiB。只有长度为零时可传空指针。调用者保证输入连续、可读且在调用期间不变。
+- `query` 和 `prepare` 每次只接受一条 Cypher，可带末尾分号。额外语句会使整条输入在执行前返回 `parse` 错误。需要多条原子写入时先 `begin(session, 0)`，逐条调用并检查返回值，全部成功后再 `commit`。
 - `query` 接收语句和 JSON 对象，例如 `RETURN $n AS n` 与 `{"n":42}`。空参数等同 `{}`。重复语句可用 `prepare` 保存语法树，再用 `run` 传入不同参数。计划可跨会话复用，每次按当前快照重新绑定。
 - 事务外可直接读。`begin(session, 1)` 固定只读快照。写操作必须先 `begin(session, 0)`，第二个写事务立即失败。使用 `commit` 提交或 `rollback` 放弃。
-- 显式事务中，`query` 或 `run` 取得会话后失败，包括参数解析或结果编码失败，必须回滚。单独的 `prepare` 失败不会中止事务。
+- 显式事务中，`query` 或 `run` 取得会话后失败，包括参数解析失败或结果编码超过 16 MiB，会立即丢弃私有变更并释放写者。原会话仍须调用 `rollback` 后才能继续执行。单独的 `prepare` 失败不会中止事务。
 - 另一线程可调用 `cancel(session)` 请求协作取消当前执行。它不会中断语法解析、结果复制或提交，也不会预先取消下一个请求。请求已发出不保证执行被打断。
 
 ## 三、返回值与资源释放

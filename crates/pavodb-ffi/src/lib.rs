@@ -202,6 +202,9 @@ fn execute(id: u64, f: impl FnOnce(&mut State, &Connection) -> Result<u64>) -> R
         }
         let result = f(state, conn);
         if result.is_err() && state.session.in_transaction() {
+            // Decode and encode errors happen outside run_with_budget. They
+            // must release the writer even if the host postpones rollback.
+            state.session.mark_rollback_only();
             state.rollback_only = true;
         }
         result
@@ -224,6 +227,8 @@ pub unsafe extern "C" fn pavodb_v1_open(path: *const c_char, path_len: usize, mo
             0 if p.is_empty() => Database::memory(),
             1 if !p.is_empty() => Database::open_read_only(p)?,
             2 if !p.is_empty() => Database::open(p)?,
+            3 if !p.is_empty() => Database::create_new(p)?,
+            4 if !p.is_empty() => Database::open_existing(p)?,
             _ => return Err(invalid("invalid open mode or path")),
         };
         register(Object::Database(db))
@@ -432,6 +437,43 @@ mod tests {
             Ok(0)
         })?;
         assert_eq!(pavodb_v1_release(session), OK);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_parameters_discard_private_writes_and_release_writer() -> Result<()> {
+        let db = register(Object::Database(Database::memory()))?;
+        let first = pavodb_v1_session(db).handle;
+        let second = pavodb_v1_session(db).handle;
+        assert_eq!(pavodb_v1_release(db), OK);
+        assert_eq!(pavodb_v1_begin(first, 0).status, OK);
+        let ddl = "CREATE NODE TABLE V(id INT64 PRIMARY KEY)";
+        let created = execute(first, |state, conn| {
+            let plan = state.session.prepare(ddl)?;
+            run(state, conn, &plan, "")
+        })?;
+        assert_eq!(pavodb_v1_release(created), OK);
+        let e = execute(first, |state, conn| {
+            let plan = state.session.prepare("RETURN 1")?;
+            run(state, conn, &plan, "[]")
+        })
+        .unwrap_err();
+        assert_eq!(e.stage, "ffi");
+        // The first host still owes a rollback. The other session can write
+        // and does not see the first session's table.
+        assert_eq!(pavodb_v1_begin(second, 0).status, OK);
+        let created = execute(second, |state, conn| {
+            let plan = state.session.prepare(ddl)?;
+            run(state, conn, &plan, "")
+        })?;
+        assert_eq!(pavodb_v1_release(created), OK);
+        assert_eq!(pavodb_v1_commit(second).status, OK);
+        let rejected = pavodb_v1_commit(first);
+        assert_eq!(rejected.status, ERROR);
+        assert_eq!(pavodb_v1_release(rejected.handle), OK);
+        assert_eq!(pavodb_v1_rollback(first).status, OK);
+        assert_eq!(pavodb_v1_release(first), OK);
+        assert_eq!(pavodb_v1_release(second), OK);
         Ok(())
     }
 

@@ -20,6 +20,8 @@ cargo clippy --locked -p pavodb-ffi -p pavodb-server --no-default-features --all
 cargo doc --locked --workspace --no-deps
 cargo tree --locked -p pavodb -e normal,build
 python3 crates/pavodb-ffi/tests/smoke.py target/debug
+# macOS / Linux，固定版本参考包齐备时可追加 --wheels
+python3 crates/pavodb-ffi/tests/coexist.py target/debug
 python3 crates/pavodb-server/tests/smoke.py target/debug/pavodb-server
 python3 scripts/check-docs.py
 python3 scripts/test_check_docs.py

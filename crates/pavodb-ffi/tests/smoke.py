@@ -67,6 +67,7 @@ def check_python(directory, tmp):
         assert reply.status == 1 and reply.reserved == 0
         body = document(reply.handle)
         assert body["stage"] == stage and body["error"], body
+        return body["error"]
 
     def query(s, text, params=b""):
         encoded = text.encode()
@@ -77,8 +78,9 @@ def check_python(directory, tmp):
     path = tmp / "离线.pavo"
     encoded = os.fsencode(path)
     error(open_db(encoded, len(encoded), 1), "storage")
+    error(open_db(encoded, len(encoded), 4), "storage")
     assert not path.exists()
-    db = ok(open_db(encoded, len(encoded), 2))
+    db = ok(open_db(encoded, len(encoded), 3))
     writer, reader = ok(session(db)), ok(session(db))
     assert copy(db, None, 0) == 0
     error(session(reader), "ffi")
@@ -94,6 +96,18 @@ def check_python(directory, tmp):
     plan = ok(prepare(writer, create, len(create)))
     params = json.dumps({"id": 1, "name": "资料 ' $x"}, ensure_ascii=False).encode()
     read = "MATCH (v:V) RETURN v.name AS name"
+    # A multi-statement prepare must reject the whole input. Unlike a
+    # query error, it must not poison an active transaction.
+    batch = b"CREATE (:V {id:7}); RETURN 8"
+    ok(begin(writer, 0))
+    error(prepare(writer, batch, len(batch)), "parse")
+    ok(commit(writer))
+    ok(begin(writer, 0))
+    document(ok(query(writer, "CREATE (:V {id:6})")))
+    error(query(writer, batch.decode()), "parse")
+    error(commit(writer), "transaction")
+    ok(rollback(writer))
+    assert document(ok(query(reader, "RETURN ';' AS s; // trailing ;")))["rows"] == [[";"]]
     ok(begin(reader, 1))
     ok(begin(writer, 0))
     document(ok(run(writer, plan, params, len(params))))
@@ -106,6 +120,22 @@ def check_python(directory, tmp):
     error(query(writer, read, b"[]"), "ffi")
     error(commit(writer), "transaction")
     ok(rollback(writer))
+    # A successful mutation producing >16 MiB of JSON must not commit.
+    # Keep the input and working set within the independent query limits.
+    ok(begin(writer, 0))
+    huge = json.dumps({"s": "a" * 1_000_000}).encode()
+    projection = ",".join(f"$s AS c{i}" for i in range(17))
+    message = error(query(writer, "MATCH (n:V) SET n.name='oversize' RETURN " + projection,
+                          huge), "budget")
+    assert "16 MiB" in message
+    # The first session is still rollback-only, but its private update and
+    # the writer lease must both be gone before the host sends rollback.
+    ok(begin(reader, 0))
+    assert document(ok(query(reader, read)))["rows"] == [["资料 ' $x"]]
+    ok(commit(reader))
+    error(commit(writer), "transaction")
+    ok(rollback(writer))
+    assert document(ok(query(reader, read)))["rows"] == [["资料 ' $x"]]
     ok(cancel(writer))  # an idle cancellation cannot affect the next request
     ok(begin(writer, 0))
     error(run(writer, plan, params, len(params)), "constraint")
@@ -115,6 +145,15 @@ def check_python(directory, tmp):
     document(ok(query(writer, "MATCH (n:V) SET n.name='also discarded'")))
     drop(writer)
     drop(reader)
+    before = path.read_bytes()
+    error(open_db(encoded, len(encoded), 3), "storage")
+    assert path.read_bytes() == before
+    drop(ok(open_db(encoded, len(encoded), 2)))  # original open-or-create mode
+    db = ok(open_db(encoded, len(encoded), 4))
+    reader = ok(session(db))
+    assert document(ok(query(reader, read)))["rows"] == [["资料 ' $x"]]
+    drop(reader)
+    drop(db)
     before = path.read_bytes()
     db = ok(open_db(encoded, len(encoded), 1))
     reader = ok(session(db))
