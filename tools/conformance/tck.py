@@ -148,10 +148,10 @@ class Container:
         return match[0]
 
     def parse(self, token, depth):
-        if depth > 64:
-            raise Skip("container-depth")
         if token not in ("[", "{"):
             return scalar(token)
+        if depth >= 64:
+            raise Skip("container-depth")
         mapping = token == "{"
         result = {} if mapping else []
         end = "}" if mapping else "]"

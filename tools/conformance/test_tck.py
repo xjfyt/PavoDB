@@ -91,6 +91,10 @@ class Parser(unittest.TestCase):
                          {"a1": ["[", "]", ":", "a b"], "b": -200.0})
 
     def test_nonliteral_and_ambiguous_container_cells_stay_unadapted(self):
+        for scalar in ["", "1"]:
+            tck.Container.read("[" * 64 + scalar + "]" * 64)
+            with self.assertRaisesRegex(tck.Skip, "container-depth"):
+                tck.Container.read("[" * 65 + scalar + "]" * 65)
         for text in ["[1,]", "[1,,2]", "[1 2]", "[a.b]", "[1+2]", "[NaN]", "[1e400]",
                      "[1]x", "[01]", "[1}", "{a:null,a:true}", "{'k':1}", "{k 1}",
                      "{k:}", "{k:1,}", "{1:2}", "{k:'bad\\n'}", "[" * 66 + "]" * 66]:
