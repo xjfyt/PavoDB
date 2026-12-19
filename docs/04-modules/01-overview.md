@@ -41,4 +41,5 @@
 | 命名图、双语词表与投影损失 | [RDF 与 SKOS](09-rdf-skos.md) |
 | 多条独立证明和撤回重算 | [可见证据推理](10-inference.md) |
 | 独立形状与数据图对照 | [SHACL 子集](11-validation.md) · [外部验收](../../tools/semantics/README.md) |
+| 变更消费和过期索引拒绝 | [可见范围与检索](12-knowledge-search.md) |
 | 固定表的重复检索 | [全文与向量索引](07-indexed-search.md) |

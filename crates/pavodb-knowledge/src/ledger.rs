@@ -386,9 +386,12 @@ impl Knowledge {
                 Some((batch, revision, revision.body.as_ref()?))
             })
     }
-    pub fn evidence(&self, view: &View, budget: &Budget) -> Result<Vec<Evidence>> {
+    pub(crate) fn check_view(&self, view: &View, budget: &Budget) -> Result<()> {
         name(&view.principal)?;
-        budget.tick(self.state.history.len())?;
+        budget.tick(self.state.history.len())
+    }
+    pub fn evidence(&self, view: &View, budget: &Budget) -> Result<Vec<Evidence>> {
+        self.check_view(view, budget)?;
         let mut rows = Vec::new();
         for (batch, rev, doc) in self.visible(view) {
             for a in &doc.assertions {

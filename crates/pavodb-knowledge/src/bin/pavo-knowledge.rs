@@ -65,6 +65,31 @@ enum Request {
         path: PathBuf,
         directory: PathBuf,
     },
+    Index {
+        path: PathBuf,
+        view: View,
+        rules: RuleSet,
+        directory: PathBuf,
+    },
+    Search {
+        path: PathBuf,
+        view: View,
+        request: Search,
+        rules: Option<RuleSet>,
+        directory: Option<PathBuf>,
+        required: Option<Checkpoint>,
+    },
+    Communities {
+        path: PathBuf,
+        view: View,
+        rules: RuleSet,
+        required: Option<Checkpoint>,
+    },
+    CatchUp {
+        path: PathBuf,
+        source: PathBuf,
+        limit: usize,
+    },
     Infer {
         path: PathBuf,
         view: View,
@@ -163,6 +188,66 @@ fn execute(req: Request, b: &Budget) -> Result<Value> {
             json!(page)
         }
         Request::Replay { path, change } => json!(write(path)?.replay(&change, b)?),
+        Request::Index {
+            path,
+            view,
+            rules,
+            directory,
+        } => {
+            let k = read(path)?;
+            let idx = k.build_index(&view, &rules, b)?;
+            idx.save_new(&k, &view, &rules, directory, b)?;
+            json!(idx.coverage())
+        }
+        Request::Search {
+            path,
+            view,
+            request,
+            rules,
+            directory,
+            required,
+        } => {
+            let k = read(path)?;
+            if let Some(cursor) = required {
+                k.require_head(&cursor)?;
+            }
+            let rows = match (directory, rules) {
+                (None, None) => k.search_exact(&view, &request, b)?,
+                (Some(path), Some(rules)) => k
+                    .open_index(&view, &rules, path, b)?
+                    .search(&k, &view, &rules, &request, b)?,
+                _ => {
+                    return Err(Error::new(
+                        "request",
+                        "indexed search requires both directory and rules",
+                    ));
+                }
+            };
+            json!({"checkpoint":k.head(),"hits":rows})
+        }
+        Request::Communities {
+            path,
+            view,
+            rules,
+            required,
+        } => {
+            let k = read(path)?;
+            if let Some(cursor) = required {
+                k.require_head(&cursor)?;
+            }
+            let index = k.build_index(&view, &rules, b)?;
+            json!({"coverage":index.coverage(),"communities":index.communities(&k,&view,&rules)?})
+        }
+        Request::CatchUp {
+            path,
+            source,
+            limit,
+        } => {
+            let k = read(source)?;
+            let mut target = write(path)?;
+            let applied = target.catch_up(&k, limit, b)?;
+            json!({"applied":applied,"checkpoint":target.head(),"current":target.head()==k.head()})
+        }
         Request::Infer { path, view, rules } => json!(read(path)?.infer(&view, &rules, b)?),
         Request::Evidence { path, view } => json!(read(path)?.evidence(&view, b)?),
         Request::Vocabulary { path, view, graph } => {

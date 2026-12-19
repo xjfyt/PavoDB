@@ -33,6 +33,10 @@
 | `backup` | `directory` 为备份目录，返回一致副本路径 |
 | `evidence`、`vocabulary` | 指定 `view`。词表另可传单个 `graph` 词项，缺省读默认图 |
 | `infer` | 指定 `view` 和 `rules`，如 `{"version":1,"enabled":["subClass","subProperty","domain","range"]}`。返回带来源的[证明图](../../docs/04-modules/10-inference.md) |
+| `catchUp` | `path` 为已有副本，`source` 为可信源库，`limit` 为本次最多同步的事件数 |
+| `index` | `view`、`rules`、新建的 `directory`。返回[覆盖版本](../../docs/04-modules/12-knowledge-search.md) |
+| `search` | `view` 和 `request`，如 `{"query":"中文","topK":5}`。精确扫描时不传 `directory` 和 `rules`，使用索引时两者都要传。可用 `required` 要求精确匹配源库检查点 |
+| `communities` | `view`、`rules`、可选 `required`，返回覆盖版本和社区成员 |
 | `export` | 先按 `view`、`format` 返回投影报告，接受损失后增加 `acceptProjection:true` 获取文本 |
 
 若在接收答复时中断，先检查游标。用相同批号和内容重试可核实已提交的事件。若查询预算不足，缩短变更页或使用 Rust API 选择预算。

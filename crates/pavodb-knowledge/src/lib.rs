@@ -7,6 +7,7 @@ mod inference;
 mod ledger;
 mod model;
 mod rdf;
+mod retrieval;
 mod skos;
 mod validation;
 pub use inference::{Cause, Conclusion, Inference, Proof, Rule, RuleSet};
@@ -14,6 +15,7 @@ pub use ledger::{Checked, Checkpoint, Commit, Knowledge, Preview, Receipt};
 pub use model::*;
 pub use pavodb::{Budget, Error, Result};
 pub use rdf::{ExportReport, Format, RdfExport};
+pub use retrieval::{Community, Coverage, KnowledgeIndex, Search, SearchHit};
 pub use skos::{Concept, LabelConflict, Vocabulary};
 pub use validation::{
     CheckScope, PropertyPath, Shapes, ValidatedGraph, ValidationReport, Violation,
