@@ -1,0 +1,110 @@
+"""目录、物理标识、标量/组合值及类型拒绝。"""
+
+from scenarios import flow, query as q, reject, rust, step
+
+
+V = q("CREATE NODE TABLE V(id INT64 PRIMARY KEY, name STRING, score INT64, ok BOOLEAN)")
+S = q("CREATE NODE TABLE S(code STRING PRIMARY KEY)")
+E = q("CREATE REL TABLE E(FROM V TO S, FROM V TO V, v DOUBLE)")
+N = q("CREATE NODE TABLE N(id INT64 PRIMARY KEY, a STRING NOT NULL, b INT64, UNIQUE(a,b))")
+INFO = ["property id", "name", "type", "default expression"]
+TABLES = ["id", "name", "type", "comment"]
+EMPTY = q("CALL show_tables() RETURN *", TABLES)
+BIG = 2**63 - 1
+SMALL = -(2**63)
+TEXT = "黑羽 🦚 ' \\ \u0000\n\u2028\u2029"
+OBJ = {"list": [{"n": 4}, None], "truth": False}
+
+CASES = [
+    flow("C01", "重开后表目录的编号、种类及约束标记", S, V, N, E,
+         step("close"), step("open", path="@db", existing=True),
+         q("CALL show_tables() RETURN *", TABLES, [
+             [0, "E", "REL", ""], [1, "N", "NODE", "pavodb:constraints-v1"],
+             [2, "S", "NODE", ""], [3, "V", "NODE", ""],
+         ]), path="@db"),
+    flow("C02", "节点列序、主键位和布尔类型别名", V,
+         q("CALL table_info('V') RETURN *", INFO + ["primary key"], [
+             [0, "id", "INT64", "NULL", True], [1, "name", "STRING", "NULL", False],
+             [2, "score", "INT64", "NULL", False], [3, "ok", "BOOL", "NULL", False],
+         ])),
+    flow("C03", "关系仅列出用户定义的属性", V, S, E,
+         q("CALL table_info('E') RETURN *", INFO, [[0, "v", "DOUBLE", "NULL"]])),
+    flow("C04", "同一关系保留两组端点及声明顺序", V, S, E,
+         q("CALL show_connection('E') RETURN *", ["source table name", "destination table name"],
+           [["V", "S"], ["V", "V"]])),
+    flow("C05", "内省保留复合唯一键的列边界", N,
+         q("CALL show_constraints('N') RETURN *", ["constraint", "fields"],
+           [["PRIMARY KEY", ["id"]], ["NOT NULL", ["a"]], ["UNIQUE", ["a", "b"]]])),
+    flow("C06", "未知表查询有明确的绑定错误", V,
+         reject("CALL table_info('Ghost') RETURN *", "bind", "unknown table")),
+    flow("C07", "缺失关系端点不可占用表名", V,
+         reject("CREATE REL TABLE E(FROM V TO S)", "bind", "unknown node"), S, E),
+    flow("C08", "重复列名不能覆盖已有字段声明",
+         reject("CREATE NODE TABLE A(id INT64 PRIMARY KEY, id STRING)", "bind", "duplicate"), EMPTY),
+    flow("C09", "缺主键的表不会落入目录",
+         reject("CREATE NODE TABLE V(id INT64)", "bind", "missing primary key"), EMPTY),
+    flow("C10", "不支持的持久化类型不能降级成文本",
+         reject("CREATE NODE TABLE A(id INT64 PRIMARY KEY, stamp TIME)", "unsupported", "TIME"), EMPTY),
+    flow("C11", "浮点列不能作为主键",
+         reject("CREATE NODE TABLE A(x DOUBLE PRIMARY KEY)", "bind", "primary key"), EMPTY),
+    flow("C12", "重名建表失败后保留原列类型", S,
+         reject("CREATE NODE TABLE S(code INT64 PRIMARY KEY)", "constraint", "already exists"),
+         q("CALL table_info('S') RETURN *", INFO + ["primary key"],
+           [[0, "code", "STRING", "NULL", True]])),
+    flow("C13", "反引号转义和关键字列名跨建表与查询",
+         q("CREATE NODE TABLE `a``b`(`KEY` STRING PRIMARY KEY, `case` STRING)"),
+         q("CREATE (:`a``b` {`KEY`:'x', `case`:'y'})"),
+         q("MATCH (n:`a``b`) RETURN n.`case` AS v", ["v"], [["y"]])),
+    flow("C14", "字符串主键保留前导零和大小写", S,
+         q("UNWIND ['00','0','A','a'] AS x CREATE (:S {code:x})"),
+         q("MATCH (s:S) RETURN s.code", ["s.code"], [["0"], ["00"], ["a"], ["A"]], ordered=False)),
+    flow("C15", "带符号整数两个端点经参数和磁盘精确往返", V,
+         q("UNWIND $keys AS k CREATE (:V {id:k})", params={"keys": [BIG, SMALL]}),
+         step("close"), step("open", path="@db", existing=True),
+         q("MATCH (n:V) RETURN n.id ORDER BY n.id", ["n.id"], [[SMALL], [BIG]]), path="@db"),
+    flow("C16", "越界整数字面量在解析阶段拒绝",
+         reject("RETURN 9223372036854775808", "parse", "INT64 out of range")),
+    flow("C17", "有符号加法溢出不会回绕或转成浮点",
+         reject("RETURN $x + 1", "execute", "overflow", params={"x": BIG})),
+    flow("C18", "整数写入浮点列后返回浮点值",
+         q("CREATE NODE TABLE A(id INT64 PRIMARY KEY, value DOUBLE)"),
+         q("CREATE (:A {id:1,value:1})"),
+         q("MATCH (n:A) RETURN n.value", ["n.value"], [[1.0]])),
+    flow("C19", "布尔假、显式空值与缺省属性的读取", V,
+         q("CREATE (:V {id:1,ok:false}), (:V {id:2,ok:null}), (:V {id:3})"),
+         q("MATCH (n:V) RETURN n.id,n.ok ORDER BY n.id", ["n.id", "n.ok"],
+           [[1, False], [2, None], [3, None]])),
+    flow("C20", "拒绝把整数属性隐式字符串化", V,
+         reject("CREATE (:V {id:1,name:10})", "bind", "expects String"),
+         q("MATCH (n:V) RETURN count(*) AS n", ["n"], [[0]])),
+    flow("C21", "参数映射与嵌套列表保留空值和布尔类型",
+         q("RETURN $a AS obj, $a.list AS vals, $a.list[0].n AS n",
+           ["obj", "vals", "n"], [[OBJ, OBJ["list"], 4]], params={"a": OBJ})),
+    flow("C22", "映射字面量重复键不会后写覆盖",
+         reject("RETURN {x:1,x:2}", "parse", "duplicate map key")),
+    flow("C23", "节点标识和标签与用户属性隔离", V, q("CREATE (:V {id:99, name:'a'})"),
+         q("MATCH (v:V) RETURN v, labels(v), id(v), keys(v)", ["v", "labels(v)", "id(v)", "keys(v)"],
+           [[{"_id": 1, "_label": "V", "id": 99, "name": "a", "ok": None, "score": None},
+             ["V"], 1, ["id", "name", "ok", "score"]]])),
+    flow("C24", "关系起止标识保留方向且不混入属性", V, S, E,
+         q("CREATE (a:V {id:20}), (b:S {code:'k'}), (a)-[:E {v:2.5}]->(b)"),
+         q("MATCH (a:V)-[e:E]->(b:S) RETURN e,type(e),properties(e)", ["e", "type(e)", "properties(e)"],
+           [[{"_src": 1, "_dst": 2, "_id": 3, "_label": "E", "v": 2.5}, "E", {"v": 2.5}]])),
+    flow("C25", "内部物理标识不能被同名属性遮蔽",
+         reject("CREATE NODE TABLE V(id INT64 PRIMARY KEY, _id INT64)", "bind", "reserved"), EMPTY),
+    flow("C26", "文本参数含引号、换行、空字节及 Unicode 行分隔符", S,
+         q("CREATE (:S {code:$text})", params={"text": TEXT}),
+         q("MATCH (s:S) RETURN s.code", ["s.code"], [[TEXT]])),
+    flow("C27", "默认严格绑定区分缺参与显式空值",
+         reject("RETURN $k IS NULL AS x", "bind", "missing parameter"),
+         q("RETURN $k IS NULL AS x", ["x"], [[True]], params={"k": None})),
+    flow("C28", "缺参置空只对当前连接整个表达式生效",
+         q("RETURN $k IS NULL AS x", ["x"], [[None]]),
+         q("RETURN $k IS NULL AS x", ["x"], [[True]], params={"k": None}),
+         step("close"), step("open", path=":memory:"),
+         reject("RETURN $k IS NULL AS x", "bind", "missing parameter"), missingParametersAsNull=True),
+    rust("C29", "默认配置拒绝空输入上的时态构造器", "pavodb", "temporal",
+         "default_profile_rejects_temporal_constructors_even_on_empty_input"),
+    rust("C30", "开启时态扩展后保留纳秒、偏移量和日历周类型", "pavodb", "temporal",
+         "enabled::iso_calendar_week_ordinal_and_nanoseconds_have_explicit_types", ["temporal"]),
+]
