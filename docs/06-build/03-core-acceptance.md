@@ -47,3 +47,14 @@ python tools/acceptance/run_core.py --group C R --report core-read.json
 ```
 
 清单独立存储输入与预期的联合 SHA-256，编号和标题不参与内容去重。复用测试另锁定断言文件的摘要，文本仅统一 CRLF 与 LF。执行时复核总清单摘要、编号顺序、固定分母、唯一性和来源。需要扩展或替换时，保留旧版清单、预期与实测报告，单列新的版本、变化缘由及独立复核证据。验收器不按候选输出更新预期。不同操作系统、构建或候选摘要的结果分别记录。全部通过只说明本清单的具体覆盖，其他方言、最低系统版本、真实断电和发布放行仍需各自证据。
+
+## 四、Windows 管道编码复验
+
+中文 Windows 上 Python 3.11.13 的默认管道编码为 `cp936` 时，Rust 输出的本地化 UTF-8 错误曾导致 [HTTP 进程验证](../../crates/pavodb-server/tests/smoke.py)在检查拒绝打开缺失库时解码失败。该脚本显式以 UTF-8 读取服务输出。H23、H24、H25 共用此脚本，仅更新其来源摘要及清单摘要，200 个输入、预期和分母保持不变。更新前清单 SHA-256 以 `3a9276f6618e` 开头，更新后以 `322140b8426c` 开头，复验时需核对报告中的完整值。
+
+在未设置 `PYTHONUTF8` 的原生中文控制台中运行以下命令。第一行记录环境，第二行应保留正常关停且显示 `HTTP smoke passed`。全量验收为 Python 子进程指定 UTF-8，仍须单独验证用户直接运行脚本的路径。
+
+```powershell
+python -c "import locale, os, sys; print(locale.getpreferredencoding(False), sys.flags.utf8_mode, os.getenv('PYTHONUTF8'))"
+python crates/pavodb-server/tests/smoke.py target/debug/pavodb-server.exe
+```

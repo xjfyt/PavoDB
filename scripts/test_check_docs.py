@@ -25,8 +25,8 @@ class DocChecks(unittest.TestCase):
 
     def check(self, body, error=None):
         (self.root / "docs/README.md").write_text(self.header + body, encoding="utf-8")
-        run = subprocess.run([sys.executable, str(self.script)], capture_output=True,
-                             text=True, cwd=self.root)
+        run = subprocess.run([sys.executable, "-X", "utf8", str(self.script)], capture_output=True,
+                             encoding="utf-8", cwd=self.root)
         if error:
             self.assertEqual(run.returncode, 1)
             self.assertIn(error, run.stderr)

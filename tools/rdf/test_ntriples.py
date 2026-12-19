@@ -28,8 +28,8 @@ class Conversion(unittest.TestCase):
 
     def cli(self, *args, success=True):
         result = subprocess.run(
-            [sys.executable, HERE / "ntriples.py", "--runner", RUNNER, *args],
-            text=True, capture_output=True, timeout=40)
+            [sys.executable, "-X", "utf8", HERE / "ntriples.py", "--runner", RUNNER, *args],
+            encoding="utf-8", capture_output=True, timeout=40)
         if success:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)

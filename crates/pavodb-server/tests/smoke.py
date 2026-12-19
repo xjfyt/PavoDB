@@ -20,8 +20,10 @@ def listening(args, scheme="http"):
     # process group lets us target only the child with CTRL_BREAK_EVENT.
     windows = sys.platform == "win32"
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0
+    # Rust encodes diagnostics as UTF-8, including localized OS errors. On a
+    # Chinese Windows host the default Python pipe decoder may otherwise be GBK.
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          creationflags=flags, text=True) as child:
+                          creationflags=flags, encoding="utf-8") as child:
         try:
             ready = Queue()
             Thread(target=lambda: ready.put(child.stdout.readline()), daemon=True).start()
@@ -104,7 +106,7 @@ def check(binary, root):
     port = ["--listen", "127.0.0.1:0"]
 
     def refused(args):
-        result = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=5)
         assert result.returncode != 0
         for key in (read, write):
             assert key not in result.stderr + result.stdout

@@ -119,7 +119,7 @@ def external(ids, path, args, timeout, results):
     if not path.is_file():
         return
     try:
-        proc = subprocess.run([PY, str(path), *args], capture_output=True, text=True,
+        proc = subprocess.run([PY, "-X", "utf8", str(path), *args], capture_output=True,
                               timeout=timeout, encoding="utf-8")
         if proc.returncode < 0:
             raise ChildProcessError(f"terminated by signal {-proc.returncode}")
@@ -149,7 +149,7 @@ def storage_check(name):
     command = ["cargo", "test", "--locked", "-p", "pavodb-storage",
                "--lib", exact, "--", "--exact", "--format", "pretty"]
     try:
-        proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8", timeout=180)
     except subprocess.TimeoutExpired:
         return dict(status="timeout", test=exact)
     except OSError as exc:
@@ -163,7 +163,7 @@ def storage_check(name):
 
 def run(args):
     runner = str(args.runner.resolve())
-    reference = [PY, str(BASE / "reference.py"), args.reference] if args.reference else None
+    reference = [PY, "-X", "utf8", str(BASE / "reference.py"), args.reference] if args.reference else None
     selected = set(args.cases or REGISTRY)
     results = {c: dict(status="not-run", reason="external suite needed" if c in selected
                        else "not selected") for c in REGISTRY}
