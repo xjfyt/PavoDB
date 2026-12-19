@@ -138,6 +138,54 @@ fn read_only_open_preserves_file_and_refuses_creation() {
 }
 
 #[test]
+fn ordinary_only_rejects_ledger_without_retaining_connection() {
+    let path = std::env::temp_dir().join(format!(
+        "pavo-guard-{}-{}.pavo",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let input = |requests: Vec<Value>| {
+        requests
+            .iter()
+            .map(|v| format!("{v}\n"))
+            .collect::<String>()
+    };
+    let missing = run(&input(vec![
+        json!({"id":1,"op":"open","path":path,"ordinaryOnly":true}),
+    ]));
+    assert_eq!(missing[0]["stage"], "protocol");
+    assert!(!path.exists());
+    let open = json!({"id":1,"op":"open","path":path,"ordinaryOnly":true,"readOnly":true});
+    drop(Database::open(&path).unwrap());
+    assert_eq!(run(&input(vec![open.clone()]))[0]["ok"], true);
+    Database::open_existing(&path)
+        .unwrap()
+        .session()
+        .execute(
+            "CREATE NODE TABLE PavoKnowledgeCommit(seq INT64 PRIMARY KEY)",
+            Params::new(),
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let out = run(&input(vec![
+        open,
+        json!({"id":2,"op":"execute","query":"CALL pavo.stats() RETURN *"}),
+        json!({"id":3,"op":"execute","query":"MATCH (n) RETURN n"}),
+        json!({"id":4,"op":"open","path":path,"readOnly":true}),
+        json!({"id":5,"op":"execute","query":"CALL show_tables() RETURN *"}),
+    ]));
+    assert_eq!(out[0]["stage"], "forbidden");
+    assert_eq!(out[1]["stage"], "protocol");
+    assert_eq!(out[2]["stage"], "protocol");
+    assert_eq!(out[4]["rows"][0][1], "PavoKnowledgeCommit");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn missing_parameter_policy_is_scoped_to_an_open_session() {
     let replies = run(
         r#"{"id":1,"op":"open","path":":memory:","missingParametersAsNull":true}

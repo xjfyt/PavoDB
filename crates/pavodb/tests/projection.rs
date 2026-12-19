@@ -80,6 +80,32 @@ fn scoped_snapshot_precedes_binding_aggregation_and_traversal() -> Result<()> {
 }
 
 #[test]
+fn ledger_catalog_blocks_projection_even_outside_selected_tables() -> Result<()> {
+    for label in ["PavoKnowledgeMeta", "pAvOkNoWlEdGeCoMmIt"] {
+        let db = model()?;
+        let mut s = db.session();
+        s.require_ordinary_catalog()?;
+        s.execute(
+            &format!("CREATE NODE TABLE {label}(id INT64 PRIMARY KEY)"),
+            Params::new(),
+        )?;
+        assert_eq!(s.require_ordinary_catalog().unwrap_err().stage, "forbidden");
+        for grant in [rules(), BTreeMap::new()] {
+            assert_eq!(
+                s.begin_projected(&grant, &Budget::default())
+                    .unwrap_err()
+                    .stage,
+                "forbidden"
+            );
+            assert!(!s.in_transaction());
+        }
+        // A trusted owner can still inspect the original database offline.
+        assert_eq!(read(&mut s, "MATCH (v:V) RETURN count(*)")?, json!([[4]]));
+    }
+    Ok(())
+}
+
+#[test]
 fn strict_grants_cancellation_and_empty_scope() -> Result<()> {
     let mut s = model()?.session();
     for case in 0..5 {

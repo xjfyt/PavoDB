@@ -2,7 +2,7 @@
 
 > **维护提示** — 改动请求字段、错误阶段、事务语义或预算时同步调整示例和用例
 > **对应代码** — [运行器](src/main.rs) · [语法缓存](src/cache.rs) · [用例](src/tests.rs)
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、启动与输入
 
@@ -30,6 +30,8 @@
 {"id":3,"op":"execute","query":"RETURN $x IS NULL AS absent","params":{"x":null}}
 {"id":4,"op":"close"}
 ```
+
+`open` 的可选布尔值 `ordinaryOnly` 默认关闭，供可信所有者照常离线检查原始文件。浏览器、MCP 等对外只读宿主应同时指定 `ordinaryOnly: true` 和 `readOnly: true`。缺少只读标志会在打开文件前返回 `protocol`。发现任一知识账本专用表将返回 `forbidden` 且不保留连接。此检查不授予普通图的行级权限。详见[投影与目录准入](../../docs/10-developer-api/01-projected-reads.md)。
 
 ## 二、事务和分页
 

@@ -40,6 +40,8 @@ enum Command {
         missing_parameters_as_null: bool,
         #[serde(default)]
         read_only: bool,
+        #[serde(default)]
+        ordinary_only: bool,
     },
     Begin {
         #[serde(default)]
@@ -371,7 +373,11 @@ impl Runner {
                 existing,
                 missing_parameters_as_null,
                 read_only,
+                ordinary_only,
             } if self.connection.is_none() => {
+                if ordinary_only && !read_only {
+                    return Err(protocol("ordinaryOnly requires readOnly"));
+                }
                 let mut conn = Connection::open(
                     path,
                     existing,
@@ -379,6 +385,9 @@ impl Runner {
                     cache_queries.unwrap_or(true),
                     max_graph_bytes,
                 )?;
+                if ordinary_only {
+                    conn.session.require_ordinary_catalog()?;
+                }
                 conn.session
                     .set_missing_parameters_as_null(missing_parameters_as_null)?;
                 self.connection = Some(conn);

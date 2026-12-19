@@ -26,6 +26,27 @@ impl Prepared {
 }
 
 impl Session {
+    /// Validate the current catalog for a host serving ordinary graph data.
+    /// Check before serving reads, and before committing any untrusted write.
+    /// The caller must discard the session on error. Trusted offline file
+    /// owners and the dedicated ledger API do not use this admission check.
+    pub fn require_ordinary_catalog(&mut self) -> Result<()> {
+        let tables = self.execute("CALL show_tables()", Params::new())?;
+        let refused = || Error::new("forbidden", "dedicated or unrecognized catalog");
+        let index = tables
+            .columns
+            .iter()
+            .position(|c| c == "name")
+            .ok_or_else(refused)?;
+        for row in tables.rows {
+            let name = row.get(index).and_then(Value::as_str).ok_or_else(refused)?;
+            if dedicated(name) {
+                return Err(refused());
+            }
+        }
+        Ok(())
+    }
+
     /// Begin a read transaction on a new projection of one committed snapshot.
     /// Only listed tables, selected records and fields, and edges with both
     /// endpoints visible are copied. Internal IDs are local to this projection.
@@ -41,6 +62,14 @@ impl Session {
         }
         budget.check()?;
         let source = self.store.snapshot()?;
+        // Check the very snapshot being projected, including hidden labels.
+        // A separate preflight transaction could race a catalog change.
+        for name in source.tables.keys() {
+            budget.tick(1)?;
+            if dedicated(name) {
+                return Err(invalid());
+            }
+        }
         let mut view = Graph::default();
         // Relationship endpoint validation needs all node schemas first.
         for node in [true, false] {
@@ -124,6 +153,11 @@ impl Session {
         self.txn = Some(Transaction::Read(Arc::new(view)));
         Ok(())
     }
+}
+
+fn dedicated(name: &str) -> bool {
+    name.eq_ignore_ascii_case("PavoKnowledgeMeta")
+        || name.eq_ignore_ascii_case("PavoKnowledgeCommit")
 }
 
 fn invalid() -> Error {
