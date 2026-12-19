@@ -236,6 +236,108 @@ fn refuse_unrelated_write(f: &Fixture) -> Result<()> {
 }
 
 #[test]
+fn resident_audit_rejects_duplicate_or_unrelated_edge_id_at_equal_count() -> Result<()> {
+    for (table, wrong_endpoint) in [(OUT, 2), (IN, 1)] {
+        for wrong_id in [3, 999] {
+            let f = Fixture::new();
+            let store = create(&f)?;
+            let mut writer = store.begin()?;
+            let id = writer.graph().insert_edge_id("R", 1, 1, Props::new())?;
+            writer.commit()?;
+            raw_write(&store, |tx| {
+                let mut index = tx.open_table(table).map_err(storage)?;
+                assert!(index.remove((1, id)).map_err(storage)?.is_some());
+                assert!(
+                    index
+                        .insert((wrong_endpoint, wrong_id), ())
+                        .map_err(storage)?
+                        .is_none()
+                );
+                Ok(())
+            })?;
+            drop(store);
+            refuse_unrelated_write(&f)?;
+            assert!(
+                RecordReader::open(&f.0)?
+                    .verify_indexes(&Budget::default())
+                    .is_err()
+            );
+            rebuild(&f, &Budget::default())?;
+            RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resident_audit_rejects_missing_and_surplus_keys_in_either_direction() -> Result<()> {
+    for (table, endpoint) in [(OUT, 1), (IN, 2)] {
+        for surplus in [true, false] {
+            let f = Fixture::new();
+            let store = create(&f)?;
+            raw_write(&store, |tx| {
+                let mut index = tx.open_table(table).map_err(storage)?;
+                if surplus {
+                    index.insert((endpoint, 999), ()).map_err(storage)?;
+                } else {
+                    index.remove((endpoint, 3)).map_err(storage)?;
+                }
+                Ok(())
+            })?;
+            drop(store);
+            assert!(RecordReader::open(&f.0).is_err());
+            refuse_unrelated_write(&f)?;
+            rebuild(&f, &Budget::default())?;
+            RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resident_adjacency_order_matches_numeric_keys_across_pages_and_holes() -> Result<()> {
+    let f = Fixture::new();
+    let store = create(&f)?;
+    let mut writer = store.begin()?;
+    let graph = writer.graph();
+    for n in 3..=260 {
+        graph.insert_node_id("N", node(n))?;
+    }
+    graph.delete(255, false)?;
+    let mut deleted = vec![];
+    for i in 0..640 {
+        let (from, to) = match i % 37 {
+            0 => (261, 261),
+            1 => (261, 1),
+            2 => (2, 1),
+            _ => (1, 261),
+        };
+        let id = graph.insert_edge_id("R", from, to, Props::new())?;
+        if i % 5 == 0 {
+            deleted.push(id);
+        }
+    }
+    for id in deleted {
+        graph.delete(id, false)?;
+    }
+    for (outgoing, field) in [(true, "_src"), (false, "_dst")] {
+        let mut keys: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|(&id, edge)| (edge[field].as_u64().unwrap(), id))
+            .collect();
+        keys.sort_unstable();
+        assert!(graph.ordered_adjacency_keys(outgoing).eq(keys));
+    }
+    writer.commit()?;
+    drop(store);
+    let mut writer = Store::open_existing(&f.0)?.begin()?;
+    writer.graph().insert_node_id("N", node(999))?;
+    writer.commit()?;
+    RecordReader::open(&f.0)?.verify_indexes(&Budget::default())
+}
+
+#[test]
 fn maintenance_rejects_duplicate_entities_without_publishing_partial_indexes() -> Result<()> {
     let f = Fixture::new();
     let store = create(&f)?;

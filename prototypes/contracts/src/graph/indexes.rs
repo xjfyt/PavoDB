@@ -214,6 +214,24 @@ impl Indexes {
 }
 
 impl Graph {
+    /// For storage's comparison with a previously validated, pinned graph.
+    /// Records are ordered by physical ID and each directed EdgeIds bucket
+    /// is ordered by edge ID, including after a split, deletion or merge.
+    #[doc(hidden)]
+    pub fn ordered_adjacency_keys(&self, outgoing: bool) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let index = if outgoing {
+            &self.indexes.outgoing
+        } else {
+            &self.indexes.incoming
+        };
+        self.nodes.iter().flat_map(move |(&node, _)| {
+            index
+                .get(&node)
+                .into_iter()
+                .flat_map(move |edges| edges.iter().map(move |&edge| (node, edge)))
+        })
+    }
+
     /// Exact node cardinality, using the primary index for a single table.
     pub fn node_count(&self, label: Option<&str>) -> usize {
         match label {

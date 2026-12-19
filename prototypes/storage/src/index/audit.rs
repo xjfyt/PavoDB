@@ -18,9 +18,29 @@ pub(crate) fn verify_snapshot(
     };
     let budget = Budget::new(usize::MAX, usize::MAX);
     let mut audit = Audit::new(&tables, graph, &budget);
-    for (node, records) in [(true, &graph.nodes), (false, &graph.edges)] {
-        for (&id, row) in records.iter() {
-            audit.check(node, id, row)?;
+    for (&id, row) in graph.nodes.iter() {
+        audit.check(true, id, row)?;
+    }
+    // The pinned graph's two adjacency lists were validated against the
+    // authoritative edge records. Compare both ordered streams in full.
+    // redb orders the tuple by numeric endpoint and then numeric edge ID.
+    for (name, outgoing, table) in [
+        ("_src", true, &tables.outgoing),
+        ("_dst", false, &tables.incoming),
+    ] {
+        let mut expected = graph.ordered_adjacency_keys(outgoing);
+        let mut checked = 0;
+        for item in table.iter().map_err(storage)? {
+            let key @ (_, id) = item.map_err(storage)?.0.value();
+            if expected.next() != Some(key) {
+                return Err(storage(format!(
+                    "adjacency index {name} disagrees with edge {id}"
+                )));
+            }
+            checked += 1;
+        }
+        if expected.next().is_some() || checked != graph.edges.len() {
+            return Err(inconsistent());
         }
     }
     audit.finish()
