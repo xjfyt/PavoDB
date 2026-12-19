@@ -1,0 +1,17 @@
+[package]
+name = "pavo-relate"
+description = "M1 black-box differential runner for Relate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pavo-relate"
+path = "src/main.rs"
+
+[dependencies]
+relate = { version = "=1.2.0", default-features = false }
+serde_json = "1"
+relate-parser = "=1.2.0"
