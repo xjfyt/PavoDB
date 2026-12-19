@@ -1,8 +1,15 @@
 [package]
 name = "pavodb"
-description = "PavoDB embedded graph database project (design stage)"
+description = "PavoDB embedded graph database project (M1 prototype)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+pavodb-binder = { path = "../../prototypes/binder" }
+pavodb-contracts = { path = "../../prototypes/contracts" }
+pavodb-execution = { path = "../../prototypes/execution" }
+pavodb-language = { path = "../../prototypes/language" }
+pavodb-storage = { path = "../../prototypes/storage" }

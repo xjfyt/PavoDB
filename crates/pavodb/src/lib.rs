@@ -1,3 +1,232 @@
-//! PavoDB is an embedded graph database project in the design stage.
+//! Embedded PavoDB M1 prototype. The on-disk format is experimental.
 //!
-//! This crate anchors the workspace. It has no public database API yet.
+//! ```
+//! use pavodb::{Database, Params, json};
+//! let db = Database::memory();
+//! let mut session = db.session();
+//! let result = session.execute("RETURN $n AS n", Params::from_iter([("n".into(),json!(42))]))?;
+//! assert_eq!(result.rows, vec![vec![json!(42)]]);
+//! # Ok::<(),pavodb::Error>(())
+//! ```
+#![forbid(unsafe_code)]
+
+pub use pavodb_contracts::{Budget, Error, Output, Params, Result, Value, json};
+use pavodb_contracts::{Expr, Graph, Statement};
+use pavodb_storage::{Store, WriteTxn};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Clone to create sessions sharing a single file owner.
+#[derive(Clone)]
+pub struct Database(Store);
+
+impl Database {
+    pub fn memory() -> Self {
+        Self(Store::memory())
+    }
+    /// Open or create an experimental database. Existing foreign files are refused.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self(Store::open(path.as_ref())?))
+    }
+    pub fn session(&self) -> Session {
+        Session {
+            store: self.0.clone(),
+            txn: None,
+            failed: false,
+        }
+    }
+}
+
+/// Parsed syntax only. Every call binds against its own snapshot and parameters.
+#[derive(Debug, Clone)]
+pub struct Prepared(Statement);
+impl Prepared {
+    pub fn is_write(&self) -> bool {
+        self.0.is_write()
+    }
+}
+enum Transaction {
+    Read(Arc<Graph>),
+    Write(WriteTxn),
+}
+fn transaction(reason: &str) -> Error {
+    Error::new("transaction", reason)
+}
+
+/// A serial execution context. Dropping a session rolls back any outstanding writes.
+pub struct Session {
+    store: Store,
+    txn: Option<Transaction>,
+    failed: bool,
+}
+impl Session {
+    pub fn prepare(&self, query: &str) -> Result<Prepared> {
+        pavodb_language::parse(query).map(Prepared)
+    }
+    pub fn in_transaction(&self) -> bool {
+        self.txn.is_some()
+    }
+    /// A read transaction pins a snapshot. A second writer fails immediately.
+    pub fn begin(&mut self, read_only: bool) -> Result<()> {
+        if self.in_transaction() {
+            return Err(transaction("transaction already active"));
+        }
+        self.txn = Some(if read_only {
+            Transaction::Read(self.store.snapshot()?)
+        } else {
+            Transaction::Write(self.store.begin()?)
+        });
+        Ok(())
+    }
+    pub fn commit(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(transaction("rollback required"));
+        }
+        match self
+            .txn
+            .take()
+            .ok_or_else(|| transaction("no active transaction"))?
+        {
+            Transaction::Read(_) => Ok(()),
+            Transaction::Write(tx) => tx.commit(),
+        }
+    }
+    pub fn rollback(&mut self) -> Result<()> {
+        self.txn
+            .take()
+            .ok_or_else(|| transaction("no active transaction"))?;
+        self.failed = false;
+        Ok(())
+    }
+    pub fn execute(&mut self, query: &str, params: Params) -> Result<Output> {
+        let stmt = self
+            .prepare(query)
+            .inspect_err(|_| self.failed = self.in_transaction())?;
+        self.run(&stmt, params)
+    }
+    pub fn run(&mut self, stmt: &Prepared, params: Params) -> Result<Output> {
+        self.run_with_budget(stmt, params, &Budget::default())
+    }
+    /// Cancellation is cooperative, through a shared Budget. Commit cannot be interrupted.
+    pub fn run_with_budget(
+        &mut self,
+        stmt: &Prepared,
+        params: Params,
+        budget: &Budget,
+    ) -> Result<Output> {
+        if self.failed {
+            return Err(transaction("rollback required"));
+        }
+        let result = self.dispatch(&stmt.0, &params, budget);
+        if result.is_err() && self.in_transaction() {
+            self.failed = true;
+        }
+        result
+    }
+    fn dispatch(&mut self, stmt: &Statement, params: &Params, budget: &Budget) -> Result<Output> {
+        budget.check()?;
+        let read = |graph: &Graph| -> Result<Output> {
+            let plan = pavodb_binder::plan(stmt, graph, params)?;
+            let stmt = plan.as_ref();
+            let output = match stmt {
+                Statement::Call { name, args } => metadata(graph, name, args, params)?,
+                _ => pavodb_execution::read(stmt, graph, params, budget)?,
+            };
+            budget.check()?;
+            Ok(output)
+        };
+        let write = |writer: &mut WriteTxn| -> Result<Output> {
+            let plan = pavodb_binder::plan(stmt, writer.view(), params)?;
+            let stmt = plan.as_ref();
+            let output = match stmt {
+                Statement::CreateTable {
+                    schema,
+                    if_not_exists,
+                } => {
+                    writer
+                        .graph()
+                        .create_table(schema.clone(), *if_not_exists)?;
+                    Output::default()
+                }
+                _ => pavodb_execution::execute(stmt, writer.graph(), params, budget)?,
+            };
+            budget.check()?;
+            Ok(output)
+        };
+        match (&mut self.txn, stmt.is_write()) {
+            (Some(Transaction::Read(_)), true) => Err(transaction("read-only transaction")),
+            (Some(Transaction::Read(snapshot)), false) => read(snapshot),
+            (Some(Transaction::Write(tx)), true) => write(tx),
+            (Some(Transaction::Write(tx)), false) => read(tx.view()),
+            (None, false) => read(self.store.snapshot()?.as_ref()),
+            (None, true) => {
+                let mut tx = self.store.begin()?;
+                let output = write(&mut tx)?;
+                tx.commit()?;
+                Ok(output)
+            }
+        }
+    }
+}
+
+fn metadata(graph: &Graph, name: &str, args: &[Expr], params: &Params) -> Result<Output> {
+    let table = |cols: &[&str], rows| Output {
+        columns: cols.iter().map(|s| s.to_string()).collect(),
+        rows,
+    };
+    if name.eq_ignore_ascii_case("show_tables") {
+        return Ok(table(
+            &["id", "name", "type", "comment"],
+            graph
+                .tables
+                .values()
+                .enumerate()
+                .map(|(i, s)| {
+                    vec![
+                        json!(i),
+                        json!(s.name),
+                        json!(if s.is_node() { "NODE" } else { "REL" }),
+                        json!(""),
+                    ]
+                })
+                .collect(),
+        ));
+    }
+    let arg = pavodb_execution::expr::eval(&args[0], &Params::new(), params)?;
+    let schema = arg
+        .as_str()
+        .and_then(|s| graph.tables.get(s))
+        .ok_or_else(|| Error::new("bind", "unknown table"))?;
+    if name.eq_ignore_ascii_case("show_connection") {
+        return Ok(table(
+            &["source table name", "destination table name"],
+            schema
+                .endpoints
+                .iter()
+                .map(|(a, b)| vec![json!(a), json!(b)])
+                .collect(),
+        ));
+    }
+    let mut columns = vec!["property id", "name", "type", "default expression"];
+    if schema.is_node() {
+        columns.push("primary key")
+    }
+    let rows = schema
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut row = vec![
+                json!(i),
+                json!(f.name),
+                json!(if f.ty == "BOOLEAN" { "BOOL" } else { &f.ty }),
+                json!("NULL"),
+            ];
+            if let Some(pk) = &schema.primary_key {
+                row.push(json!(*pk == f.name))
+            }
+            row
+        })
+        .collect();
+    Ok(table(&columns, rows))
+}
