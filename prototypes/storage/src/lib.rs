@@ -77,6 +77,7 @@ struct Inner {
     // None 表示持久化中断，必须关闭重开以确定最新提交。
     current: RwLock<Option<Arc<Graph>>>,
     writing: AtomicBool,
+    indexes_verified: AtomicBool,
     disk: Option<Disk>,
     options: StoreOptions,
 }
@@ -145,6 +146,7 @@ impl Store {
         Self(Arc::new(Inner {
             current: RwLock::new(Some(Arc::new(graph))),
             writing: AtomicBool::new(false),
+            indexes_verified: AtomicBool::new(false),
             disk,
             options,
         }))
@@ -252,6 +254,15 @@ impl WriteTxn {
             return Ok(CommitStats::default());
         }
         if let Some(disk) = &self.lease.0.disk {
+            // All subsequent commits maintain the verified indexes under
+            // this same exclusive file lock. No extra work for empty commits.
+            let owner = &self.lease.0;
+            if let Disk::Writable(db) = disk
+                && !owner.indexes_verified.load(Ordering::Acquire)
+            {
+                index::verify_snapshot(db, &baseline, owner.options)?;
+                owner.indexes_verified.store(true, Ordering::Release);
+            }
             let (txn, stats) = disk.stage(&baseline, &self.graph, self.lease.0.options)?;
             Arc::make_mut(&mut self.graph).forget_changes();
             self.publish(|| txn.commit().map_err(storage))?;

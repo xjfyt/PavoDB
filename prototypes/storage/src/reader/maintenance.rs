@@ -35,52 +35,11 @@ impl RecordReader {
             .indexes
             .as_ref()
             .ok_or_else(|| storage("v2 indexes unavailable"))?;
-        // Counts were verified on open. One distinct key per authoritative
-        // record, mapping to the exact ID, also excludes extra entries.
-        let mut counts = tables
-            .properties
-            .as_ref()
-            .map(|p| p.counters())
-            .unwrap_or_default();
+        let mut audit = index::Audit::new(tables, &self.catalogue, budget);
         self.walk(budget, |kind, id, row| {
-            match kind {
-                RecordKind::Node => {
-                    let label = row["_label"].as_str().ok_or_else(inconsistent)?;
-                    let pk = self.catalogue.tables[label]
-                        .primary_key
-                        .as_ref()
-                        .ok_or_else(inconsistent)?;
-                    let key = index::primary_key(label, &row[pk], budget)?;
-                    if tables
-                        .primary
-                        .get(key.as_slice())
-                        .map_err(storage)?
-                        .map(|v| v.value())
-                        != Some(id)
-                    {
-                        return Err(storage(format!("primary index disagrees with node {id}")));
-                    }
-                    if let Some(properties) = &tables.properties {
-                        properties.check(&mut counts, row, id, budget)?;
-                    }
-                }
-                RecordKind::Edge => {
-                    for (name, table) in [("_src", &tables.outgoing), ("_dst", &tables.incoming)] {
-                        let endpoint = row[name].as_u64().ok_or_else(inconsistent)?;
-                        if table.get((endpoint, id)).map_err(storage)?.is_none() {
-                            return Err(storage(format!(
-                                "adjacency index {name} disagrees with edge {id}"
-                            )));
-                        }
-                    }
-                }
-            }
-            Ok(())
+            audit.check(kind == RecordKind::Node, id, row)
         })?;
-        if let Some(properties) = &tables.properties {
-            properties.check_counts(&counts)?;
-        }
-        Ok(())
+        audit.finish()
     }
 
     /// Exclusively rebuild derived tables on a closed v2 file. Entity records

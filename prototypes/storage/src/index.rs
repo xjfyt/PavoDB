@@ -7,7 +7,9 @@ use redb::{
     ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
     WriteTransaction,
 };
+mod audit;
 mod property;
+pub(super) use audit::{Audit, verify_snapshot};
 
 const PRIMARY: TableDefinition<&[u8], u64> = TableDefinition::new("ix1_primary");
 const OUT: TableDefinition<(u64, u64), ()> = TableDefinition::new("ix1_out");

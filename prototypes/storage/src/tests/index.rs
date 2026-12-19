@@ -208,6 +208,7 @@ fn same_size_swaps_require_full_verification_and_rebuild_is_atomic() -> Result<(
             Ok(())
         };
         detect()?;
+        refuse_unrelated_write(&f)?;
         // Stop midway, after replacing tables and staging the first key.
         assert_eq!(
             rebuild(&f, &Budget::new(1, 4096)).unwrap_err().stage,
@@ -218,6 +219,18 @@ fn same_size_swaps_require_full_verification_and_rebuild_is_atomic() -> Result<(
         rebuild(&f, &Budget::default())?;
         RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
         assert_eq!(Store::open_read_only(&f.0)?.snapshot()?, before);
+    }
+    Ok(())
+}
+
+fn refuse_unrelated_write(f: &Fixture) -> Result<()> {
+    let owner = Store::open_existing(&f.0)?;
+    let before = owner.snapshot()?;
+    for _ in 0..2 {
+        let mut tx = owner.begin()?;
+        tx.graph().insert_node_id("N", node(999))?;
+        assert_eq!(tx.commit().unwrap_err().stage, "storage");
+        assert_eq!(owner.snapshot()?, before);
     }
     Ok(())
 }

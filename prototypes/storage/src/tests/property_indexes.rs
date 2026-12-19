@@ -244,6 +244,7 @@ fn swapped_postings_and_bad_statistics_are_detected_and_repaired() -> Result<()>
             assert!(keys(&r, "name", json!("x"), 0).is_err());
         }
         drop(r);
+        refuse_unrelated_write(&f)?;
         rebuild(&f, &Budget::default())?;
         RecordReader::open(&f.0)?.verify_indexes(&Budget::default())?;
     }
