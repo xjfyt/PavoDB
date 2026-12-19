@@ -8,10 +8,10 @@
 
 在目标机器的 PavoDB 仓库根目录操作。每台机器使用同一 Git 提交，分开验证本机生成的调试构建和发布构建。先记录系统实际版本、架构和卷类型。使用本地可写卷、普通用户、干净工作区和空闲临时空间，不接入业务数据。自动检查只需本机回环网络，Cargo 首次构建可能需要下载锁定的依赖。
 
-| 待验环境 | 本轮状态 | 特别核对 |
+| 环境 | 本轮状态 | 特别核对 |
 |---|---|---|
-| Windows x64，含 Windows 10 目标 | 待实机验证 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
-| Linux x86_64，含 glibc 2.28 目标 | 待实机验证 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
+| Windows x64 | [Windows 11 已验证](../08-progress/10-platform-evidence.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
+| Linux x86_64 | [Ubuntu 实机、Rocky 8 用户空间已验证](../08-progress/10-platform-evidence.md)，旧内核待测 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
 | Linux arm64 | 待实机验证 | 原生构建、指针宽度与 ABI、同一随机种子的查询结果 |
 | macOS arm64 | 本地证据见[实施台账](../08-progress/01-status.md) | 安装名、运行路径、只读文件及进程退出 |
 | macOS Intel 或 macOS 12 最低目标 | 待实机验证 | 核对实际 CPU、系统版本和完整构建产物 |
@@ -81,11 +81,11 @@ python3 scripts/check_glibc.py --bin-dir target/release --maximum 2.28 --report 
 | `foreign-host` | 用相同源码在两台机器分别新建含 UTF-8、平行边和自环的小图。源端关闭后只交换合成副本，核对文件摘要，再用目标端 `--read-only` 打开，复查主键、属性、方向和边数。记录拒绝或差异，未获兼容承诺的原件禁止写入。 |
 | `power-loss` | [提交中断脚本](../../tools/bench/commit_crash.py)只结束子进程。真实掉电另用可还原的隔离虚拟磁盘，记录写前、提交未确认、提交已确认三个时点。恢复后已确认提交必须存在，未确认提交只允许完整旧图或完整新图，检查双向邻接与后续写入。 |
 
-[独立 Cypher 对照](../../tools/conformance/README.md)的 13 组用例可单独跑。本轮已在 macOS arm64 与 Neo4j Community 5.26.12 对照。换机重跑需要本机独立空库 `pavotest`、官方驱动与 `--neo4j-local`，按该文第四节执行。请保留报告中的两端版本和逐例差异。PavoDB 直接使用本机运行器，未验证 PavoDB 提供 Bolt 服务。
+[独立 Cypher 对照](../../tools/conformance/README.md)的 13 组用例可单独跑。Windows x64 实测见[平台记录](../08-progress/10-platform-evidence.md)，macOS arm64 记录见[磁盘查询与差分](../08-progress/08-disk-cypher.md)。换机重跑需要本机独立空库 `pavotest`、官方驱动与 `--neo4j-local`，按该文第四节执行。请保留报告中的两端版本和逐例差异。这组语言对照使用本机运行器。连接 PavoDB 服务须单独执行 [Bolt 5.4 客户端验证](../11-hosts/02-bolt.md)。
 
 [官方 M23 语料](../../tools/conformance/TCK.md)按实际执行、失败和跳过分开登记。可另跑 [Bolt 驱动探针](../../tools/conformance/BOLT.md)核验参考端。大库脚本现额外核对持久化索引、磁盘与完整查询的计数、主键文本和两条平行边的单跳重数。使用 [v2 交替读写脚本](../../prototypes/storage/INDEX.md)在目标机复查旧写者使索引失效、新写者重建。
 
-此外按需复验[动态库共存](../../crates/pavodb-ffi/README.md)的 `--wheels`，不要用它代替两个上游静态库一起链接的验证。
+合成图三档规模、常驻并发失败与按需点写测量见[负载报告](../08-progress/11-workload-results.md)。此外按需复验[动态库共存](../../crates/pavodb-ffi/README.md)的 `--wheels`，不要用它代替两个上游静态库一起链接的验证。
 
 ## 四、隔离掉电与空间耗尽
 

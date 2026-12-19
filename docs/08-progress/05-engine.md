@@ -49,4 +49,4 @@ macOS arm64、Rust 1.98.1、Python 3.12.13。两版均开启默认特性、使�
 
 - [核心矩阵](../../tools/conformance/README.md)对 Kuzu 0.11.1 和 Ladybug 0.21.2 各执行 40 项，各自严格模式 39 项通过，差异均为 C07 缺参。显式开启 `missingParametersAsNull` 后各 40 项通过。10 个核心场景在两种模式均通过。独立 Relate 对照每侧 22 项通过、10 项差异、1 项不支持、2 项未运行、5 项阻塞，核心 8 项通过。
 - 额外 40 条函数和 UNION 探针中，PavoDB 通过预设断言 40 条，和两版原库共同通过的分别为 29、30 条。另加的 10 条条件表达式中 PavoDB 通过 10 条，和两个原库各共同通过 8 条。`CASE NULL WHEN NULL THEN 1 ELSE 0 END` 在 PavoDB 为 0，两个原库为 1。`2 IN [1,NULL]` 在 PavoDB 为 NULL，两个原库为 false。缺参开关不调整这两项。参考进程对表示 INT128 的零标度 Decimal 做精确整数编码。
-- 文件逻辑值总量仍限 256 MiB，启动时仍载入全图。单写者，多快照读。尚未验证跨平台、长期并发、磁盘满与真实断电。没有原库文件直读兼容、完整 Cypher、Bolt、租户隔离或高可用承诺。下一步见[实施台账](01-status.md)。
+- 本页基线按 256 MiB 逻辑上限运行，启动时载入全图。单写者，多快照读。该轮没有覆盖跨平台、长期并发、磁盘满或真实断电。当前容量和显式磁盘路径见[负载实测](11-workload-results.md)，服务与系统范围见[兼容性记录](10-platform-evidence.md)。

@@ -41,5 +41,5 @@ macOS arm64、Rust 1.98.1、Python 3.12.13，使用默认特性的 Release 构�
 - 工作区 244 项通过。关闭默认特性后 Rust SDK 65 项、C 与 HTTP 6 项通过。格式、Clippy、文档、索引示例与 v2 回读通过。macOS 平台脚本调试构建 16 组、发布构建已有二进制 8 组自动检查通过。包括 Python、C11、ctypes、HTTP、查看器、运行器和进程中断。TypeScript 11 项另行通过。
 - 换机脚本复跑曾在并行 CLI 用例中遇到时间戳相同导致的目录冲突。测试改用独占创建、进程内序号与重名重试，增加并发夹具回归。并行启动进程还曾使 Unix 文件锁持续至后端关闭之后。通过复制文件描述符稳定复现，修复后验证同一后端释放锁且保留其他读者的锁。使用 `--test-threads 16` 重跑 CLI 5 轮、记录读写 50 轮，全部通过。
 - Kuzu 0.11.1 和 Ladybug 0.21.2 的 40 项主矩阵各有 C07 缺参数一项预期差异，开启缺参按 NULL 处理后各 40 项一致。附加表达式和条件样本仍存在差异，见[上次复核的语义范围](06-review.md)。
-- 另有 [13 项独立 Cypher 行为检查](../../tools/conformance/cypher.py)在 PavoDB 上通过。参考端为 `skipped`。本机无可用的独立 Neo4j 测试实例，尚未运行官方 TCK 或验证 Bolt 服务。
-- Windows、Linux、其他 Mac 目标、异机文件交换、磁盘满、限内存和虚拟磁盘掉电仍需独立验收。命令、预期和记录模板见[换机清单](../06-build/02-platform-validation.md)。
+- 另有 [13 项独立 Cypher 行为检查](../../tools/conformance/cypher.py)在 PavoDB 上通过。参考端为 `skipped`。该轮没有使用独立 Neo4j 实例，也没有运行官方 TCK 或验证 Bolt 服务。
+- 其他平台独立验收。Windows、Linux、换机、协议与虚拟磁盘故障见[兼容性记录](10-platform-evidence.md)，限内存场景见[负载实测](11-workload-results.md)。

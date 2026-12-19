@@ -10,7 +10,7 @@
 
 ## 二、集中验证
 
-本机为 macOS arm64，Rust 1.98.1，Python 3.12.13。按[集中检查](../06-build/01-local-checks.md)和模块命令复测。其余平台尚未验证。
+本机为 macOS arm64，Rust 1.98.1，Python 3.12.13。按[集中检查](../06-build/01-local-checks.md)和模块命令复测。本页仅记录此轮 macOS 实测。Windows 与 Linux 的独立结果见[兼容性记录](10-platform-evidence.md)。
 
 | 入口 | 结果 |
 |---|---|

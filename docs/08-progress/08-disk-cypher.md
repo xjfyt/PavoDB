@@ -32,7 +32,7 @@ macOS arm64、Rust 1.98.1、Python 3.12.13，默认特性发布构建。基线 `
 |---|---|
 | Kuzu 0.11.1、Ladybug 0.21.2 | [40 项主矩阵](../../tools/conformance/README.md)两版严格模式各 39 项通过。仅 C07 的缺参处理不同。显式按 NULL 处理后各 40 项通过。额外的[混合类型比较](../../prototypes/execution/README.md)存在差异，不在主矩阵分母内 |
 | Neo4j Community 5.26.12 | 本机隔离空库 `pavotest`，Corretto 21.0.13.1，官方 Python 驱动 6.0.3。两版 PavoDB 运行器对照[自编 13 组行为](../../tools/conformance/cypher.py)，各 13 组同时满足预期。仅候选建表，参考端用默认语言模式。未覆盖全量方言 |
-| Bolt 5.8 参考端 | [官方驱动探针](../../tools/conformance/BOLT.md)验证参数、分页读、回滚、错误恢复、净零提交与书签，5 项通过。仅连接上述 Neo4j。PavoDB 仍无 Bolt 监听和驱动接入能力 |
+| Bolt 5.8 参考端 | [官方驱动探针](../../tools/conformance/BOLT.md)验证参数、分页读、回滚、错误恢复、净零提交与书签，5 项通过。该轮仅连接上述 Neo4j。PavoDB 的 [Bolt 5.4 服务](../11-hosts/02-bolt.md)独立验收 |
 
 ### 2、openCypher M23
 
@@ -51,4 +51,4 @@ macOS arm64、Rust 1.98.1、Python 3.12.13，默认特性发布构建。基线 `
 
 Rust 工作区 271 项、差分工具单测 25 项、基准工具单测 25 项、TypeScript 11 项通过。工作区格式和 Clippy、最小特性 Clippy、Rust 文档、索引示例、C 动态库导出与搬移、原版扩展和 PavoDB 动态库双向加载通过。报告与合成库不入仓。
 
-Windows、Linux、其他 Mac 目标以及限内存、磁盘满和隔离掉电测试保留在[换机交接](../06-build/02-platform-validation.md)。[本体和知识图谱长期提案](../09-archive/plans/2026-12-20-knowledge-roadmap.md)只讨论后续迭代。
+[换机手册](../06-build/02-platform-validation.md)提供独立复验步骤。后续验证分为[知识图谱与本体](09-knowledge-roadmap.md)、[Windows 与 Linux 实测](10-platform-evidence.md)及[受限负载](11-workload-results.md)。

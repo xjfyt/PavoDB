@@ -6,7 +6,7 @@
 
 ## 一、适用范围
 
-[原计划](../09-archive/plans/2026-12-20-knowledge-roadmap.md)的 K0 至 K8 均已实现对应切片并执行验证。版本仍为 `0.0.0`。适合用合成数据或有授权的离线副本验证下表中的场景。保留原系统和原始数据。正式替换、发布渠道、版本承诺及许可另作决定。
+[原计划](../09-archive/plans/2026-12-20-knowledge-roadmap.md)的 K0 至 K8 均已实现对应切片并执行验证。版本仍为 `0.0.0`。适用系统、已知差异及复验结果见 [Windows 与 Linux 记录](10-platform-evidence.md)。数据规模、实测资源和中断恢复见[负载报告](11-workload-results.md)。适合用合成数据或有授权的离线副本验证下表中的场景。保留原系统和原始数据。正式替换、发布渠道、版本承诺及许可另作决定。
 
 | 目标 | 建议 | 边界 |
 |---|---|---|
@@ -35,11 +35,14 @@
 
 **双语术语库**让两份词表使用相同的空白节点名称，又让同一简称指代不同概念。修订首选名并删除一条上位路径后，保留另一条证明和可追溯的旧键。核对按语言检索、图同构以及平行陈述投影损失。
 
+[事件投影](../../crates/pavodb-knowledge/tests/event_projection.rs)在应用层按稳定事件 IRI 配对角色，再从账本补入区间和来源，核对五个时点的平行边。[供应商检索](../../crates/pavodb-knowledge/tests/supplier_recovery.rs)按十种时间和身份组合比较恢复前后词法、向量和证明结果。两项独立于冻结分母。
+
 在仓库根目录先运行两个场景所属的完整语义清单。报告需使用新文件名。跨机交换另用[封闭副本演练](../../tools/semantics/portable_book.py)。
 
 ```bash
 cargo build --locked --release -p pavodb -p pavodb-knowledge
 python tools/semantics/run_knowledge.py --release --report knowledge.json
+cargo test --release --locked -p pavodb-knowledge --test event_projection --test supplier_recovery
 python tools/bench/recovery_drill.py --bin-dir target/release --report recovery.json
 ```
 
