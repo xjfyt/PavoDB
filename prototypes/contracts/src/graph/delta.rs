@@ -217,6 +217,36 @@ mod tests {
     }
 
     #[test]
+    fn hub_multiedges_and_loops_survive_snapshot_rebuild_and_detach() -> Result<()> {
+        let mut old = base()?;
+        for _ in 0..512 {
+            old.insert_edge_id("R", 1, 1, Props::new())?;
+            old.insert_edge_id("R", 2, 1, Props::new())?;
+            old.insert_edge_id("R", 1, 2, Props::new())?;
+        }
+        let mut tx = old.fork_for_write();
+        for id in [3, 5, 6, 7, 770, 771, 1539, 1540] {
+            tx.delete(id, false)?;
+        }
+        tx.insert_edge_id("R", 1, 1, Props::new())?;
+        assert!(tx.validate_delta(&old)?);
+        tx.validate()?;
+        let mut rebuilt = tx.clone();
+        rebuilt.rebuild()?;
+        assert_eq!(tx, rebuilt);
+        let direction = crate::Direction::Both;
+        assert_eq!(old.neighbors(1, direction).count(), 1537);
+        assert_eq!(tx.neighbors(1, direction).count(), 1530);
+        tx.delete(1, true)?;
+        assert!(tx.edges.is_empty());
+        assert!(tx.validate_delta(&old)?);
+        tx.validate()?;
+        old.validate()?;
+        assert_eq!(old.neighbors(1, direction).count(), 1537);
+        Ok(())
+    }
+
+    #[test]
     fn malformed_edge_id_cannot_redirect_detach_to_its_node() -> Result<()> {
         let mut graph = base()?;
         graph.edges.get_mut(&3).unwrap()["_id"] = json!(1);

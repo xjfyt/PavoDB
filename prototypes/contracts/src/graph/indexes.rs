@@ -1,11 +1,12 @@
 //! Attribute-only writes leave all indexes shared. For structural edits
-//! copy the affected partitions and endpoint sets on first use.
+//! copy the affected partitions and adjacency blocks on first use.
+use super::adjacency::EdgeIds;
 use super::shards::Shards;
 use super::{Direction, Graph, Result, Value, corrupt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
-type Buckets = Shards<u64, Arc<BTreeSet<u64>>>;
+type Buckets = Shards<u64, Arc<EdgeIds>>;
 type Primary = BTreeMap<String, Arc<Keys>>;
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -91,7 +92,7 @@ impl Indexes {
     /// deletion to another ID, including back to the node being detached.
     pub(super) fn incident_ids(&self, id: u64) -> Vec<u64> {
         match (self.outgoing.get(&id), self.incoming.get(&id)) {
-            (Some(out), Some(input)) => out.union(input).copied().collect(),
+            (Some(out), Some(input)) => out.union(input),
             (Some(set), None) | (None, Some(set)) => set.iter().copied().collect(),
             (None, None) => Vec::new(),
         }
@@ -171,7 +172,7 @@ impl Indexes {
             if !set.remove(&id) {
                 return Err(corrupt());
             }
-            if set.is_empty() {
+            if set.len() == 0 {
                 adj.remove(&node);
             }
         }
