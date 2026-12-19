@@ -1,0 +1,239 @@
+//! Dedicated HTTP/1.1 server. No listener or async runtime is linked by the embedded crate.
+#![forbid(unsafe_code)]
+mod config;
+mod transaction;
+use config::Config;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    header,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use pavodb::{Budget, Database, json};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+
+type Reply = Response<Full<Bytes>>;
+const MAX_BODY: usize = 2 * 1024 * 1024;
+
+struct Server {
+    config: Config,
+    db: Database,
+    workers: Arc<Semaphore>,
+    completed: AtomicU64,
+    errors: AtomicU64,
+}
+fn reply(code: u16, data: Vec<u8>) -> Reply {
+    Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Full::new(Bytes::from(data)))
+        .expect("static headers")
+}
+fn reject(status: u16, stage: &str, reason: &str) -> Reply {
+    reply(
+        status,
+        json!({"ok":false,"stage":stage,"error":reason})
+            .to_string()
+            .into_bytes(),
+    )
+}
+struct Cancel(Budget);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.cancel()
+    }
+}
+async fn run(req: Request<Incoming>, state: Arc<Server>) -> Reply {
+    let path = req.uri().path().to_owned();
+    if req.uri().query().is_some() || req.headers().contains_key(header::ORIGIN) {
+        return reject(403, "forbidden", "no URL parameters or browser origins");
+    }
+    if req.method() == hyper::Method::GET && path == "/healthz" {
+        return reply(200, br#"{"ok":true}"#.to_vec());
+    }
+    let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
+    let Some(writer) = headers
+        .next()
+        .filter(|_| headers.next().is_none())
+        .and_then(|v| state.config.authorize(v.as_bytes()))
+    else {
+        return reject(401, "unauthorized", "bearer token required");
+    };
+    if req.method() == hyper::Method::GET && path == "/v1/status" {
+        return reply(
+            200,
+            json!({"ok":true,"version":1,"writable":writer,
+                "workers":state.config.workers,"available":state.workers.available_permits(),
+                "completed":state.completed.load(Relaxed),"errors":state.errors.load(Relaxed)
+            })
+            .to_string()
+            .into_bytes(),
+        );
+    }
+    if !matches!(
+        path.as_str(),
+        "/v1/query" | "/v1/transaction" | "/v1/explain"
+    ) {
+        return reject(404, "protocol", "unknown endpoint");
+    }
+    if req.method() != hyper::Method::POST {
+        return reject(405, "protocol", "POST required");
+    }
+    if req.headers().contains_key(header::CONTENT_ENCODING)
+        || !req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return reject(415, "protocol", "application/json required");
+    }
+    let Ok(permit) = state.workers.clone().try_acquire_owned() else {
+        return reject(503, "busy", "worker limit reached");
+    };
+    let bytes = match timeout(
+        Duration::from_secs(5),
+        Limited::new(req.into_body(), MAX_BODY).collect(),
+    )
+    .await
+    {
+        Err(_) => return reject(408, "timeout", "body read timed out"),
+        Ok(Err(_)) => return reject(413, "protocol", "incomplete body or size exceeds 2 MiB"),
+        Ok(Ok(b)) => b.to_bytes(),
+    };
+    let millis = state.config.millis;
+    let cancel = Cancel(Budget::default());
+    let budget = cancel.0.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let result = transaction::execute(&state.db, &path, &bytes, writer, &budget);
+        if result.is_err() {
+            state.errors.fetch_add(1, Relaxed);
+        } else {
+            state.completed.fetch_add(1, Relaxed);
+        }
+        result
+    });
+    // Always resolve a commit already in progress. Returning a deadline error
+    // here before the database has confirmed rollback could invite a duplicate write.
+    let result = match timeout(Duration::from_millis(millis), &mut task).await {
+        Ok(r) => r,
+        Err(_) => {
+            cancel.0.cancel();
+            task.await
+        }
+    };
+    match result {
+        Ok(Ok(bytes)) => reply(200, bytes),
+        Err(_) => reject(500, "internal", "worker failed; verify write outcome"),
+        Ok(Err(e)) => {
+            let code = match e.stage.as_str() {
+                "forbidden" => 403,
+                "protocol" => 400,
+                "budget" => 413,
+                "cancelled" => 504,
+                "transaction" | "constraint" => 409,
+                "storage" => return reject(500, "storage", "storage error; verify write outcome"),
+                _ => 422,
+            };
+            reject(code, &e.stage, &e.message)
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
+}
+#[cfg(not(unix))]
+async fn stop() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn serve(config: Config) -> Result<(), String> {
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| e.to_string())?;
+    let db = if config.create {
+        Database::create_new(&config.database)
+    } else if config.write.is_some() {
+        Database::open_existing(&config.database)
+    } else {
+        Database::open_read_only(&config.database)
+    }
+    .map_err(|e| e.to_string())?;
+    if config.write.is_some() && db.is_read_only() {
+        return Err("file is read-only".into());
+    }
+    let state = Arc::new(Server {
+        workers: Arc::new(Semaphore::new(config.workers)),
+        db,
+        config,
+        completed: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+    });
+    let mut tasks = tokio::task::JoinSet::new();
+    let (closing, rx) = tokio::sync::watch::channel(false);
+    let shutdown = stop();
+    tokio::pin!(shutdown);
+    println!(
+        "listening http://{}",
+        listener.local_addr().map_err(|e| e.to_string())?
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _=&mut shutdown=>break,
+            Some(_)=tasks.join_next(), if !tasks.is_empty()=>{},
+            accepted=listener.accept(), if tasks.len()<128=>{
+                let (stream,_)=accepted.map_err(|e|e.to_string())?;
+                let shared=state.clone();
+                let mut stopping=rx.clone();
+                tasks.spawn(async move{
+                    let handler=service_fn(move|req|{
+                        let state=shared.clone();
+                        async move{Ok::<_,Infallible>(run(req,state).await)}
+                    });
+                    let conn=hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .max_buf_size(32768)
+                        .serve_connection(TokioIo::new(stream),handler);
+                    tokio::pin!(conn);
+                    tokio::select!{
+                        _=&mut conn=>{},
+                        _=tokio::time::sleep(Duration::from_secs(300))=>{},
+                        _=stopping.changed()=>{
+                            conn.as_mut().graceful_shutdown();
+                            let _=timeout(Duration::from_secs(10),conn).await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = closing.send(true);
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<(), String> {
+    serve(Config::parse()?).await
+}

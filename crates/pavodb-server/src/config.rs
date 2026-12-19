@@ -1,0 +1,103 @@
+use std::{env, fs::File, io::Read, net::SocketAddr, path::PathBuf};
+use subtle::ConstantTimeEq;
+
+const HELP: &str = "pavodb-server --database PATH --read-token-file FILE [--write-token-file FILE] [--create] [--listen 127.0.0.1:7668] [--allow-network] [--workers 1..16] [--timeout-ms 10..120000]\nUse distinct 32-256 byte printable random tokens. Existing files are read-only unless a write token file is configured. No TLS; use a trusted reverse proxy for network access.";
+
+pub struct Config {
+    pub database: PathBuf,
+    pub create: bool,
+    pub listen: SocketAddr,
+    pub workers: usize,
+    pub millis: u64,
+    pub read: Vec<u8>,
+    pub write: Option<Vec<u8>>,
+}
+fn token(path: PathBuf) -> Result<Vec<u8>, String> {
+    let mut value = Vec::new();
+    let err = |_| "cannot read token file".to_owned();
+    if !std::fs::metadata(&path).map_err(err)?.is_file() {
+        return Err("token must be a regular file".into());
+    }
+    let f = File::open(path).map_err(err)?;
+    if !f.metadata().map_err(err)?.is_file() {
+        return Err("token must be a regular file".into());
+    }
+    f.take(260).read_to_end(&mut value).map_err(err)?;
+    if value.last() == Some(&b'\n') {
+        value.pop();
+        if value.last() == Some(&b'\r') {
+            value.pop();
+        }
+    }
+    if !(32..=256).contains(&value.len()) || !value.iter().all(u8::is_ascii_graphic) {
+        return Err("invalid token format".into());
+    }
+    Ok(value)
+}
+
+impl Config {
+    pub fn parse() -> Result<Self, String> {
+        let mut args = env::args().skip(1);
+        let mut database = None;
+        let mut read = None;
+        let mut write = None;
+        let mut listen: SocketAddr = "127.0.0.1:7668".parse().unwrap();
+        let mut workers = 4;
+        let mut millis = 15_000;
+        let (mut allow, mut create) = (false, false);
+        let mut flags = std::collections::BTreeSet::new();
+        while let Some(k) = args.next() {
+            if !flags.insert(k.clone()) {
+                return Err("duplicate argument".into());
+            }
+            let mut next = || args.next().ok_or_else(|| HELP.to_owned());
+            match k.as_str() {
+                "--help" | "-h" => {
+                    println!("{HELP}");
+                    std::process::exit(0)
+                }
+                "--listen" => listen = next()?.parse().map_err(|_| "invalid socket address")?,
+                "--database" => database = Some(PathBuf::from(next()?)),
+                "--read-token-file" => read = Some(token(next()?.into())?),
+                "--write-token-file" => write = Some(token(next()?.into())?),
+                "--allow-network" => allow = true,
+                "--create" => create = true,
+                "--workers" => workers = next()?.parse().map_err(|_| "invalid worker count")?,
+                "--timeout-ms" => millis = next()?.parse().map_err(|_| "invalid timeout")?,
+                _ => return Err(HELP.into()),
+            }
+        }
+        let read = read.ok_or(HELP)?;
+        let database = database.ok_or(HELP)?;
+        if !(1..=16).contains(&workers) || !(10..=120000).contains(&millis) {
+            return Err(HELP.into());
+        }
+        if write.as_ref() == Some(&read) {
+            return Err("use separate read and write tokens".into());
+        }
+        if !listen.ip().is_loopback() && !allow {
+            return Err("non-loopback listeners require --allow-network".into());
+        }
+        if create && write.is_none() {
+            return Err("--create requires a write token".into());
+        }
+        Ok(Self {
+            database,
+            create,
+            listen,
+            workers,
+            millis,
+            read,
+            write,
+        })
+    }
+    pub fn authorize(&self, auth: &[u8]) -> Option<bool> {
+        let candidate = auth.strip_prefix(b"Bearer ")?;
+        let reader = bool::from(self.read.as_slice().ct_eq(candidate));
+        let writer = self
+            .write
+            .as_deref()
+            .is_some_and(|w| bool::from(w.ct_eq(candidate)));
+        (reader || writer).then_some(writer)
+    }
+}
