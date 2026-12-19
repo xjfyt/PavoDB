@@ -1,0 +1,339 @@
+"""Synchronous client for a trusted local PavoDB runner. Python 3.9+, stdlib only."""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Iterator, Optional, Union
+
+__all__ = ["PavoError", "Prepared", "Result", "Session"]
+PathLike = Union[str, os.PathLike]
+Options = Optional[dict[str, Any]]
+_MAX_REQUEST = 4 * 1024 * 1024
+_MAX_FRAME = 16 * 1024 * 1024 + 1024
+_PROCEDURE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\.[A-Za-z_][A-Za-z_0-9]*")
+
+
+class PavoError(RuntimeError):
+    """The stage is a runner error category, 'transport' or 'timeout'."""
+
+    def __init__(self, stage: str, message: str):
+        super().__init__(f"{stage}: {message}")
+        self.stage = stage
+        self.message = message
+
+
+@dataclass
+class Result:
+    """All pages in original order, including duplicate rows."""
+    columns: list[str]
+    rows: list[list[Any]]
+
+    def records(self) -> Iterator[dict[str, Any]]:
+        if len(set(self.columns)) != len(self.columns):
+            raise ValueError("use distinct column aliases for records()")
+        for row in self.rows:
+            yield dict(zip(self.columns, row))
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """A parsed statement owned by the session that prepared it."""
+    _session: Session = field(repr=False)
+    _handle: int
+
+    def query(self, params: Options = None, *, page_size: int = 256) -> Result:
+        return self._session.query(self, params, page_size=page_size)
+
+
+def _value(obj: Any, depth: int = 0) -> None:
+    """Reject implicit key coercion, large integer rounding and non-JSON values."""
+    if depth > 64:
+        raise ValueError("parameter nesting exceeds 64")
+    if obj is None or type(obj) in (bool, str):
+        return
+    if type(obj) is int:
+        if not -(1 << 63) <= obj < (1 << 63):
+            raise ValueError("integer outside INT64")
+    elif type(obj) is float:
+        if not math.isfinite(obj):
+            raise ValueError("expected a finite float")
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _value(item, depth + 1)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise TypeError("parameter object keys must be strings")
+            _value(v, depth + 1)
+    else:
+        raise TypeError(f"unsupported parameter type {type(obj).__name__}")
+
+
+def _params(params: Options) -> dict:
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise TypeError("expected a parameter dictionary")
+    _value(params)
+    return params
+
+
+def _decode(frame: bytes, token: int, in_tx: bool) -> dict:
+    if not frame.endswith(b"\n") or len(frame) > _MAX_FRAME:
+        raise ValueError("missing or oversized response")
+    data = json.loads(frame.decode("utf-8"))
+    if (not isinstance(data, dict) or type(data.get("id")) is not int
+            or data["id"] != token or type(data.get("ok")) is not bool):
+        raise ValueError("unexpected response envelope")
+    if not data["ok"]:
+        if not isinstance(data.get("error"), str) or not isinstance(data.get("stage"), str):
+            raise ValueError("malformed error response")
+        raise PavoError(data["stage"], data["error"])
+    columns, rows = data.get("columns"), data.get("rows")
+    if (data.get("inTransaction") is not in_tx
+            or not isinstance(columns, list) or any(not isinstance(c, str) for c in columns)
+            or not isinstance(rows, list)
+            or any(not isinstance(r, list) or len(r) != len(columns) for r in rows)
+            or type(data.get("more")) is not bool or (data["more"] and not rows)):
+        raise ValueError("inconsistent transaction state or result")
+    return data
+
+
+class Session:
+    """One runner, file owner and thread. Use as a context manager.
+
+    Queries are read-only unless wrapped in transaction(read_only=False).
+    Pass read_only=True to open an existing file with a read-only handle.
+    """
+
+    def __init__(self, path: PathLike = ":memory:", *, runner: Optional[PathLike] = None,
+                 create: bool = False, read_only: bool = False, timeout: float = 30.0):
+        if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("expected a positive finite timeout in seconds")
+        if type(create) is not bool or type(read_only) is not bool:
+            raise TypeError("create and read_only must be bool")
+        if runner is None:
+            runner = os.environ.get("PAVO_RUNNER")
+        if not runner:
+            raise ValueError("supply a trusted runner path or set PAVO_RUNNER")
+        db = os.fspath(path)
+        self._file_read_only = read_only
+        if read_only and (create or db == ":memory:"):
+            raise ValueError("read_only requires an existing database file")
+        flags = {}
+        if db != ":memory:":
+            file = Path(db).absolute()
+            if file.is_symlink():
+                raise ValueError("database must not be a symlink")
+            if not file.is_file() and not create:
+                raise FileNotFoundError(file)
+            if create and file.exists():
+                raise FileExistsError(file)
+            db = str(file)
+            if not create:
+                flags["existing"] = True
+            if read_only:
+                flags["readOnly"] = True
+        self._owner = threading.current_thread()
+        self._pid = os.getpid()
+        self._timeout = timeout
+        self._seq = 0
+        self._in_tx = False
+        self._failed = False
+        self._proc = subprocess.Popen([str(Path(runner).absolute())], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            self._rpc("open", path=db, **flags)
+        except BaseException:
+            self._dispose()
+            raise
+
+    def _check_owner(self) -> None:
+        if threading.current_thread() is not self._owner or self._pid != os.getpid():
+            raise RuntimeError("a session cannot be shared across threads or processes")
+
+    def _ready(self) -> None:
+        self._check_owner()
+        if self._proc is None:
+            raise RuntimeError("session is closed")
+        if self._failed:
+            raise PavoError("transaction", "transaction failed, rollback required")
+
+    def __enter__(self) -> Session:
+        self._ready()
+        return self
+
+    def __exit__(self, kind, value, trace) -> None:
+        if kind is None:
+            self.close()
+        else:
+            self._dispose()
+
+    def _dispose(self) -> None:
+        self._check_owner()
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        # Close stdin first so a healthy idle runner exits via EOF. Never flush a
+        # broken frame after a timeout or interruption.
+        try:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        finally:
+            proc.stdout.close()
+
+    def close(self) -> None:
+        """Release the runner. Dropping an outstanding transaction rolls it back."""
+        self._check_owner()
+        if self._proc is not None:
+            try:
+                self._rpc("close")
+            finally:
+                self._dispose()
+
+    def _rpc(self, op: str, **fields) -> dict:
+        proc = self._proc
+        if proc is None:
+            raise RuntimeError("session is closed")
+        self._seq += 1
+        data = json.dumps(dict(fields, id=self._seq, op=op), ensure_ascii=False,
+                          separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+        if len(data) > _MAX_REQUEST:
+            raise ValueError("request exceeds 4 MiB")
+        # A stalled write can also block the caller, so guard both pipe directions.
+        expired = threading.Event()
+
+        def interrupt():
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(self._timeout, interrupt)
+        timer.daemon = True
+        uncertain = " Commit outcome unknown; reopen and check before retrying." if op == "commit" else ""
+        try:
+            timer.start()
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                frame = proc.stdout.readline(_MAX_FRAME + 1)
+            finally:
+                timer.cancel()
+                timer.join()
+            if expired.is_set():
+                raise TimeoutError()
+            expected = op == "begin" or (self._in_tx and op not in ("close", "commit", "rollback"))
+            return _decode(frame, self._seq, expected)
+        except (ValueError, RecursionError, OSError) as error:
+            proc.kill()
+            self._dispose()
+            if expired.is_set():
+                raise PavoError("timeout", f"{op} timed out.{uncertain}") from error
+            raise PavoError("transport", f"{op} failed.{uncertain}") from error
+        except PavoError:
+            raise
+        except BaseException:
+            proc.kill()
+            self._dispose()
+            raise
+
+    @contextmanager
+    def transaction(self, *, read_only: bool = True) -> Iterator[Session]:
+        """A pinned snapshot or a single writer. Exceptions roll back all writes."""
+        self._ready()
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be bool")
+        if self._in_tx:
+            raise PavoError("transaction", "nested transactions are not supported")
+        if self._file_read_only and not read_only:
+            raise PavoError("transaction", "read-only database file")
+        self._rpc("begin", readOnly=read_only)
+        self._in_tx = True
+        try:
+            yield self
+            self._ready()
+        except BaseException:
+            if self._proc is not None:
+                try:
+                    self._rpc("rollback")
+                except Exception:
+                    self._dispose()
+            raise
+        else:
+            try:
+                self._rpc("commit")
+            except BaseException:
+                self._dispose()
+                raise
+        finally:
+            self._in_tx = self._failed = False
+
+    def prepare(self, query: str) -> Prepared:
+        self._ready()
+        try:
+            if not isinstance(query, str):
+                raise TypeError("expected a Cypher string")
+            handle = self._rpc("prepare", query=query).get("handle")
+            if type(handle) is not int or handle <= 0:
+                self._dispose()
+                raise PavoError("transport", "invalid prepared handle")
+            return Prepared(self, handle)
+        except BaseException:
+            self._failed = self._in_tx
+            raise
+
+    def query(self, query: Union[str, Prepared], params: Options = None, *,
+              page_size: int = 256) -> Result:
+        """Execute Cypher or a prepared statement and collect all transport pages."""
+        self._ready()
+        if not self._in_tx:
+            with self.transaction():
+                return self.query(query, params, page_size=page_size)
+        try:
+            if type(page_size) is not int or not 1 <= page_size <= 2**31 - 1:
+                raise ValueError("page_size must be a positive 32-bit integer")
+            if isinstance(query, str):
+                fields = {"query": query}
+            elif isinstance(query, Prepared) and query._session is self:
+                fields = {"handle": query._handle}
+            else:
+                raise TypeError("expected Cypher or a statement from this session")
+            reply = self._rpc("execute", params=_params(params), pageSize=page_size, **fields)
+            result = Result(reply["columns"], reply["rows"])
+            while reply["more"]:
+                reply = self._rpc("fetch")
+                if reply["columns"] != result.columns:
+                    self._dispose()
+                    raise PavoError("transport", "result schema changed during fetch")
+                result.rows.extend(reply["rows"])
+            return result
+        except BaseException:
+            self._failed = True
+            raise
+
+    def call(self, name: str, options: Options = None, *, page_size: int = 256) -> Result:
+        """Call a namespaced read procedure, binding all user data as parameters."""
+        self._ready()
+        try:
+            if not isinstance(name, str) or not _PROCEDURE.fullmatch(name):
+                raise ValueError("expected a procedure name such as algo.pagerank")
+            if options is None:
+                return self.query(f"CALL {name}() RETURN *", page_size=page_size)
+            return self.query(f"CALL {name}($options) RETURN *", {"options": _params(options)},
+                              page_size=page_size)
+        except BaseException:
+            self._failed = self._in_tx
+            raise

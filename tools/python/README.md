@@ -1,0 +1,58 @@
+# Python 本地客户端
+
+> **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)与[集成用例](test_pavodb.py)
+> **维护提示** — 修改进程协议、事务、错误或过程参数时更新
+> **最后验证** — 2026-12-19
+
+## 一、启动与接入
+
+Python 3.9+ 标准库即可使用。先从仓库根目录构建与客户端匹配的 [JSONL 运行器](../../prototypes/runner/README.md)。每个会话打开一个可信的本机子进程，默认使用内存图。以下命令用合成数据建图并检索主题、两篇文章与各自的证据，退出即丢弃数据。
+
+```bash
+cargo build --locked -p pavodb-runner
+export PAVO_RUNNER="$PWD/target/debug/pavo-runner"
+export PYTHONPATH="$PWD/tools/python${PYTHONPATH:+:$PYTHONPATH}"
+python3 tools/python/graphrag.py --query 树冠覆盖
+```
+
+从其他项目使用时，把本仓库的 `tools/python` 目录加入该项目的 Python 导入路径。通过 `runner=` 参数指定可信可执行文件，或在进程环境设置 `PAVO_RUNNER`。项目尚未发布 PyPI 包。
+
+```python
+from pavodb import Session
+
+with Session() as db:
+    with db.transaction(read_only=False):
+        db.query("CREATE NODE TABLE Paper(id INT64, title STRING, PRIMARY KEY(id))")
+        insert = db.prepare("CREATE (:Paper {id:$id, title:$title})")
+        insert.query({"id": 7, "title": "城市树木调查"})
+    result = db.query("MATCH (p:Paper) RETURN p.title AS title")
+    print(result.columns, result.rows)
+    print(list(db.call("algo.pagerank", {"topK": 1}).records()))
+```
+
+## 二、查询和检索
+
+- `Session.query(query, params, page_size=256)` 和 `Prepared.query(params, page_size=256)` 返回物化的 `Result`。保留列名、顺序、空值和重复行。列名互异时可迭代 `records()`。所有传输分页自动取完，分页不能降低引擎物化成本。
+- 参数使用字符串键和 JSON 值，整数限有符号 64 位，浮点数须有限。文本、向量和文档内容均通过参数传入。过程名只接受两段 ASCII 标识符。调用 `db.call("rag.context", options)` 等同于 `CALL rag.context($options) RETURN *`，客户端负责包装 `options`。
+- 示例的 `ingest` 在新图中用 `UNWIND` 一次写入一批文档、主题与证据，检查建立的边数是否匹配输入。任一端点缺失即回滚整批。检索从主题出发，设置 `directed: false` 沿入边查找来源。返回的证据和片段可供上层构造回答，示例不调用模型。内部节点身份只用于当前图，外部数据关联保留业务键。
+
+## 三、事务和故障
+
+- `Session(path)` 要求已有普通文件。`Session(path, create=True)` 用于新建文件，发现同名文件即拒绝。存在性检查不能替代独占目录。仅操作可信本地路径和可丢弃副本。默认打开文件仍需要可写权限、独占锁并可能执行恢复。调试已关闭的磁盘库时使用 `Session(path, read_only=True)`，显式请求只读文件句柄并禁止写事务。只读文件模式不能与新建或内存库组合。
+- 默认每次查询独立使用只读事务。用 `with db.transaction():` 固定读快照。写入须显式指定 `read_only=False`。正常退出提交，异常退出回滚。在块内捕获失败查询后仍需退出事务，不能提交此前的写入。不可嵌套、跨线程或跨进程共享会话。关闭会话释放句柄和文件锁。
+- `PavoError.stage` 保留运行器的错误阶段。单次请求传输默认限时 30 秒，可用 `Session(timeout=...)` 调整。超时或协议失步后终止子进程，分别报告 `timeout` 或 `transport`。提交时断开可能已落盘，先重开并核对业务键，禁止盲目重试。超时按单次 JSONL 往返计，包含分页的完整查询可多次往返。
+- 运行器每连接最多 64 个预编译句柄，请求行最多 4 MiB，单次查询的整体编码结果最多 16 MiB。大批写入请在事务内拆分参数列表复用同一预编译语句。
+
+## 四、集中验证
+
+完成工作区构建后从仓库根目录执行。测试默认使用 `target/debug/pavo-runner`，也可设置 `PAVO_RUNNER` 覆盖。只使用内存图和临时文件。
+
+```bash
+python3 -m unittest discover -s tools/python
+```
+
+可选在隔离环境安装 NetworkX 3.7，复查 24 张小图的 13 个过程。比较有向图的出向距离、中心性和分量、无向简单图的核与三角形、保留反向边的多重图的生成森林总权重及给定 Louvain 划分的模块度。运行客户端和示例无需安装 NetworkX。
+
+```bash
+python3 tools/python/compare_networkx.py --runner target/debug/pavo-runner
+```
