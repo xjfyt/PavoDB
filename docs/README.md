@@ -1,7 +1,7 @@
 # PavoDB 文档中心
 
 > **维护提示** — 新增主题、实现状态或决策变更时调整导航
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、从任务进入
 
@@ -10,10 +10,10 @@
 | 任务 | 入口 |
 |---|---|
 | 了解现有项目 | [开发起步](02-getting-started/01-development.md) · [配置](03-config/01-workspace.md) · [模块现状](04-modules/01-overview.md) |
-| 使用数据库 | [Rust 批量导入与逻辑计划](10-developer-api/00-overview.md) · [C ABI 与 ctypes](../crates/pavodb-ffi/README.md) · [独立 CLI](11-hosts/00-overview.md) · [HTTP 事务服务](11-hosts/01-http.md) · [内核实测](08-progress/05-engine.md) · [社区案例与复核](08-progress/06-review.md) · [按需读取与访问计划](08-progress/07-storage-and-planning.md) |
+| 使用数据库 | [Rust 批量导入与逻辑计划](10-developer-api/00-overview.md) · [C ABI 与 ctypes](../crates/pavodb-ffi/README.md) · [独立 CLI](11-hosts/00-overview.md) · [HTTP 事务服务](11-hosts/01-http.md) · [内核实测](08-progress/05-engine.md) · [社区案例与复核](08-progress/06-review.md) · [按需读取与访问计划](08-progress/07-storage-and-planning.md) · [磁盘 Cypher 和 M23](08-progress/08-disk-cypher.md) |
 | 接入应用 | [Agent Skill](../skills/pavodb-integrate/SKILL.md) · [MCP](../tools/mcp/README.md) · [TypeScript](../tools/typescript/README.md) · [RDF](../tools/rdf/README.md) · [Python 客户端](../tools/python/README.md) · [图分析与知识应用](04-modules/01-overview.md) |
 | 维护与验证 | [文档规范](00-doc-rules.md) · [变更检查](05-maintenance/01-change-review.md) · [构建](06-build/01-local-checks.md) · [跨系统验证清单](06-build/02-platform-validation.md) |
-| 阅读研究 | [借鉴台账](07-inspired/00-overview.md) · [规格与实施计划](09-archive/00-overview.md) |
+| 阅读研究 | [借鉴台账](07-inspired/00-overview.md) · [知识图谱与本体调研](09-archive/specs/2026-12-19-knowledge-engines-design.md) · [长期迭代提案](09-archive/plans/2026-12-20-knowledge-roadmap.md) · [规格与实施计划](09-archive/00-overview.md) |
 | 查看落地 | [里程碑](08-progress/01-status.md) · [M2 应用接入](08-progress/04-m2-integration.md) · [M2 首轮验证](08-progress/03-m2-results.md) · [M1 实测](08-progress/02-m1-results.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
 
 ## 二、规划与设计的阅读顺序
