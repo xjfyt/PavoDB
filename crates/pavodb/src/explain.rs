@@ -6,14 +6,23 @@ use pavodb_language::UnionMode;
 impl Session {
     /// Show logical operators. Like prepare(), errors here do not poison a transaction.
     pub fn explain(&self, stmt: &Prepared, params: Params) -> Result<Output> {
+        self.explain_with_budget(stmt, &params, &Budget::default())
+    }
+
+    pub(super) fn explain_with_budget(
+        &self,
+        stmt: &Prepared,
+        params: &Params,
+        budget: &Budget,
+    ) -> Result<Output> {
         if self.failed {
             return Err(transaction("rollback required"));
         }
-        let budget = Budget::default();
+        budget.check()?;
         let substituted;
         let parsed =
             if self.missing_as_null && stmt.names.iter().any(|key| !params.contains_key(key)) {
-                substituted = parameters::substitute(stmt, &params, &budget)?;
+                substituted = parameters::substitute(stmt, params, budget)?;
                 &substituted
             } else {
                 &stmt.parsed
@@ -49,16 +58,16 @@ impl Session {
                 step(&mut out, 0, "Procedure", &name)
             }
             Parsed::Single(s) => {
-                let bound = pavodb_binder::plan(s, graph, &params)?;
-                describe(&mut out, 0, &bound, graph, &params);
+                let bound = pavodb_binder::plan(s, graph, params)?;
+                describe(&mut out, 0, &bound, graph, params);
             }
             Parsed::Union { branches, mode } => {
                 if *mode == UnionMode::Mixed {
                     return Err(Error::new("bind", "cannot mix UNION and UNION ALL"));
                 }
-                let (plans, _) = pavodb_binder::union_plans(branches, graph, &params, &budget)?;
+                let (plans, _) = pavodb_binder::union_plans(branches, graph, params, budget)?;
                 for (i, plan) in plans.iter().enumerate() {
-                    describe(&mut out, i + 1, plan, graph, &params);
+                    describe(&mut out, i + 1, plan, graph, params);
                 }
                 step(
                     &mut out,

@@ -33,6 +33,7 @@ pub struct TableImpact {
     pub converted: Vec<(String, String)>,
 }
 
+mod cost;
 #[cfg(test)]
 mod crash;
 mod indexes;
@@ -63,12 +64,13 @@ impl Database {
         probes: &[(&str, Params)],
         budget: &Budget,
     ) -> Result<MigrationPlan> {
-        budget.check()?;
+        budget.tick(1)?;
+        budget.charge(128)?;
         let source = self.0.snapshot()?;
         let mut replacements = BTreeMap::new();
         for change in changes {
             budget.tick(1)?;
-            budget.charge(change.ddl.len())?;
+            budget.charge(change.ddl.len().saturating_add(change.source.len()))?;
             let Statement::CreateTable {
                 schema,
                 if_not_exists: false,
@@ -80,6 +82,7 @@ impl Database {
                 .tables
                 .get(&change.source)
                 .ok_or_else(|| invalid("unknown source table"))?;
+            cost::columns(&change.columns, budget)?;
             if old.is_node() != schema.is_node()
                 || replacements
                     .insert(change.source.as_str(), (schema, &change.columns))
@@ -91,18 +94,18 @@ impl Database {
         let mut catalog = BTreeMap::new();
         let mut mapping = BTreeMap::new();
         let mut impact = BTreeMap::new();
+        let defaults = BTreeMap::new();
         for old in source.tables.values() {
-            budget.tick(1)?;
-            let mut schema = old.clone();
-            let mut fields = BTreeMap::new();
-            if let Some((new, column_sources)) = replacements.get(old.name.as_str()) {
-                schema = new.clone();
-                fields = (*column_sources).clone();
-            } else {
+            let replacement = replacements.get(old.name.as_str());
+            let (base, fields) = replacement.map_or((old, &defaults), |(s, c)| (s, *c));
+            cost::schema(base, budget)?;
+            let mut schema = base.clone();
+            if replacement.is_none() {
                 // Relationships whose endpoints were renamed follow the same entities.
                 for (a, b) in &mut schema.endpoints {
                     for name in [a, b] {
                         if let Some((new, _)) = replacements.get(name.as_str()) {
+                            budget.charge(new.name.len())?;
                             name.clone_from(&new.name);
                         }
                     }
@@ -112,31 +115,28 @@ impl Database {
                 return Err(invalid("destination table name collision"));
             }
             if &schema != old || !fields.is_empty() {
-                let summary = describe(old, &schema, &fields)?;
+                let summary = describe(old, &schema, fields, budget)?;
                 impact.insert(old.name.clone(), summary);
                 mapping.insert(old.name.as_str(), (schema.name.clone(), fields));
             }
             catalog.insert(schema.name.clone(), schema);
         }
         // Check definitions even for empty input tables before transforming records.
-        Graph::from_records(
+        let catalog = Graph::from_records(
             source.epoch,
             source.next_id(),
-            catalog.clone(),
+            catalog,
             Records::default(),
             Records::default(),
-        )?;
+        )?
+        .tables;
         let mut transform = |records: &Records| {
             Records::try_from_ordered(records.iter().map(|(&id, row)| {
                 let name = row["_label"]
                     .as_str()
                     .ok_or_else(|| invalid("missing label"))?;
                 let props = row.as_object().ok_or_else(|| invalid("missing record"))?;
-                budget.tick(1 + props.len())?;
-                budget.charge(160 + props.len() * 96)?;
-                for (key, v) in props {
-                    budget.charge(key.len() + v.as_str().map_or(0, str::len))?;
-                }
+                cost::record(props, budget)?;
                 let Some((target, columns)) = mapping.get(name) else {
                     return Ok((id, row.clone()));
                 };
@@ -171,6 +171,7 @@ impl Database {
         };
         let nodes = transform(&source.nodes)?;
         let edges = transform(&source.edges)?;
+        cost::unique_checks(catalog.values(), nodes.len(), edges.len(), budget)?;
         let candidate = Arc::new(Graph::from_records(
             source.epoch,
             source.next_id(),
@@ -181,8 +182,9 @@ impl Database {
         let mut indexes = Vec::new();
         for (table, field) in self.0.active_property_indexes()? {
             budget.tick(1)?;
+            budget.charge(96 + table.len() + field.len())?;
             let (label, columns) = match mapping.get(table.as_str()) {
-                Some((name, columns)) => (name, Some(columns)),
+                Some((name, columns)) => (name, Some(*columns)),
                 None => (&table, None),
             };
             let schema = candidate
@@ -202,11 +204,14 @@ impl Database {
         for (i, (text, params)) in probes.iter().enumerate() {
             budget.tick(1)?;
             budget.charge(text.len())?;
-            if session
+            cost::parameters(params, budget)?;
+            if let Err(error) = session
                 .prepare(text)
-                .and_then(|p| session.explain(&p, params.clone()))
-                .is_err()
+                .and_then(|p| session.explain_with_budget(&p, params, budget))
             {
+                if matches!(error.stage.as_str(), "budget" | "cancelled") {
+                    return Err(error);
+                }
                 invalid_queries.push(i);
             }
         }
@@ -225,20 +230,28 @@ fn describe(
     old: &Schema,
     new: &Schema,
     columns: &BTreeMap<String, ColumnSource>,
+    budget: &Budget,
 ) -> Result<TableImpact> {
-    let mut remaining = old
+    budget.charge(192 + old.name.len() + new.name.len())?;
+    // Keep one entry per old field. A complete mapping of a wide table
+    // should not rescan both field arrays once per source/destination pair.
+    let mut originals = BTreeMap::new();
+    for f in &old.fields {
+        budget.tick(1)?;
+        budget.charge(64 + f.name.len())?;
+        originals.insert(f.name.as_str(), (f, false));
+    }
+    let destinations = new
         .fields
         .iter()
-        .map(|f| f.name.clone())
+        .map(|f| f.name.as_str())
         .collect::<BTreeSet<_>>();
     let mut converted = Vec::new();
-    if columns
-        .keys()
-        .any(|k| !new.fields.iter().any(|f| &f.name == k))
-    {
+    if columns.keys().any(|k| !destinations.contains(k.as_str())) {
         return Err(invalid("mapping for unknown destination field"));
     }
     for field in &new.fields {
+        budget.tick(1)?;
         let from = match columns.get(&field.name) {
             None => &field.name,
             Some(ColumnSource::Field(name)) => name,
@@ -253,10 +266,8 @@ fn describe(
                 continue;
             }
         };
-        let prior = old
-            .fields
-            .iter()
-            .find(|f| &f.name == from)
+        let (prior, used) = originals
+            .get_mut(from.as_str())
             .ok_or_else(|| invalid(format!("missing source column {from}")))?;
         if prior.ty != field.ty && prior.ty != "STRING" && field.ty != "STRING" {
             return Err(invalid(format!(
@@ -264,8 +275,9 @@ fn describe(
                 field.ty
             )));
         }
-        remaining.remove(from);
-        if prior != field {
+        *used = true;
+        if *prior != field {
+            budget.charge(64 + from.len() + field.name.len())?;
             converted.push((from.clone(), field.name.clone()));
         }
     }
@@ -273,7 +285,11 @@ fn describe(
         source: old.name.clone(),
         target: new.name.clone(),
         rows: 0,
-        dropped: remaining.into_iter().collect(),
+        dropped: originals
+            .into_values()
+            .filter(|(_, used)| !used)
+            .map(|(field, _)| field.name.clone())
+            .collect(),
         converted,
         primary_key_changed: old.primary_key != new.primary_key
             || new.primary_key.as_ref().is_some_and(|name| {
@@ -357,6 +373,7 @@ impl MigrationPlan {
         if !Arc::ptr_eq(&db.0.snapshot()?, &self.source) {
             return Err(invalid("stale migration plan"));
         }
+        cost::publication(&self.candidate, budget)?;
         let directory = directory.as_ref();
         std::fs::create_dir(directory).map_err(io)?;
         let stage = directory.join("candidate.tmp");
