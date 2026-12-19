@@ -1,0 +1,179 @@
+use super::*;
+use crate::{
+    Store,
+    tests::{Fixture, seed},
+};
+use pavodb_contracts::{Direction, Field, json};
+use std::collections::BTreeMap;
+
+const HIGH: u64 = u64::MAX - 1;
+const EDGES: [(u64, u64, u64); 7] = [
+    (2, HIGH, 1),
+    (3, 1, 4),
+    (7, HIGH, HIGH),
+    (8, 1, HIGH),
+    (90, HIGH, 1),
+    (91, 4, 4),
+    (u64::MAX, HIGH, 4),
+];
+
+fn fixture() -> Result<Fixture> {
+    let f = Fixture::new();
+    let mut schema = Graph::default();
+    seed(&mut schema)?;
+    schema.tables.get_mut("V").unwrap().fields.push(Field {
+        name: "city".into(),
+        ty: "STRING".into(),
+    });
+    let nodes = BTreeMap::from(
+        [(1, 1, "A"), (4, 2, "A"), (HIGH, 3, "北京")]
+            .map(|(id, key, city)| (id, json!({"_id":id,"_label":"V","id":key,"city":city}))),
+    );
+    let edges = BTreeMap::from(
+        EDGES.map(|(id, src, dst)| (id, json!({"_id":id,"_label":"E","_src":src,"_dst":dst}))),
+    );
+    let mut tx = Store::create_new(&f.0)?.begin()?;
+    *tx.graph() = Graph::from_records(schema.epoch, u64::MAX, schema.tables, nodes, edges)?;
+    tx.commit()?;
+    Ok(f)
+}
+
+// Exercise actual staging and synchronous commit with a small batch size.
+fn rebuild(f: &Fixture, fields: Option<&[(&str, &str)]>, b: &Budget, rows: usize) -> Result<()> {
+    let db = disk::open_maintenance(&f.0)?;
+    let mut tx = db.begin_write().map_err(storage)?;
+    tx.set_durability(Durability::Immediate).map_err(storage)?;
+    let read = db.begin_read().map_err(storage)?;
+    let r = RecordReader::from_records(&read, StoreOptions::default())?;
+    r.stage_rebuild(&tx, fields, b, rows)?;
+    drop(r);
+    drop(read);
+    b.check()?;
+    tx.commit().map_err(storage)
+}
+
+fn limits(f: &Fixture) -> Result<(usize, usize)> {
+    let r = RecordReader::open(&f.0)?;
+    let mut work = 3 + EDGES.len();
+    let mut bytes = r.entity_bytes as usize;
+    for (_, src, dst) in EDGES {
+        for id in [Some(dst), (src != dst).then_some(src)]
+            .into_iter()
+            .flatten()
+        {
+            work += 1;
+            bytes += r.nodes.get(id).map_err(storage)?.unwrap().value().len();
+        }
+    }
+    Ok((work, bytes))
+}
+
+fn verify(f: &Fixture) -> Result<()> {
+    let r = RecordReader::open(&f.0)?;
+    let b = Budget::default();
+    r.verify_indexes(&b)?;
+    assert_eq!(
+        r.property_indexes().collect::<Vec<_>>(),
+        [("V", "city", 3, 2)]
+    );
+    assert_eq!(
+        r.get_by_primary_key("V", &json!(3), &b)?.unwrap()["_id"],
+        HIGH
+    );
+    let ids = |direction, after| -> Result<Vec<u64>> {
+        r.adjacent_edges(HIGH, direction, after, &b)?
+            .map(|edge| Ok(edge?["_id"].as_u64().unwrap()))
+            .collect()
+    };
+    assert_eq!(ids(Direction::Out, 0)?, [2, 7, 90, u64::MAX]);
+    assert_eq!(ids(Direction::In, 0)?, [7, 8]);
+    assert_eq!(ids(Direction::Both, 0)?, [2, 7, 8, 90, u64::MAX]);
+    assert_eq!(ids(Direction::Both, 90)?, [u64::MAX]);
+    assert!(ids(Direction::Both, u64::MAX)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rebuild_batches_preserve_sparse_full_width_ids_properties_and_exact_bill() -> Result<()> {
+    let f = fixture()?;
+    let original = Store::open_read_only(&f.0)?.snapshot()?;
+    let (work, bytes) = limits(&f)?;
+    // Simulate a legacy writer that invalidated, but did not erase, all derived tables.
+    {
+        let db = disk::open_maintenance(&f.0)?;
+        let tx = db.begin_write().map_err(storage)?;
+        {
+            let mut meta = tx.open_table(records::META).map_err(storage)?;
+            let mut old = meta
+                .get(records::KEY)
+                .map_err(storage)?
+                .unwrap()
+                .value()
+                .to_vec();
+            assert_eq!(old.pop(), Some(b'\n'));
+            meta.insert(records::KEY, old.as_slice()).map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+    }
+    assert!(!RecordReader::open(&f.0)?.has_indexes());
+    rebuild(&f, Some(&[("V", "city")]), &Budget::new(work, bytes), 2)?;
+    verify(&f)?;
+    for rows in [0, 1, 2, 3, 4, 6, 7, 8, index::REBUILD_ROWS] {
+        let b = Budget::new(work, bytes);
+        rebuild(&f, None, &b, rows)?;
+        assert_eq!(b.tick(1).unwrap_err().stage, "budget");
+        assert_eq!(b.charge(1).unwrap_err().stage, "budget");
+        verify(&f)?;
+    }
+    assert_eq!(Store::open_read_only(&f.0)?.snapshot()?, original);
+    Ok(())
+}
+
+#[test]
+fn failed_rebuild_batches_preserve_previous_definition_and_both_directions() -> Result<()> {
+    let f = fixture()?;
+    let (work, bytes) = limits(&f)?;
+    rebuild(&f, Some(&[("V", "city")]), &Budget::default(), 2)?;
+    for rows in [0, 2, 3, 7] {
+        for b in [Budget::new(work - 1, bytes), Budget::new(work, bytes - 1)] {
+            let err = rebuild(&f, Some(&[]), &b, rows).unwrap_err();
+            assert_eq!(err.stage, "budget");
+            verify(&f)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rebuild_batches_reject_missing_endpoint_even_in_a_same_size_final_row() -> Result<()> {
+    let f = fixture()?;
+    let b = Budget::default();
+    rebuild(&f, Some(&[("V", "city")]), &b, 2)?;
+    let set_source = |src| -> Result<()> {
+        let db = disk::open_maintenance(&f.0)?;
+        let tx = db.begin_write().map_err(storage)?;
+        {
+            let mut table = tx.open_table(records::EDGES).map_err(storage)?;
+            let raw = table
+                .get(u64::MAX)
+                .map_err(storage)?
+                .unwrap()
+                .value()
+                .to_vec();
+            let mut edge: Value = serde_json::from_slice(&raw).unwrap();
+            edge["_src"] = json!(src);
+            let changed = serde_json::to_vec(&edge).unwrap();
+            assert_eq!(changed.len(), raw.len());
+            table
+                .insert(u64::MAX, changed.as_slice())
+                .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    };
+    set_source(HIGH - 1)?;
+    let error = rebuild(&f, Some(&[]), &b, 2).unwrap_err();
+    assert_eq!(error.stage, "storage");
+    // Restore only the entity. All previously committed keys must still match.
+    set_source(HIGH)?;
+    verify(&f)
+}

@@ -4,6 +4,9 @@ use super::*;
 use redb::Durability;
 
 mod endpoints;
+#[cfg(test)]
+#[path = "../tests/rebuild_batches.rs"]
+mod rebuild_batches;
 
 impl RecordReader {
     fn walk(
@@ -87,7 +90,7 @@ impl RecordReader {
         let reader = Self::from_records(&read, options)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(Durability::Immediate).map_err(storage)?;
-        reader.stage_rebuild(&tx, fields, budget)?;
+        reader.stage_rebuild(&tx, fields, budget, index::REBUILD_ROWS)?;
         drop(reader);
         drop(read);
         budget.check()?;
@@ -103,18 +106,27 @@ impl RecordReader {
         tx: &redb::WriteTransaction,
         fields: Option<&[(&str, &str)]>,
         budget: &Budget,
+        batch_rows: usize,
     ) -> Result<()> {
+        budget.check()?;
         let mut meta = tx.open_table(records::META).map_err(storage)?;
         let raw = meta
             .get(records::KEY)
             .map_err(storage)?
             .ok_or_else(inconsistent)?;
-        let mut writer = index::Writer::replacement(tx, &self.catalogue, raw.value(), fields)?;
+        let mut writer = index::Writer::replacement(
+            tx,
+            &self.catalogue,
+            raw.value(),
+            fields,
+            self.info.edges,
+            batch_rows,
+        )?;
         drop(raw);
         self.walk(budget, |kind, _, row| {
-            writer.change(&self.catalogue, kind == RecordKind::Node, row, true)
+            writer.insert(&self.catalogue, kind == RecordKind::Node, row, budget)
         })?;
-        let stamp = writer.seal(self.stamp())?;
+        let stamp = writer.seal(self.stamp(), budget)?;
         meta.insert(records::KEY, stamp.as_slice())
             .map_err(storage)?;
         Ok(())
@@ -156,7 +168,8 @@ fn index_rebuild_process_exit_before_commit_recovers_previous_tables() -> Result
         let reader = RecordReader::from_records(&db.begin_read().map_err(storage)?, options)?;
         let mut tx = db.begin_write().map_err(storage)?;
         tx.set_durability(Durability::Immediate).map_err(storage)?;
-        reader.stage_rebuild(&tx, None, &budget)?;
+        // One full adjacency batch and a trailing self-contained key pair.
+        reader.stage_rebuild(&tx, None, &budget, 2)?;
         // Do not run transaction rollback or database destructors.
         process::exit(73);
     }

@@ -9,7 +9,9 @@ use redb::{
 };
 mod audit;
 mod property;
+mod rebuild;
 pub(super) use audit::{Audit, verify_snapshot};
+pub(super) use rebuild::REBUILD_ROWS;
 
 const PRIMARY: TableDefinition<&[u8], u64> = TableDefinition::new("ix1_primary");
 const OUT: TableDefinition<(u64, u64), ()> = TableDefinition::new("ix1_out");
@@ -225,12 +227,14 @@ impl<'tx> Writer<'tx> {
         graph: &Graph,
         prior: &[u8],
         requested: Option<&[(&str, &str)]>,
-    ) -> Result<Self> {
+        edges: u64,
+        batch_rows: usize,
+    ) -> Result<rebuild::Offline<'tx>> {
         let properties =
             property::Writer::replace(tx, graph, prior.ends_with(WITH_PROPERTIES), requested)?;
         let mut writer = Self::empty(tx)?;
         writer.properties = properties;
-        Ok(writer)
+        Ok(rebuild::Offline::new(writer, edges, batch_rows))
     }
 
     pub(super) fn update_properties(
@@ -316,7 +320,7 @@ impl<'tx> Writer<'tx> {
         self.seal(stamp)
     }
 
-    pub(super) fn seal(mut self, stamp: [u64; 6]) -> Result<Vec<u8>> {
+    fn seal(mut self, stamp: [u64; 6]) -> Result<Vec<u8>> {
         self.check_counts(stamp[3], stamp[4])?;
         let mut encoded = encode(stamp)?;
         if let Some(props) = self.properties {

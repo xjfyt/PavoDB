@@ -43,7 +43,13 @@
 
 逐键核对、重建和 `PointWriter` 打开时的核对都先读完节点，再检查关系。每次遍历仅在当前只读快照内[暂存已核对节点的标签和原始字节数](src/reader/maintenance/endpoints.rs)。从首个节点身份起最多覆盖 1,044,480 个身份，按实际遇到的节点申请 32 KiB 页。标签引用、页表和页数据合计最多 8 MiB，不含分配器开销和 redb 缓存。目录超过 1,024 张表、身份缺号或超出范围、内存申请失败时，按原路径读取相应节点。每条边仍先核对目标，再核对不同的源，检查允许的有向标签对。命中暂存的端点同样扣一步及该节点的全部原始字节，自环只扣一次，平行边逐条计费。核对索引仍逐条检查出边和入边的二元键。可运行 `cargo test --locked -p pavodb-storage maintenance::endpoints` 比较[逐字节和逐步预算边界](src/tests/audit_endpoints.rs)。
 
-构建期间取消、超预算或记录损坏会丢弃整批暂存修改。进入最终提交后不承诺可取消。若同步阶段报错或进程中断，结果未知，先在副本上用现有库模式重开完成恢复，再关闭并执行 `verify`。不得将命令失败解释为已回滚，也不得绕过无效记录或未知格式强制覆盖。
+离线重建及替换属性索引从空的派生表开始。[邻接写入](src/index/rebuild.rs)在关系数达到 262,144 时才分批。每批最多存放 262,144 个三元组，每项为实际的源、目标和关系身份，各占一个 u64。三元组共占至多 6 MiB，另计端点暂存、分配器开销、排序栈和每句柄 16 MiB 的 redb 缓存。首次遇到已核对的边时只尝试一次分配。申请失败或关系数不足一批时沿用逐边写入。普通提交、点写、只读核对、主键和属性键的处理顺序保持不变。
+
+每批复用同一数组，先按源和关系身份原地排序写出边，再按目标和关系身份排序写入边。批尾不足整批也写完才核对行数和封印。每次插入都要求键之前不存在。删除产生的空洞不补号，自环双向各写一次，平行边逐条写入。这样能减少同页反复读写，代价是每批两次排序。不同批次仍可能再次读写同一页，文件长度和设备写入量需单独测量。
+
+重建含 N 个节点、E 条关系和 L 条自环时，工作预算共扣 `N + 3E - L` 步。字节预算扣除节点和关系原始值，加上每条关系读取的端点原始值，自环只加一次。目录、排序和写键不额外扣费。每次排序前、每次写邻接键前、封印前及最终提交前检查取消，排序期间需等本次排序返回。批内同时存在多个错误时，最先报告的错误可能随写入顺序而变化。
+
+构建期间取消、超预算、记录损坏或写键失败会丢弃整批暂存修改，不在已有部分修改的事务中重试。进入最终提交后不承诺可取消。若同步阶段报错或进程中断，结果未知，先在副本上用现有库模式重开完成恢复，再关闭并执行 `verify`。不得将命令失败解释为已回滚，也不得绕过无效记录或未知格式强制覆盖。
 
 ## 四、按需增加节点属性索引
 
@@ -75,3 +81,29 @@ python3 -m unittest discover -s tools/bench -p test_property_indexes.py
 ```
 
 [测量结果](../../tools/bench/property_indexes.py)包含每步墙钟时间、文件增长、进程峰值和进程读写字节。`writeRatio` 为选配属性与基本索引的全部普通更新进程写入量之比，单列旧写者和重建。Windows 用 `GetProcessIoCounters` 和峰值工作集，Linux 用 `/proc/pid/io` 的 `rchar/wchar` 和 `wait4` 峰值 RSS。进程计数包含标准输出等其他 I/O，不代表存储设备实际写入量。Linux 还单列内核记账的存储读写量。调用时直接传可执行文件，避免计入启动包装程序。
+
+### 2、离线重建的分批写入
+
+运行 `cargo test --locked -p pavodb-storage rebuild_batches`，检查[预算、稀疏身份和损坏记录](src/tests/rebuild_batches.rs)及[分配失败、取消和重复键](src/tests/rebuild_writer.rs)。中图对照按[固定图负载](../../tools/bench/workload.md)构建基线和候选程序。每种分布先生成一份无索引的关闭后源库。每轮只在独立副本上运行一次重建，全部重建结束后用基线程序逐库执行 `verify`。
+
+以下为一份副本的复验命令。`DIST` 取 `uniform` 或 `long-tail`。`SRC` 和 `RUN` 分别为新的源目录和副本目录。重复时只生成一次同分布源库，每轮更换 `RUN`。指定对应版本的 `CLI` 和 `REV`，生成器 `SEED` 和只读程序 `CHECK` 均使用 `BASE` 版本。
+
+```bash
+python3 tools/bench/limit_worker.py 128 workload --scale medium --distribution "$DIST" --stage seed --workspace "$SRC" --report "$SRC.json" --seed-worker "$SEED" --revision "$BASE"
+python3 -c "import shutil,sys; shutil.copytree(sys.argv[1],sys.argv[2])" "$SRC" "$RUN"
+python3 tools/bench/limit_worker.py 128 workload --scale medium --distribution "$DIST" --stage rebuild --workspace "$RUN" --report "$RUN-rebuild.json" --cli "$CLI" --revision "$REV"
+python3 tools/bench/limit_worker.py 128 workload --scale medium --distribution "$DIST" --stage verify --workspace "$RUN" --report "$RUN-verify.json" --worker "$CHECK" --revision "$BASE"
+```
+
+Windows 11 x64、Rust 1.98.1 release、每进程 128 MiB 提交量上限、种子 42、10 万节点和 100 万关系。基线 A 为 `585a2fb`，B 为本节的 6 MiB 分批写入。均匀图串行顺序 ABBA，长尾图 BAAB。下表取每组两次重建进程的中位数，工作集取两次峰值的最大值。读写量按十进制 MB 统计，含进程开关库及输出。系统页缓存未清空。
+
+| 分布 | 版本 | 用时（秒） | 进程读取（MB） | 进程写入（MB） | 峰值工作集（MiB） |
+|---|---|---:|---:|---:|---:|
+| 均匀 | A | 26.11 | 4418.95 | 4249.12 | 29.44 |
+| 均匀 | B | 6.01 | 334.16 | 163.43 | 34.31 |
+| 长尾 | A | 28.08 | 4381.29 | 4211.62 | 29.32 |
+| 长尾 | B | 5.44 | 334.10 | 163.95 | 34.19 |
+
+8 次重建均完成，基线程序对 8 份结果逐库全扫描及逐键校验均通过，校验前后摘要一致。两种版本重建后的均匀和长尾文件长度分别为 145,756,184 和 145,690,648 字节。文件长度未反映事务期间的磁盘峰值。上述结果仅对应两种中图样本，每次重建单独统计，不计入读写查询的请求数。
+
+另用 1 万节点、10 万关系的均匀小图对照逐边写入。A、B 各重建一次，进程写入均为 5,138,978 字节。两份重建产物的 SHA-256 相同，基线程序复验均通过。该样本仅用于核对小图行为。
