@@ -36,3 +36,14 @@
 返回 `None` 表示无需刷新。其余情况给出当前非空图中复用数 `reused` 和重算数 `recomputed`。未返回的旧图不计入二者。证明按图排列，单图内保留原始证据顺序，结论按四元组排序。所有下标仅在所属返回值内有效。
 
 运行 `cargo test --locked -p pavodb-knowledge --test graph_refresh`，核对更新与全量重算的证据、所有证明、结论和社区。用例涵盖撤权导致的下标移动、同一事实更换来源、重复证据、循环、历史分叉、规则和时点变更以及预算失败。
+
+## 五、更新与重建对照
+
+[固定负载](../../crates/pavodb-knowledge/examples/proof_refresh.rs)使用内存账本和 16 个彼此独立的命名图。每个图含两条重复声明、一个菱形子属性层级和一条回边。轮流修改一个图，删掉或恢复其中一个上级关系。修改后先验证旧索引拒绝服务，随后在**同一新检查点**交替先执行局部刷新或完整构建，再单独执行按需推理。每次核验 15 个分区复用、1 个重算。三个入口的证据、证明和结论必须全部相同，两种索引的覆盖和社区相同。改动图指定结论在两个和四个支持之间切换。
+
+```bash
+cargo test --locked -p pavodb-knowledge --example proof_refresh
+cargo run --release --locked -p pavodb-knowledge --example proof_refresh
+```
+
+前者复核两整轮。后者先预热 5 次，再逐次记录 1,000 个更新后的结果，最后输出 JSON。三列时延都以纳秒计，保留原始值和最近秩 p50、p95、p99、最大值。`refreshNs` 包含证明复用与其余视图更新，`buildNs` 包含新建整套视图，`inferenceOnlyNs` 只做一次按需推理。提交、时延之外的断言和旧索引拒绝均不包含在内。该负载未模拟跨图规则、并发请求或磁盘吞吐。
