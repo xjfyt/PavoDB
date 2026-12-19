@@ -1,0 +1,11 @@
+[package]
+name = "pavodb-language"
+description = "PavoDB single-statement Cypher parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pavodb-contracts = { path = "../contracts" }

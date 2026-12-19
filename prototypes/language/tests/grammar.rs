@@ -1,0 +1,189 @@
+use pavodb_contracts::*;
+use pavodb_language::parse;
+
+fn clauses(text: &str) -> Vec<Clause> {
+    let Statement::Query(clauses) = parse(text).unwrap() else {
+        panic!("expected query")
+    };
+    clauses
+}
+
+#[test]
+fn ddl_keeps_declaration_and_endpoint_order() {
+    let Statement::CreateTable{schema,if_not_exists}=parse(
+        "CrEaTe NODE TABLE IF NOT EXISTS V(id INTEGER, label STRING, active Bool, PRIMARY KEY(id));"
+    ).unwrap() else{panic!()};
+    assert!(if_not_exists);
+    assert_eq!(schema.primary_key.as_deref(), Some("id"));
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|f| f.ty.as_str())
+            .collect::<Vec<_>>(),
+        ["INT64", "STRING", "BOOLEAN"]
+    );
+    let Statement::CreateTable { schema, .. } =
+        parse("CREATE REL TABLE E(FROM V TO W, FROM V TO V, weight FLOAT)").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        schema.endpoints,
+        vec![("V".into(), "W".into()), ("V".into(), "V".into())]
+    );
+    assert_eq!(schema.fields[0].ty, "DOUBLE");
+}
+
+#[test]
+fn parameters_unicode_and_literal_boundaries() {
+    let statement = clauses(
+        r#"CREATE (:`图``谱` {编号:$编号, label:'O''Neil; // \u5317\U0001F99A', hint:null}),
+        (:V {id:-9223372036854775808}),(:V {id:9223372036854775807}) /* ; */;"#,
+    );
+    let Clause::Create(nodes) = &statement[0] else {
+        panic!()
+    };
+    assert_eq!(nodes[0].start.label.as_deref(), Some("图`谱"));
+    assert_eq!(nodes[0].start.props[0].1, Expr::Param("编号".into()));
+    assert_eq!(
+        nodes[0].start.props[1].1,
+        Expr::Literal(json!("O'Neil; // 北🦚"))
+    );
+    assert_eq!(nodes[0].start.props[2].1, Expr::Literal(Value::Null));
+    assert_eq!(nodes[1].start.props[0].1, Expr::Literal(json!(i64::MIN)));
+    assert_eq!(nodes[2].start.props[0].1, Expr::Literal(json!(i64::MAX)));
+}
+
+#[test]
+fn pattern_list_and_direction() {
+    let statement = clauses(
+        "MATCH (a:V),(b:V) WHERE a.id=1 AND b.id=2 CREATE (a)-[:E]->(b), (b)<-[r:E {w:.5}]-(a)",
+    );
+    let Clause::Match {
+        patterns,
+        filter: Some(Expr::Binary(_, op, _)),
+        ..
+    } = &statement[0]
+    else {
+        panic!()
+    };
+    assert_eq!(op, "AND");
+    assert_eq!(patterns.len(), 2);
+    let Clause::Create(edges) = &statement[1] else {
+        panic!()
+    };
+    assert_eq!(edges[0].hops[0].0.direction, Direction::Out);
+    assert_eq!(edges[1].hops[0].0.direction, Direction::In);
+}
+
+#[test]
+fn path_modes_and_optional() {
+    for (text, mode) in [
+        ("", Mode::Walk),
+        ("TRAIL", Mode::Trail),
+        ("ACYCLIC", Mode::Acyclic),
+        ("SHORTEST", Mode::Shortest),
+        ("ALL SHORTEST", Mode::AllShortest),
+    ] {
+        let statement = clauses(&format!(
+            "OPTIONAL MATCH p=(a)-[:E* {text} 0..3]->(b)--() RETURN p"
+        ));
+        let Clause::Match {
+            patterns,
+            optional: true,
+            ..
+        } = &statement[0]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            patterns[0].hops[0].0.range,
+            Some(Range {
+                mode,
+                min: 0,
+                max: Some(3)
+            })
+        );
+        assert_eq!(patterns[0].hops[1].0.direction, Direction::Both);
+    }
+}
+
+#[test]
+fn projections_and_precedence() {
+    let statement = clauses(
+        "UNWIND [1,2] AS x WITH x WHERE NOT x IS NULL RETURN DISTINCT x + 2 * 3, count(*) AS n ORDER BY n DESC SKIP 0 LIMIT $limit // end",
+    );
+    let Clause::With(proj) = &statement[1] else {
+        panic!()
+    };
+    assert!(matches!(&proj.filter,Some(Expr::Unary(op,_)) if op=="NOT"));
+    let Clause::Return(proj) = &statement[2] else {
+        panic!()
+    };
+    assert!(proj.distinct && proj.order[0].1);
+    assert_eq!(proj.items[0].1, "x + 2 * 3");
+    let Expr::Binary(_, op, rhs) = &proj.items[0].0 else {
+        panic!()
+    };
+    assert_eq!(op, "+");
+    assert!(matches!(rhs.as_ref(),Expr::Binary(_,op,_) if op=="*"));
+    assert_eq!(proj.items[1].1, "n");
+    assert_eq!(proj.limit, Some(Expr::Param("limit".into())));
+}
+
+#[test]
+fn updates_and_introspection() {
+    assert!(matches!(
+        &clauses("MATCH (a:V) MERGE (a)-[:E]->(a)")[1],
+        Clause::Merge(_)
+    ));
+    assert!(matches!(
+        &clauses("MATCH (a) DETACH DELETE a")[1],
+        Clause::Delete { detach: true, .. }
+    ));
+    let Statement::Call { name, args } = parse("CALL table_info('V') RETURN *").unwrap() else {
+        panic!()
+    };
+    assert_eq!(name, "table_info");
+    assert_eq!(args, vec![Expr::Literal(json!("V"))]);
+}
+
+#[test]
+fn rejects_incomplete_or_ambiguous_input() {
+    let bad = parse("RETURN '中', ?").unwrap_err();
+    assert_eq!(bad.stage, "parse");
+    assert!(bad.message.contains("byte 14:"), "{bad}");
+    for input in [
+        "",
+        "// nothing",
+        "CALL show_tables() RETURN name",
+        "MATCH (a)",
+        "CREATE (:V {id:1,id:2})",
+        "RETURN 1; CREATE ()",
+        "RETURN 1;;",
+        "RETURN 'oops",
+        "RETURN /*",
+        "RETURN 1e+",
+        "RETURN 1e9999",
+        "RETURN 9223372036854775808",
+        "RETURN -9223372036854775809",
+        "MATCH ()-[:E*4..2]-() RETURN *",
+        "CREATE NODE TABLE V(id INT PRIMARY KEY,PRIMARY KEY(id))",
+        "CREATE REL TABLE E(foo INT)",
+    ] {
+        assert_eq!(parse(input).unwrap_err().stage, "parse", "{input}");
+    }
+}
+
+#[test]
+fn bounded_input_and_recursion() {
+    for input in [
+        " ".repeat(1_048_577),
+        format!("RETURN {}0", "-".repeat(1000)),
+        format!("RETURN {}1", "1+".repeat(1000)),
+        format!("RETURN {}1{}", "[".repeat(1000), "]".repeat(1000)),
+    ] {
+        assert!(parse(&input).is_err());
+    }
+}

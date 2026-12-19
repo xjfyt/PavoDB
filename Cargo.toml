@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pavodb", "prototypes/contracts"]
+members = ["crates/pavodb", "prototypes/contracts", "prototypes/language"]
 default-members = ["crates/pavodb"]
 resolver = "3"
 
