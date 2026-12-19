@@ -39,9 +39,9 @@ class NativeClients(unittest.TestCase):
             self.assertEqual(args[0], "cl.exe")
             self.assertEqual(build.call_args.kwargs["cwd"], tmp)
             self.assertIn("/std:c11", args)
-            self.assertIn(target / "pavodb_ffi.dll.lib", args)
+            self.assertEqual(args[args.index("/link") + 1:], [target / "pavodb_ffi.dll.lib"])
             exe = tmp / "pavodb-embed.exe"
-            self.assertIn(f"/Fe{exe}", args)
+            self.assertIn(f"/Fe{exe}", args[:args.index("/link")])
             self.assertEqual(run.call_args.args[0], [exe])
             self.assertEqual((tmp / dll.name).read_bytes(), b"fixture")
 

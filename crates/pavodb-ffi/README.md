@@ -2,7 +2,7 @@
 
 > **对应代码** — [C 头文件](include/pavodb.h) · [实现](src/lib.rs) · [C11 示例](tests/embed.c) · [Python ctypes 示例](tests/smoke.py)
 > **维护提示** — 变更导出符号、布局、所有权、事务或 JSON 合同时同步维护本页和两个客户端。破坏二进制兼容性的更改需新建版本。
-> **最后验证** — 2026-12-19（macOS arm64，运行验证另见[实施台账](../../docs/08-progress/01-status.md)）
+> **最后验证** — 2026-12-20（Windows x64，运行验证另见[实施台账](../../docs/08-progress/01-status.md)）
 
 ## 一、构建与接入
 
@@ -19,7 +19,7 @@ python3 crates/pavodb-ffi/tests/coexist.py target/debug
 python3 -m unittest discover -s crates/pavodb-ffi/tests
 ```
 
-Windows 在匹配架构的 Visual Studio 开发者 PowerShell 内执行，需要支持 `/std:c11` 的 `cl.exe`、Windows SDK、`dumpbin.exe` 与 Rust MSVC 工具链。Linux 和 Windows 均待真机验收。此清单未覆盖 MinGW。
+Windows 在匹配架构的 Visual Studio 开发者 PowerShell 内执行，需要支持 `/std:c11` 的 `cl.exe`、Windows SDK、`dumpbin.exe` 与 Rust MSVC 工具链。使用 `/TC` 编译 C11 客户端时，把导入库放在 `/link` 后面，避免编译器按 C 源文件读取库。此清单未覆盖 MinGW。
 
 ```powershell
 cargo build --locked -p pavodb-ffi

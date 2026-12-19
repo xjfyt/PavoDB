@@ -34,7 +34,7 @@ def compile_command(library, exe):
         # Cargo's MSVC cdylib emits an import library alongside the DLL.
         imports = library.with_name(library.name + ".lib")
         return ["cl.exe", "/nologo", "/std:c11", "/utf-8", "/TC", "/W4", "/WX",
-                f"/I{include}", source, imports, f"/Fe{exe}"]
+                f"/I{include}", source, f"/Fe{exe}", "/link", imports]
     origin = "@loader_path" if sys.platform == "darwin" else "$ORIGIN"
     return [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-I", include, source, "-L", library.parent, "-lpavodb_ffi",
