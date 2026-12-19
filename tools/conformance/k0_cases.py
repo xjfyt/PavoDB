@@ -20,6 +20,15 @@ SCALARS = [
 ]
 
 
+NUMERIC = [
+    ("hex-negative", "-0x1e2", -482),
+    ("octal", "0o755", 493),
+    ("power-left", "2 ^ 3 ^ 2", 64.0),
+    ("power-sign", "-3 ^ 2", 9.0),
+    ("power-multiply", "2 * 3 ^ 2", 18.0),
+]
+
+
 LISTS = [
     ("list-select", "[x IN [0,1,2] WHERE x > 0 | 4 / x]", [4, 2]),
     ("list-null-input", "[x IN null | x]", None),

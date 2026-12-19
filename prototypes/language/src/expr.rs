@@ -19,6 +19,7 @@ fn operator(s: &str) -> Option<(u8, &'static str)> {
         (7, "*"),
         (7, "/"),
         (7, "%"),
+        (8, "^"),
         (9, "IS"),
         (9, "IN"),
         (9, "CONTAINS"),
@@ -231,6 +232,19 @@ impl Parser<'_> {
         let signed = negative || self.take("+");
         if self.token().kind == Kind::Number {
             // Combine sign before integer conversion so i64::MIN is representable.
+            if self.raw().starts_with("0x") || self.raw().starts_with("0o") {
+                let radix = if self.raw().starts_with("0x") { 16 } else { 8 };
+                let digits = &self.raw()[2..];
+                let signed = if negative {
+                    format!("-{digits}")
+                } else {
+                    digits.to_owned()
+                };
+                let number = i64::from_str_radix(&signed, radix)
+                    .map_err(|_| syntax(start, "INT64 out of range"))?;
+                self.pos += 1;
+                return Ok(Expr::Literal(Value::from(number)));
+            }
             let raw = if negative {
                 format!("-{}", self.raw())
             } else {
@@ -254,7 +268,7 @@ impl Parser<'_> {
         }
         if signed {
             let op = if negative { "-" } else { "+" };
-            return Ok(Expr::Unary(op.into(), Box::new(self.binary(8, depth)?)));
+            return Ok(Expr::Unary(op.into(), Box::new(self.binary(9, depth)?)));
         }
         let name = self.ident()?;
         if self.take("(") {

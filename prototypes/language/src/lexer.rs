@@ -22,6 +22,23 @@ fn decimal(s: &str) -> usize {
 
 // Keep the two dots in a path interval separate from the decimal point.
 fn number(s: &str, start: usize) -> Result<usize> {
+    if s.starts_with("0x") || s.starts_with("0o") {
+        let hex = s.starts_with("0x");
+        let n = 2 + s.as_bytes()[2..]
+            .iter()
+            .take_while(|&&b| {
+                if hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    matches!(b, b'0'..=b'7')
+                }
+            })
+            .count();
+        if n == 2 || s.as_bytes().get(n).is_some_and(u8::is_ascii_alphanumeric) {
+            return Err(syntax(start + n, "invalid integer literal"));
+        }
+        return Ok(n);
+    }
     let mut n = decimal(s);
     if s[n..].starts_with('.') && s.as_bytes().get(n + 1).is_some_and(u8::is_ascii_digit) {
         n += 1;
@@ -134,7 +151,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token>> {
             {
                 (Kind::Symbol, 2)
             }
-            c if "()[]{}.,;:$*+-/%=<>|".contains(c) => (Kind::Symbol, 1),
+            c if "()[]{}.,;:$*+-/%=<>|^".contains(c) => (Kind::Symbol, 1),
             _ => return Err(syntax(start, "unexpected character")),
         };
         if tokens.len() >= 65_536 {

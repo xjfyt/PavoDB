@@ -62,7 +62,7 @@ python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-lo
 
 [语言探针](k0_cases.py)由 `expressions.py --suite language` 和 `cypher.py --suite language` 共用。前者需分别指定 Kuzu 和 Ladybug，后者可选独立回环 Neo4j。均需提供 `--runner` 和新建的 `--report` 路径。量词短路、NULL、映射和切片等断言独立于 40 项主矩阵和默认 13 组对照。差异仍产生非零退出码。
 
-`--suite lists` 覆盖列表推导、拼接、排序和采样。采样只比较每个值均处于 [0, 1) 区间的断言。
+`--suite lists` 覆盖列表推导、拼接、排序和采样。采样只比较每个值均处于 [0, 1) 区间的断言。`--suite numeric` 验证八进制、十六进制和乘方结合顺序。
 
 两者的 `--suite temporal` 使用[启用时态特性的运行器](../../prototypes/execution/TEMPORAL.md)，投影普通标量验证历法、亚秒、夏令时、时间戳与截断。另运行 `python3 tools/conformance/temporal_replay.py --runner target/release/pavo-runner --report "$work/temporal.json"`。该工具启动两个独立 Rust 进程，先在 Python 端核验导出的类型及完整 ISO 串，再以参数回导给第二个进程，逐值比较类型与精度。覆盖夏令时重叠的两个偏移和纪元前一纳秒。
 

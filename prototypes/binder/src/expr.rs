@@ -131,10 +131,11 @@ impl Kind {
                 right.expect(&Self::String, op)?;
                 Ok(Self::String)
             }
-            "+" | "-" | "*" | "/" | "%" => {
+            "+" | "-" | "*" | "/" | "%" | "^" => {
                 self.expect(&Self::Double, op)?;
                 right.expect(&Self::Double, op)?;
                 Ok(match (self, right) {
+                    _ if op == "^" => Self::Double,
                     (Self::Double, _) | (_, Self::Double) => Self::Double,
                     (Self::Int, Self::Int) if op != "/" => Self::Int,
                     _ => Self::Dynamic,

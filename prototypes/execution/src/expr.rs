@@ -213,6 +213,11 @@ fn binary(a: Value, op: &str, b: Value) -> Result<Value> {
         "+" if a.is_string() && b.is_string() => {
             Value::from(format!("{}{}", a.as_str().unwrap(), b.as_str().unwrap()))
         }
+        "^" => float(
+            a.as_f64()
+                .ok_or_else(invalid)?
+                .powf(b.as_f64().ok_or_else(invalid)?),
+        )?,
         _ => {
             if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
                 return integer(match op {
