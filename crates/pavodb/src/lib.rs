@@ -10,6 +10,10 @@
 //! ```
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "analytics")]
+mod index;
+#[cfg(feature = "analytics")]
+pub use index::SearchIndex;
 mod parameters;
 mod procedures;
 mod unions;

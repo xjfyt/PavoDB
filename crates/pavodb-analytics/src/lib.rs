@@ -1,6 +1,7 @@
 //! Deterministic in-process procedures over one transaction snapshot.
 #![forbid(unsafe_code)]
 use pavodb_contracts::*;
+pub mod index;
 mod projection;
 pub use projection::{ArcEdge, Projection};
 

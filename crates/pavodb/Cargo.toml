@@ -1,6 +1,6 @@
 [package]
 name = "pavodb"
-description = "PavoDB embedded graph database project (M1 prototype)"
+description = "PavoDB embedded graph database project (development preview)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,3 +18,7 @@ pavodb-analytics = { path = "../pavodb-analytics", optional = true }
 [features]
 default = ["analytics"]
 analytics = ["dep:pavodb-analytics"]
+
+[[example]]
+name = "indexed_search"
+required-features = ["analytics"]
