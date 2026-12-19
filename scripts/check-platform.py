@@ -296,8 +296,11 @@ def run(args, work):
                               files["pavodb-server"]]), artifacts=["pavodb-server"])
     step("python", lambda c: c([PYTHON, "-m", "unittest", "discover", "-s", "tools/python"]),
          ["rustc"], ["pavo-runner"])
-    step("viewer", lambda c: c([PYTHON, "prototypes/hosts/test_viewer.py", "--runner", runner]),
-         artifacts=["pavo-runner"])
+    def viewer(call):
+        call([PYTHON, "prototypes/hosts/test_viewer_transport.py"])
+        call([PYTHON, "prototypes/hosts/test_viewer.py", "--runner", runner])
+
+    step("viewer", viewer, artifacts=["pavo-runner"])
 
     for name, script, options in [("jsonl", "bench", ["--smoke"]),
                                   ("commit-crash", "commit_crash", [])]:

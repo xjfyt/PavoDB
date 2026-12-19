@@ -11,6 +11,7 @@
 cargo build --locked -p pavodb-runner
 python3 prototypes/hosts/viewer.py --ui viewer --runner target/debug/pavo-runner --database sample.pavo
 python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
+python3 prototypes/hosts/test_viewer_transport.py
 ```
 
 测试命令用临时文件创建独立的 9 点 12 边图，含平行边、自环和反向边。可在命令末尾加 `C37` 单独复查邻居。C36–40 走真实运行器与 HTTP，浏览器交互见第三节，未覆盖 AtlasGraph 原客户端。
@@ -25,7 +26,7 @@ python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
 - `viewer` 增加本地静态资源与 `GET /api/config`。用 JSON 对象 `{}` 调用 `POST /api/connect_db` 和 `POST /api/get_schema_stats`。
 - `POST /api/execute_cypher` 只接收 `{"request":{"template":"nodes","label":"Person"}}` 这类模板。支持 nodes 可选 label、relationships 可选 type、neighbors 必填 ids 数组、search 必填 text 和 stats。拒绝路径、任意 Cypher 和额外字段。搜索属性为 name、code、id。
 - 沿用 AtlasGraph 的节点、边、列、行及 truncated 结构。内部身份分别加 `n:` 和 `r:` 前缀。超出 JS 安全整数的属性用 `{"$int64":"…"}`。原 AtlasGraph Web 的引擎识别逻辑仍需单独适配。
-- 上限为 2000 节点、4000 边、运行器单行 8 MiB、启动查询 30 秒。超限拒绝启动。查询返回前 25 个节点或 50 条关系，表格和 JSON 显示最近一次结果。点击节点展开时合并画布，初始关系图不展示孤点。HTTP 请求体上限 8 KiB，结果超过 2 MiB 拒绝返回。
+- 上限为 2000 节点、4000 边、运行器单行 8 MiB、启动查询 30 秒。超限拒绝启动。查询返回前 25 个节点或 50 条关系，表格和 JSON 显示最近一次结果。点击节点展开时合并画布，初始关系图不展示孤点。HTTP 请求体上限 8 KiB，结果超过 2 MiB 拒绝返回。POST 只接受唯一、有效的 `Content-Length`，不接受分块传输。界面关闭或拒绝访问时，先返回 404 或 403，再丢弃长度明确且未超限的请求体，避免 Windows 在对端读取响应前复位连接。
 
 ## 三、交互复核
 

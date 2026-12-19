@@ -187,15 +187,36 @@ def serve(snapshot, port=0):
             self.end_headers()
             self.wfile.write(body)
 
+        def post_body(self):
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or self.headers.get("Transfer-Encoding") is not None:
+                return None
+            raw = lengths[0].strip(" \t")
+            if not raw.isascii() or not raw.isdecimal():
+                return None
+            digits = raw.lstrip("0")
+            if not digits or len(digits) > 4 or int(digits) > 8192:
+                return None
+            length = int(digits)
+            data = self.rfile.read(length)
+            return data if len(data) == length else None
+
+        def reject(self, status, message):
+            self.reply(status, {"error": message})
+            if self.command == "POST":
+                # Closing with unread data can reset a Windows loopback connection.
+                # Discard only a bounded, unambiguous body. Never parse a refused request.
+                self.post_body()
+
         def dispatch(self):
             host = f"127.0.0.1:{self.server.server_port}"
             if (self.headers.get_all("Host") != [host] or
                     self.headers.get_all("Origin", ["http://" + host]) != ["http://" + host]):
-                return self.reply(403, {"error": "仅允许同源访问"})
+                return self.reject(403, "仅允许同源访问")
             if self.command == "GET" and self.path == "/health":
                 return self.reply(200, {"ok": True})
             if snapshot is None:
-                return self.reply(404, {"error": "界面关闭"})
+                return self.reject(404, "界面关闭")
             if self.command == "GET":
                 if self.path in ASSETS:
                     file, mime = ASSETS[self.path]
@@ -206,11 +227,10 @@ def serve(snapshot, port=0):
                                                 capabilities=["snapshot", "browse"]))
                 return self.reply(404, {"error": "未知路径"})
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if (not 0 < length <= 8192 or self.headers.get_content_type() != "application/json"
-                        or self.headers.get("Transfer-Encoding") is not None):
+                body = self.post_body()
+                if body is None or self.headers.get_content_type() != "application/json":
                     raise ValueError
-                payload = json.loads(self.rfile.read(length).decode())
+                payload = json.loads(body.decode())
                 if self.path == "/api/connect_db" and payload == {}:
                     result = dict(read_only=True, auto_created=False)
                 elif self.path == "/api/get_schema_stats" and payload in ({}, {"dbType": "pavodb"}):
