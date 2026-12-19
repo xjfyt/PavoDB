@@ -44,6 +44,23 @@ def check_file(metadata, expected):
             re.fullmatch("[0-9a-f]{64}", metadata["sha256"]), "invalid graph identity")
 
 
+def check_targets(stage, item, expected, record):
+    # Recompute from quantiles already checked against the raw samples.
+    # A slow but valid measurement must retain its real outcome.
+    if (stage == "read" and expected["nodes"] == SIZES["medium"]
+            and item["status"] == "complete"):
+        ops = record["operations"]
+        targets = {
+            "pointP95AtMost2ms": ops["point"]["latencyNs"]["p95"] <= 2_000_000,
+            "twoHopP95AtMost30ms": ops["twoHop"]["latencyNs"]["p95"] <= 30_000_000,
+        }
+        if "provisionalTargets" in item:
+            exact(item["provisionalTargets"], targets, "medium read targets")
+        record["provisionalTargets"] = targets
+    else:
+        require("provisionalTargets" not in item, "unexpected targets for this stage")
+
+
 def check_stage(stage, item, expected):
     require(item["status"] in ("complete", "failed"), "unfinished stage")
     record = {key: item[key] for key in ("status", "counts", "process", "executableSha256")}
@@ -69,8 +86,6 @@ def check_stage(stage, item, expected):
                 for op, series in operations.items()}
         if result:
             record["details"] = result
-        if "provisionalTargets" in item:
-            record["provisionalTargets"] = item["provisionalTargets"]
     else:
         counts = empty_counts(stage, SAMPLES)
         require(item["status"] == "failed" and bool(item.get("error")), "missing worker evidence")
@@ -81,6 +96,7 @@ def check_stage(stage, item, expected):
                 "successful stage has failures")
     else:
         record["error"] = item["error"]
+    check_targets(stage, item, expected, record)
     return record
 
 
@@ -123,6 +139,13 @@ def summarize(paths, track):
             exact(binaries.setdefault(binary, item["executableSha256"]), item["executableSha256"],
                   f"{binary} binary changed")
             row = check_stage(stage, item, data["input"])
+            if "logicalBytesExceedDeclaredLimit" in item:
+                require(stage in ("point", "verify") and row["status"] == "complete",
+                        "unexpected logical size comparison")
+                details = row["details"]
+                logical = (details["point"] if stage == "point" else details)["logicalBytes"]
+                exact(item["logicalBytesExceedDeclaredLimit"], logical > data["externalLimitBytes"],
+                      "logical size comparison")
             row.update(reportSha256=digest, externalLimitBytes=data["externalLimitBytes"])
             seen[stage] = (row, item.get("fileBefore"), item.get("fileAfter"))
         exact(data["totals"], add_counts(v["counts"] for v in data["stages"].values()),
