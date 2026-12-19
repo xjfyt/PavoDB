@@ -334,6 +334,24 @@ impl Binder<'_> {
         }
         use Kind::*;
         #[cfg(feature = "temporal")]
+        if matches!(
+            name,
+            "duration.between" | "duration.inmonths" | "duration.indays" | "duration.inseconds"
+        ) {
+            if args.len() != 2 {
+                return Err(invalid("duration difference requires two temporal values"));
+            }
+            for arg in args {
+                let ty = self.infer(scope, arg, false)?;
+                if !matches!(ty, Temporal(_) | Null | Dynamic)
+                    || ty == Temporal(TemporalKind::Duration)
+                {
+                    return Err(invalid("expected a date or time"));
+                }
+            }
+            return Ok(Temporal(TemporalKind::Duration));
+        }
+        #[cfg(feature = "temporal")]
         if let Some(kind) = name
             .strip_suffix(".truncate")
             .and_then(TemporalKind::from_name)

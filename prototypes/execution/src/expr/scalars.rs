@@ -170,6 +170,13 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
         }
     }
     #[cfg(feature = "temporal")]
+    if matches!(
+        name,
+        "duration.between" | "duration.inmonths" | "duration.indays" | "duration.inseconds"
+    ) {
+        return super::temporal::difference(name, &args, budget);
+    }
+    #[cfg(feature = "temporal")]
     if let Some(kind) = name
         .strip_suffix(".truncate")
         .and_then(TemporalKind::from_name)

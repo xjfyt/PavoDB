@@ -1,10 +1,12 @@
 //! Optional temporal values. Keep civil time, offset and the zone identifier
 //! separate. Nothing here consults the machine clock or the system timezone.
+mod difference;
 mod duration;
 mod fields;
 mod iso;
 mod truncate;
 
+pub(super) use difference::apply as difference;
 pub(super) use truncate::apply as truncate;
 
 use duration::Duration;

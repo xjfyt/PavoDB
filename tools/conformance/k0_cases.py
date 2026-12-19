@@ -78,6 +78,26 @@ LISTS = [
 ]
 
 
+DIFFERENCES = [
+    ("calendar-remainder", "toString(duration.between(date('2024-02-29'),date('2025-02-28')))",
+                           "P11M30D"),
+    ("whole-months", "duration.inMonths(date('2024-01-31'),date('2024-02-29')).months", 0),
+    ("reverse-calendar", "toString(duration.between(localdatetime('2024-03-01T01:00'),"
+                         "localdatetime('2024-01-31T23:59')))", "P-1MT-1H-1M"),
+    ("whole-days", "duration.inDays(localdatetime('2024-01-31T23:59'),"
+                   "localdatetime('2024-03-01T01:00')).days", 29),
+    ("daylight-spring", "duration.inSeconds(datetime('2024-03-09T12:00[America/New_York]'),"
+                        "datetime('2024-03-10T12:00[America/New_York]')).hours", 23),
+    ("daylight-autumn", "duration.inSeconds(datetime('2024-10-27T00:00[Europe/Paris]'),"
+                        "date('2024-10-28')).hours", 25),
+    ("mixed-offset", "toString(duration.between(datetime('2024-03-01T02:00+01:00'),"
+                     "datetime('2024-04-01T01:00-02:00')))", "P1MT2H"),
+    ("negative-delta", "duration.inSeconds(localtime('00:00:00.000000001'),"
+                       "localtime('00:00')).nanoseconds", -1),
+    ("null-delta", "duration.between(null,null)", None),
+]
+
+
 DURATION = [
     ("elapsed-zero", "toString(duration({minutes:1,seconds:-60}))", "PT0S"),
     ("elapsed-negative", "toString(duration('PT-60.1S'))", "PT-1M-0.1S"),

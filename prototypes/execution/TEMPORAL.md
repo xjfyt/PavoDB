@@ -60,7 +60,13 @@ RETURN datetime({date:day,time:clock,timezone:'Asia/Shanghai'});
 
 不同期间的大小比较返回 NULL，`ORDER BY` 按上述平均月长度给出稳定次序，并用月、日和经过时间打破平局。见[持续时间回归](../../crates/pavodb/tests/duration.rs)及[参考探针](../../tools/conformance/k0_cases.py)的 `duration` 组。
 
-## 六、JSON 传输
+## 六、日期与时刻之差
+
+`duration.between(a,b)` 从起点时区计算完整月和日，剩余部分按时刻差计至纳秒。`duration.inMonths` 与 `duration.inDays` 分别只取完整月和日，`duration.inSeconds` 使用实际经过的时间。比较两端时，缺失的日期或时区取自另一端，缺失的时刻取午夜。只有时刻而两端都没有日期时不能单独计算月差或日差。
+
+日历步进中遇夏令时缺口时向前跨过缺口，遇重叠时优先保留原偏移。直接构造当地时间时仍需显式消除歧义。举例而言，纽约 2024 年 3 月 9 日中午至次日中午，`between` 为 `P1D`，`inSeconds` 为 `PT23H`。
+
+## 七、JSON 传输
 
 输出保留类型和规范 ISO 文本。未指定区域名时不从宿主补充。秒及小数为零时只显示时分，亚秒去除结尾零，零偏移显示 `Z`。
 

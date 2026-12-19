@@ -84,6 +84,70 @@ fn decimal_fields_and_negative_fractions_do_not_use_binary_float_arithmetic() ->
 }
 
 #[test]
+fn calendar_steps_are_whole_units_and_clock_steps_use_instants() -> Result<()> {
+    assert_eq!(
+        run("WITH date('2024-02-29') AS a, date('2025-02-28') AS b
+            RETURN toString(duration.between(a,b)),duration.inMonths(a,b).months,
+                   duration.inDays(a,b).days,duration.inSeconds(a,b).hours,
+                   toString(duration.between(date('2024-01-31'),a))")?,
+        json!([["P11M30D", 11, 365, 8760, "P29D"]])
+    );
+    assert_eq!(
+        run(
+            "WITH localdatetime('2024-01-31T23:59') AS a, localdatetime('2024-03-01T01:00') AS b
+             RETURN toString(duration.between(a,b)),toString(duration.between(b,a)),
+              toString(duration.inSeconds(time('23:00-02:00'),time('01:00+02:00'))),
+              toString(duration.between(localtime('06:00'),date('2025'))),
+              duration.inMonths(time('14:00'),date('2024')).months,
+              duration.between(null,null)"
+        )?,
+        // Going backward reaches February 1 after exactly one calendar month.
+        json!([["P29DT1H1M", "P-1MT-1H-1M", "PT-26H", "PT-6H", 0, null]])
+    );
+    Ok(())
+}
+
+#[test]
+fn calendar_and_elapsed_differences_diverge_at_dst() -> Result<()> {
+    assert_eq!(
+        run("WITH datetime('2024-03-09T12:00[America/New_York]') AS a,
+               datetime('2024-03-10T12:00[America/New_York]') AS b
+             RETURN toString(duration.between(a,b)),duration.inSeconds(a,b).hours,
+                 duration.inSeconds(b,a).hours,
+                 toString(duration.between(datetime('2024-02-10T02:30[America/New_York]'),
+                      datetime('2024-03-10T03:30[America/New_York]'))),
+                 duration.inSeconds(datetime('2024-10-27T00:00[Europe/Paris]'),
+                      date('2024-10-28')).hours")?,
+        json!([["P1D", 23, -23, "P1M", 25]])
+    );
+    assert_eq!(
+        run("RETURN duration.inSeconds(localtime('00:00:00.000000001'),
+                    localtime('00:00')).nanoseconds,
+                    toString(duration.between(datetime('2024-03-01T02:00+01:00'),
+                                          datetime('2024-04-01T01:00-02:00')))")?,
+        json!([[-1, "P1MT2H"]])
+    );
+    for expr in [
+        "duration.between(date('2024'))",
+        "duration.inSeconds('2024',date('2024'))",
+        "duration.inDays(duration('P1D'),date('2024'))",
+    ] {
+        assert_eq!(
+            run(&format!("RETURN {expr}")).unwrap_err().stage,
+            "bind",
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        run("RETURN duration.inMonths(time('11:00'),time('12:00'))")
+            .unwrap_err()
+            .stage,
+        "execute"
+    );
+    Ok(())
+}
+
+#[test]
 fn reject_unknown_or_repeated_components_unsupported_precision_and_overflow() {
     for expr in [
         "duration({})",
