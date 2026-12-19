@@ -16,7 +16,7 @@
 | [执行](../../prototypes/execution/README.md) | 主键查找、过滤、路径、变更、聚合与结果物化 |
 | [持久化](../../prototypes/storage/README.md) | 写者互斥、读快照、文件锁、同步发布、v2 容量校验与按需记录读取 |
 
-[磁盘只读查询](../../crates/pavodb/DISK_QUERY.md)复用解析器和绑定器，支持节点扫描、过滤、主键定位和受限定向单跳。记录读取器可使用[主键和双向邻接索引](../../prototypes/storage/INDEX.md)。普通会话保留完整图，[提交过程](../../prototypes/storage/TRANSACTIONS.md)在磁盘同步期间允许读取上一次已发布的快照。
+[磁盘只读查询](../../crates/pavodb/DISK_QUERY.md)复用解析器和绑定器，支持节点扫描、过滤、主键定位、属性索引和受限定向一至两跳。记录读取器可使用[主键和双向邻接索引](../../prototypes/storage/INDEX.md)。普通会话保留完整图，[提交过程](../../prototypes/storage/TRANSACTIONS.md)在磁盘同步期间允许读取上一次已发布的快照。
 
 [逻辑计划](../10-developer-api/00-overview.md)沿用相同快照绑定，公开过滤扫描、右端定位、定长扩展、批量连边和分页等算子。[执行器](../../prototypes/execution/README.md)按语句形状选择融合扫描或通用路径。写者按受影响的身份集合校验小事务，目录变化和无法证明来源的批次回退全检。
 
@@ -38,4 +38,5 @@
 | 混合召回、提取来源与路径 | [GraphRAG 检索](05-rag.md) |
 | 类型继承、关系闭包与规则校验 | [本体](06-ontology.md) · [RDF 导入与导出](../../tools/rdf/README.md) |
 | 身份、修订、双时间与可恢复变更流 | [知识图谱独立扩展](08-knowledge-journal.md) |
+| 命名图、双语词表与投影损失 | [RDF 与 SKOS](09-rdf-skos.md) |
 | 固定表的重复检索 | [全文与向量索引](07-indexed-search.md) |

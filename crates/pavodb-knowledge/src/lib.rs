@@ -5,9 +5,13 @@
 
 mod ledger;
 mod model;
+mod rdf;
+mod skos;
 pub use ledger::{Checkpoint, Commit, Knowledge, Receipt};
 pub use model::*;
 pub use pavodb::{Budget, Error, Result};
+pub use rdf::{ExportReport, Format, RdfExport};
+pub use skos::{Concept, LabelConflict, Vocabulary};
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::new("knowledge", reason)
