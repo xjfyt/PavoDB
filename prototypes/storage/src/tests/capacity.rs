@@ -164,3 +164,51 @@ fn a_custom_v2_limit_does_not_change_the_v1_reader() -> Result<()> {
     assert!(store.is_read_only());
     Ok(())
 }
+
+#[test]
+fn full_open_record_limit_is_separate_from_writes_and_logical_bytes() -> Result<()> {
+    let f = Fixture::new();
+    let disabled = StoreOptions::new(4096)?;
+    assert_eq!(disabled.max_open_records(), None);
+    let zero = disabled.with_max_open_records(0);
+    let store = Store::create_new_with_options(&f.0, zero)?;
+    drop(store);
+    let store = Store::open_existing_with_options(&f.0, zero)?;
+    let mut tx = store.begin()?;
+    seed(tx.graph())?;
+    tx.commit()?;
+    let expected = store.snapshot()?;
+    assert_eq!((expected.nodes.len(), expected.edges.len()), (2, 3));
+    drop(store);
+    let before = fs::read(&f.0).unwrap();
+    for cap in [0, 2, 4] {
+        let policy = disabled.with_max_open_records(cap);
+        assert_eq!(policy.max_open_records(), Some(cap));
+        assert_eq!(policy.max_graph_bytes(), 4096);
+        assert!(
+            matches!(Store::open_read_only_with_options(&f.0, policy), Err(e)
+            if e.stage == "budget" && e.message.contains("needs 5 records"))
+        );
+    }
+    assert_eq!(fs::read(&f.0).unwrap(), before);
+    assert!(matches!(Store::open_existing_with_options(&f.0, zero), Err(e) if e.stage == "budget"));
+    assert!(matches!(Store::open_with_options(&f.0, zero), Err(e) if e.stage == "budget"));
+    for options in [
+        disabled.with_max_open_records(5),
+        disabled,
+        StoreOptions::default(),
+    ] {
+        assert_eq!(
+            Store::open_read_only_with_options(&f.0, options)?.snapshot()?,
+            expected
+        );
+    }
+    let legacy = Fixture::new();
+    disk::make_legacy(&legacy.0, &expected)?;
+    assert!(
+        matches!(Store::open_read_only_with_options(&legacy.0, disabled.with_max_open_records(u64::MAX)), Err(e)
+        if e.stage == "storage" && e.message.contains("requires v2"))
+    );
+    assert_eq!(Store::open_read_only(&legacy.0)?.snapshot()?, expected);
+    Ok(())
+}

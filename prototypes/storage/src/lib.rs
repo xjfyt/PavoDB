@@ -24,6 +24,7 @@ fn storage(err: impl std::fmt::Display) -> Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreOptions {
     max_graph_bytes: u64,
+    max_open_records: Option<u64>,
 }
 
 impl StoreOptions {
@@ -44,11 +45,32 @@ impl StoreOptions {
                 Self::MAX_GRAPH_BYTES
             )));
         }
-        Ok(Self { max_graph_bytes })
+        Ok(Self {
+            max_graph_bytes,
+            max_open_records: None,
+        })
     }
 
     pub fn max_graph_bytes(self) -> u64 {
         self.max_graph_bytes
+    }
+
+    /// Reject full opens that need more than this number of nodes and
+    /// relationships. Zero accepts empty v2 graphs. Legacy v1 has no
+    /// independently checkable counts and is rejected with this option.
+    /// It never limits writes or record-at-a-time access. This is not an
+    /// allocator limit: use a process memory cap when required.
+    #[must_use]
+    pub fn with_max_open_records(self, records: u64) -> Self {
+        Self {
+            max_open_records: Some(records),
+            ..self
+        }
+    }
+
+    /// The optional full-open record count threshold for this handle.
+    pub fn max_open_records(self) -> Option<u64> {
+        self.max_open_records
     }
 
     fn check(self, size: u64) -> Result<()> {
@@ -66,6 +88,7 @@ impl Default for StoreOptions {
     fn default() -> Self {
         Self {
             max_graph_bytes: Self::DEFAULT_MAX_GRAPH_BYTES,
+            max_open_records: None,
         }
     }
 }

@@ -311,3 +311,74 @@ fn logical_size_limit_applies_to_open_commit_and_copy() {
         json!([[500]])
     );
 }
+
+#[test]
+fn full_open_count_is_checked_before_copy_and_before_cli_work() {
+    let temp = Temp::new();
+    let file = temp.path("counted.pavo");
+    let target = temp.path("bounded-copy");
+    let cap = "--max-open-records";
+    for args in [
+        vec![cap, "-1", &file],
+        vec![cap, "0", cap, "1", &file],
+        vec![cap, "1", ":memory:"],
+        vec![cap, "1"],
+        vec![cap, "text", &file],
+    ] {
+        invoke(&args, "", false);
+    }
+    assert!(!std::path::Path::new(&file).exists());
+    run(&["--create", &file, cap, "0"], SETUP);
+    let before = fs::read(&file).unwrap();
+    assert!(invoke(&["--read-only", &file, cap, "0", "-c", QUERY], "", false).contains("budget"));
+    invoke(&[cap, "0", "--copy", &file, &target], "", false);
+    assert!(!std::path::Path::new(&target).exists());
+    assert_eq!(fs::read(&file).unwrap(), before);
+    for args in [
+        vec!["--disk-query", &file, cap, "1", "-c", QUERY],
+        vec!["--indexes", "verify", &file, cap, "1"],
+        vec!["--records", "info", &file, cap, "1"],
+    ] {
+        invoke(&args, "", false);
+    }
+    invoke(
+        &[
+            cap,
+            "1",
+            "--copy",
+            &file,
+            &target,
+            "--max-graph-bytes",
+            "4096",
+        ],
+        "",
+        true,
+    );
+    let copied = temp.path("bounded-copy/graph.pavo");
+    assert_eq!(
+        run(
+            &["--max-graph-bytes", "4096", &copied, cap, "1", "-c", QUERY],
+            ""
+        )[0]["rows"],
+        json!([[1]])
+    );
+}
+
+#[test]
+fn snapshot_growth_does_not_publish_unverifiable_backup() -> pavodb::Result<()> {
+    let temp = Temp::new();
+    let db = pavodb::Database::create_new_with_options(
+        temp.path("grow.pavo"),
+        pavodb::StoreOptions::default().with_max_open_records(0),
+    )?;
+    let mut session = db.session();
+    session.execute(
+        "CREATE NODE TABLE V(id INT64 PRIMARY KEY)",
+        pavodb::Params::new(),
+    )?;
+    session.execute("CREATE (:V {id:1})", pavodb::Params::new())?;
+    let dest = temp.0.join("cannot-reopen");
+    assert_eq!(db.copy_to(&dest).unwrap_err().stage, "budget");
+    assert!(!dest.exists());
+    Ok(())
+}

@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
-pavo [--max-graph-bytes N] --copy SOURCE NEW_DIRECTORY
+pavo [--max-graph-bytes N] [--max-open-records N] --copy SOURCE NEW_DIRECTORY
 pavo --disk-query DATABASE -c QUERY [--explain | --batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
@@ -34,6 +34,7 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --clear-properties   Remove all optional property indexes during rebuild
   --query-bytes N      Cumulative budget for --disk-query (128 MiB) or --indexes (unlimited)
   --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
+  --max-open-records N  Bound node and edge count on full v2 open only (default unlimited)
   -c, --execute QUERY  Execute one Cypher statement
   -f, --file PATH      Execute a UTF-8, semicolon-delimited script
   --script             Read a semicolon-delimited script from stdin
@@ -69,6 +70,7 @@ struct Options {
     path: Option<String>,
     copy: Option<(String, String)>,
     store: Option<StoreOptions>,
+    max_open_records: Option<u64>,
     disk_query: bool,
     explain: bool,
     query_steps: Option<usize>,
@@ -145,6 +147,14 @@ impl Options {
                         "use only one --query-bytes",
                     )?;
                 }
+                "--max-open-records" => {
+                    let records = value()?.parse().map_err(|_| "invalid --max-open-records")?;
+                    once(
+                        &mut opts.max_open_records,
+                        records,
+                        "use only one --max-open-records",
+                    )?;
+                }
                 "--max-graph-bytes" => {
                     let bytes = value()?.parse().map_err(|_| "invalid --max-graph-bytes")?;
                     once(
@@ -197,6 +207,16 @@ impl Options {
                 _ => once(&mut opts.path, arg, "supply only one database path")?,
             }
         }
+        if let Some(records) = opts.max_open_records {
+            if opts.disk_query {
+                return Err("--max-open-records is only for full opens".into());
+            }
+            opts.store = Some(
+                opts.store
+                    .unwrap_or_default()
+                    .with_max_open_records(records),
+            );
+        }
         if opts.query_bytes.is_some() && !opts.disk_query {
             return Err("--query-bytes requires --disk-query".into());
         }
@@ -228,13 +248,14 @@ impl Options {
                 || opts.existing
                 || opts.read_only
             {
-                return Err("--copy can only be combined with --max-graph-bytes".into());
+                return Err("--copy accepts only --max-graph-bytes and --max-open-records".into());
             }
             if [source, target].iter().any(|path| {
                 matches!(
                     path.as_str(),
                     "" | ":memory:"
                         | "--max-graph-bytes"
+                        | "--max-open-records"
                         | "--disk-query"
                         | "--query-bytes"
                         | "--query-steps"
@@ -254,8 +275,7 @@ impl Options {
             && matches!(opts.path.as_deref(), None | Some("" | ":memory:"))
         {
             return Err(
-                "--create, --existing, --read-only and --max-graph-bytes require a file path"
-                    .into(),
+                "--create, --existing, --read-only and file limits require a file path".into(),
             );
         }
         Ok(opts)

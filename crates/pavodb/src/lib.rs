@@ -105,6 +105,13 @@ impl Database {
     pub fn copy_to(&self, directory: impl AsRef<Path>) -> Result<std::path::PathBuf> {
         let directory = directory.as_ref();
         let snapshot = self.0.snapshot()?;
+        // The source may have grown past the optional open policy since it
+        // was loaded. Do not create a copy that this handle cannot verify.
+        if let Some(max) = self.options().max_open_records()
+            && (snapshot.nodes.len() as u64).saturating_add(snapshot.edges.len() as u64) > max
+        {
+            return Err(Error::new("budget", "copy exceeds max_open_records"));
+        }
         std::fs::create_dir(directory).map_err(|e| Error::new("storage", e.to_string()))?;
         let target = directory.join("graph.pavo");
         {

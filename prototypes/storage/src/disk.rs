@@ -63,6 +63,9 @@ impl Disk {
             .set_cache_size(16 * 1024 * 1024)
             .set_check_integrity_on_open(true);
         let legacy = backend.header_size == 16;
+        if legacy && options.max_open_records().is_some() {
+            return Err(storage("max_open_records requires v2 record counts"));
+        }
         if mode == Mode::ReadOnly || legacy {
             let handle = builder
                 .open_read_only_with_backend(backend)

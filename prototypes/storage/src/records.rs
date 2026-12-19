@@ -125,6 +125,15 @@ pub(super) fn load(tx: &ReadTransaction, options: StoreOptions) -> Result<Graph>
     {
         return Err(inconsistent());
     }
+    let count = stamp[3].checked_add(stamp[4]).ok_or_else(inconsistent)?;
+    if let Some(max) = options.max_open_records()
+        && count > max
+    {
+        return Err(Error::new(
+            "budget",
+            format!("full open needs {count} records, exceeds max_open_records={max}"),
+        ));
+    }
     let mut entities = |table: ReadOnlyTable<u64, &'static [u8]>| -> Result<Records> {
         Records::try_from_ordered(table.iter().map_err(storage)?.map(|row| {
             let (key, val) = row.map_err(storage)?;
