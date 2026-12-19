@@ -32,7 +32,7 @@ impl Test {
             db,
             policy,
             path,
-            generation: Arc::new(Mutex::new(0)),
+            generation: Arc::new(RwLock::new(0)),
             published: tokio::sync::watch::channel(()).0,
         }))
     }
@@ -188,6 +188,92 @@ fn publication_wakes_scoped_readers_and_withdrawal_drops_buffered_rows() {
     ok(&mut fresh, run("MATCH (v:V) RETURN v.id"));
     assert_eq!(ok(&mut fresh, fetch(-1)), [json!([8])]);
     assert!(!changes.has_changed().unwrap());
+}
+
+#[test]
+fn ddl_without_rows_still_uses_the_shared_work_budget() {
+    let f = Test::new("ddl-budget");
+    let mut writer = f.login("writer");
+    let (_, mut limit) = writer.prepare(&[0xb0, 0x0f]);
+    limit.budget = Budget::new(1, 1 << 20);
+    let begin = writer.process(Ok(Request::Begin(Params::new())), limit, false);
+    assert!(!begin.close);
+    ok(
+        &mut writer,
+        run("CREATE NODE TABLE X(id INT64 PRIMARY KEY)"),
+    );
+    ok(&mut writer, fetch(-1));
+    let denied = send(
+        &mut writer,
+        run("CREATE NODE TABLE Y(id INT64 PRIMARY KEY)"),
+    );
+    assert_eq!(denied.bytes, BudgetExceeded.frame());
+    assert!(writer.tx.is_none());
+    let mut other = f.login("writer");
+    ok(&mut other, run("CREATE NODE TABLE X(id INT64 PRIMARY KEY)"));
+    ok(&mut other, fetch(-1));
+}
+
+#[tokio::test]
+async fn a_ready_socket_cannot_carry_an_expired_or_stale_page() {
+    use crate::bolt::wire::write;
+    use std::io::ErrorKind;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let f = Test::new("write-fence");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    server.writable().await.unwrap();
+    let expired = Instant::now();
+    let until = expired + Duration::from_secs(5);
+    let timeout = write(&server, b"old", &f.0, Some(0), expired)
+        .await
+        .unwrap_err();
+    assert_eq!(timeout.kind(), ErrorKind::TimedOut);
+    let revoked = write(&server, b"old", &f.0, Some(1), until)
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.kind(), ErrorKind::PermissionDenied);
+    write(&server, b"N", &f.0, Some(0), until).await.unwrap();
+    let mut byte = [0u8];
+    let n = tokio::time::timeout_at(until.into(), async {
+        loop {
+            client.readable().await.unwrap();
+            match client.try_read(&mut byte) {
+                Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(byte, *b"N");
+}
+
+#[test]
+fn an_observed_policy_change_cannot_be_undone_before_the_monitor_tick() {
+    let f = Test::new("restore-policy");
+    let mut writer = f.login("writer");
+    let mut reader = f.login("reader");
+    ok(&mut writer, Request::Begin(Params::new()));
+    ok(&mut writer, run("CREATE (:V {id:7})"));
+    ok(&mut writer, fetch(-1));
+    let original = std::fs::read(&f.0.path).unwrap();
+    std::fs::write(&f.0.path, "{}").unwrap();
+    let denied = send(&mut reader, run("RETURN 1"));
+    assert!(denied.close);
+    assert_eq!(denied.bytes, Revoked.frame());
+    std::fs::write(&f.0.path, &original).unwrap();
+    assert!(!f.0.policy.current(&f.0.path));
+    let denied = send(&mut writer, Request::Finish(true));
+    assert!(denied.close);
+    assert_eq!(denied.bytes, Revoked.frame());
+    assert_eq!(f.count(), 0);
+    assert!(f.0.db.session().begin(false).is_ok());
 }
 
 #[test]

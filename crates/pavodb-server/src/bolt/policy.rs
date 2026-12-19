@@ -8,7 +8,10 @@ use std::{
     fs::File,
     io::Read,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use subtle::ConstantTimeEq;
@@ -19,6 +22,7 @@ const MAX_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) struct Policy {
     source: Vec<u8>,
+    retired: AtomicBool,
     pub revision: u64,
     pub database: String,
     users: BTreeMap<String, Arc<Grant>>,
@@ -141,7 +145,17 @@ impl Policy {
     }
 
     pub fn current(&self, path: &Path) -> bool {
-        read(path).is_some_and(|v| v == self.source)
+        // One connection may observe an invalid or intermediate file before
+        // the monitor's next tick. Restoring the original bytes must never
+        // reactivate any grant pinned to this generation.
+        if self.retired.load(Ordering::Acquire) {
+            return false;
+        }
+        if !read(path).is_some_and(|v| v == self.source) {
+            self.retired.store(true, Ordering::Release);
+            return false;
+        }
+        !self.retired.load(Ordering::Acquire)
     }
 
     pub fn writable(&self) -> bool {
@@ -217,6 +231,7 @@ impl Policy {
         }
         Some(Self {
             source,
+            retired: AtomicBool::new(false),
             revision,
             database,
             users: grants,

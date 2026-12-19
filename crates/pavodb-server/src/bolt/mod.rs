@@ -11,7 +11,7 @@ use std::{
     collections::BTreeSet,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::interval};
@@ -109,7 +109,7 @@ pub(super) async fn serve() -> Result<(), String> {
         db,
         policy,
         path: config.policy,
-        generation: Arc::new(Mutex::new(0)),
+        generation: Arc::new(RwLock::new(0)),
         published: tokio::sync::watch::channel(()).0,
     });
     let mut tasks = JoinSet::new();

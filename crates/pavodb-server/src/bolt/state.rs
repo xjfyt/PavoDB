@@ -8,7 +8,7 @@ use pavodb::{Budget, Database, Params, Session, Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 mod message;
@@ -21,8 +21,10 @@ pub(super) struct Host {
     pub path: PathBuf,
     /// Even a change to a non-output field may withdraw row access. Discard
     /// every scoped cursor and snapshot across a committed write.
-    pub generation: Arc<Mutex<u64>>,
-    /// Wake idle and busy readers. The mutex above remains the publication
+    /// Readers share the fence so their non-blocking writes never displace
+    /// one another. Only a publication requires exclusive access.
+    pub generation: Arc<RwLock<u64>>,
+    /// Wake idle and busy readers. The lock above remains the publication
     /// fence for responses, including writes already queued by the runtime.
     pub published: tokio::sync::watch::Sender<()>,
 }
@@ -36,7 +38,7 @@ impl Host {
         }
     }
     fn generation(&self) -> Result<u64> {
-        self.generation.lock().map(|g| *g).map_err(|_| Storage)
+        self.generation.read().map(|g| *g).map_err(|_| Storage)
     }
 }
 
@@ -145,10 +147,14 @@ impl Tx {
         {
             return Err(Forbidden);
         }
+        // Even a DDL statement with neither an input scan nor output rows
+        // consumes work. Use the same counter as all other RUNs in the tx.
+        self.limit.budget.tick(1)?;
         let mut output = self
             .session
             .run_with_budget(plan, params, &self.limit.budget)?;
         if plan.is_write() {
+            self.limit.check()?;
             crate::catalog::ordinary(&mut self.session)?;
         }
         if plan
@@ -235,7 +241,7 @@ impl Tx {
         // No other scoped response may cross the publication point. Invalidate
         // conservatively even when a storage failure leaves the outcome unknown.
         if self.dirty {
-            let mut generation = host.generation.lock().map_err(|_| Storage)?;
+            let mut generation = host.generation.write().map_err(|_| Storage)?;
             host.current()?;
             self.limit.check()?;
             *generation = generation.checked_add(1).ok_or(Storage)?;

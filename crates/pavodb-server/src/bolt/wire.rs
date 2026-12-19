@@ -41,11 +41,12 @@ async fn read(stream: &TcpStream, mut target: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn write(
+pub(super) async fn write(
     stream: &TcpStream,
     mut data: &[u8],
     host: &Host,
     scope: Option<u64>,
+    until: Instant,
 ) -> io::Result<()> {
     while !data.is_empty() {
         stream.writable().await?;
@@ -53,12 +54,12 @@ async fn write(
             return Err(ErrorKind::PermissionDenied.into());
         }
         // The short guard covers only one non-blocking send, never an await.
-        let _guard = match scope {
+        let guard = match scope {
             None => None,
             Some(g) => {
                 let guard = host
                     .generation
-                    .try_lock()
+                    .try_read()
                     .map_err(|_| ErrorKind::PermissionDenied)?;
                 if *guard != g {
                     return Err(ErrorKind::PermissionDenied.into());
@@ -66,24 +67,36 @@ async fn write(
                 Some(guard)
             }
         };
+        // An immediately writable socket need never yield to timeout_at().
+        // Also check after policy I/O, immediately before every send.
+        if Instant::now() >= until {
+            return Err(ErrorKind::TimedOut.into());
+        }
         match stream.try_write(&data[..data.len().min(65_536)]) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == ErrorKind::WouldBlock => (),
             Err(e) => return Err(e),
         }
+        drop(guard);
+        if !data.is_empty() {
+            // Give the receiver a chance to observe RESET and EOF even if
+            // the peer drains each chunk as quickly as we can encode it.
+            tokio::task::yield_now().await;
+        }
     }
     Ok(())
 }
 
 async fn handshake(stream: &TcpStream, host: &Host) -> io::Result<bool> {
+    let until = Instant::now() + IO_TIMEOUT;
     stream.set_nodelay(true)?;
     let mut bytes = [0; 20];
     read(stream, &mut bytes).await?;
     let Some(version) = pack::negotiate(&bytes) else {
         return Ok(false);
     };
-    write(stream, &version, host, None).await?;
+    write(stream, &version, host, None, until).await?;
     Ok(version != [0; 4])
 }
 
@@ -208,7 +221,7 @@ async fn process(
         // splice an interrupt response into those bytes or pin its writer.
         tokio::select! {
             biased;
-            result = timeout_at(until.into(), write(stream, &reply.bytes, &host, reply.generation)) => result??,
+            result = timeout_at(until.into(), write(stream, &reply.bytes, &host, reply.generation, until)) => result??,
             _ = reset.changed() => return Ok(()),
             _ = published.changed(), if reply.generation.is_some() => return Ok(()),
         }
