@@ -1,6 +1,6 @@
 ---
 name: pavodb-integrate
-description: Integrate PavoDB into Rust or Python projects, inspect a PavoDB graph, reproduce Cypher queries, or implement local graph analytics, GraphRAG evidence retrieval and ontology checks. 用于接入 PavoDB、迁移旧图和用 AtlasGraph 调试。
+description: Integrate PavoDB into Rust, Python or TypeScript projects, inspect a PavoDB graph, reproduce Cypher queries, or implement local graph analytics, GraphRAG evidence retrieval and ontology checks. 用于接入 PavoDB、通过 MCP 读取图谱、导入 RDF、迁移旧图和用 AtlasGraph 调试。
 ---
 
 # 接入 PavoDB
@@ -10,6 +10,7 @@ description: Integrate PavoDB into Rust or Python projects, inspect a PavoDB gra
 ## 选择接入方式
 
 - 在 Rust 应用中复用一个 `Database`，每个串行工作流独立持有 `Session`。Python 通过本地 `pavo-runner` 进程访问。见[应用接入](references/clients.md)。
+- 使用 Node.js、配置本地只读 MCP 或迁移 N-Triples 时阅读[Agent 与数据接入](references/agents.md)。用 `--language typescript` 可生成 `main.mts`，构建运行器后用 Node.js 24+ 执行。
 - 从 `CALL pavo.procedures() RETURN *` 发现当前构建提供的过程。查图、证据检索、推理、权重与时间过滤见[图谱任务](references/knowledge.md)。先执行确定性的小图，再依用户范围切换数据。
 - 旧库副本、只读检查、调试与错误恢复见[数据与调试](references/operations.md)。文件打开、执行查询和启动服务分别按用户授权范围处理。
 

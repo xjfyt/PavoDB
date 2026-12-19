@@ -18,6 +18,8 @@
 2. 用 `rag.search` 验证种子。`rag.context` 绑定 `{"query":"树冠覆盖","seedLabels":["Topic"],"edgeLabels":["Mentions"],"directed":false,"topK":1,"hops":1,"maxChars":1800}`。原例是文章指向主题，必须保留入边才能找到文章。主题和正文可能都含检索词，限定主题作为起点可避免唯一的起点被一篇文章占用。用示例核对两篇文章的证据“图 1”和“第 6 页”。
 3. 如有同一模型生成的向量，可把 JSON 数组编码为节点的 `embedding STRING` 或按物理 ID 传 `vectors`，查询传 `vector`。词项与向量联合时按排名融合。保留原始来源，不能将分数当作事实可信度。按 `nodeIds`、`edgeIds`、`evidence` 回查，再将限定长度的片段交给生成模型。
 
+4. 跨主题概览用 `rag.global`，设置 `perCommunity`、`maxPerSource` 和 `maxChars`，分别检查社区证据与 `converged`。它返回材料，摘要由调用方撰写。Rust 中多次查询固定节点表可以建立 BM25 与 HNSW 索引，按 `docs/04-modules/07-indexed-search.md` 核实快照，向量近邻应用精确扫描抽查。
+
 ## 本体
 
-用 `ontology.types` 和 `ontology.hierarchy` 查分类，`ontology.infer` 只使用显式配置的反向、对称和传递规则。`ontology.validate` 可用 `{"shapes":[{"relation":"Mentions","domain":"Paper","range":"Topic","min":1,"max":2}]}`。违反约束返回行，执行错误不能解读为没有违规。推导不会写回，禁止把完整 OWL 或 SHACL 支持当作前提。
+用 `ontology.types` 和 `ontology.hierarchy` 查分类，`ontology.infer` 按显式配置应用反向、对称、传递和关系链规则，`explain:true` 提供证明步骤。`ontology.validate` 可用 `{"shapes":[{"relation":"Mentions","domain":"Paper","range":"Topic","min":1,"max":2}]}`。违反约束返回行，执行错误不能解读为没有违规。推导不会写回，禁止把完整 OWL 或 SHACL 支持当作前提。

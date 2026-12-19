@@ -12,4 +12,4 @@
 
 检查真实 AtlasGraph 源码是否包含 `docs/07-user-guide/06-pavodb.md`，按该文档选择本地模式。也可用本仓 `prototypes/hosts/viewer.py --ui viewer` 加载静态快照。两者都只用于可信本机。应用仍持有写锁时先在应用内 `Database::copy_to` 导出新目录。
 
-把 `parse` 定位到单语句与 UTF-8 字节位置，`bind` 定位到字段、参数和变量作用域，`constraint` 核对主键及端点，`transaction` 核对事务所有权。预算不足优先缩小投影和遍历深度。`storage` 先确认格式和关闭状态。不要静默重试写入。
+把 `parse` 定位到单语句与 UTF-8 字节位置，`bind` 定位到字段、参数和变量作用域，`constraint` 核对主键及端点，`transaction` 核对事务所有权。预算不足优先缩小投影和遍历深度。`storage` 先确认格式和关闭状态。不要静默重试写入。缺参数时保持严格错误，只有明确需要验证原版对缺参表达式的处理时才使用会话选项 `set_missing_parameters_as_null(true)`，它可使整个赋值表达式变为 NULL。
