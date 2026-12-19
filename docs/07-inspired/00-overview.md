@@ -1,7 +1,7 @@
 # 外部项目借鉴台账
 
 > **维护提示** — 对照版本、调研结果或实际采用内容变化时更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-20
 
 ## 一、来源与边界
 
@@ -9,6 +9,7 @@
 
 | 方向 | 记录 |
 |---|---|
+| 知识图谱与本体 | [语义数据库、属性图与本体产品调研](../09-archive/specs/2026-12-19-knowledge-engines-design.md) · [候选需求及验收](../09-archive/plans/2026-12-20-knowledge-roadmap.md) |
 | 文件、脚本与物理存储 | [Kuzu](projects/kuzu.md) · [Ladybug](projects/ladybug.md) |
 | Rust 语言、执行和存储 | [HelixDB](projects/helixdb.md) · [Relate](projects/relate.md) · [redb](projects/redb.md) |
 | 查询对照与验收 | [openCypher](projects/opencypher.md) · [Neo4j](projects/neo4j.md) |
