@@ -1,0 +1,4 @@
+interface:
+  display_name: "PavoDB 接入与图谱检索"
+  short_description: "在 Rust 和 Python 项目中接入 PavoDB，验证图查询和证据检索"
+  default_prompt: "请使用 $pavodb-integrate 为当前项目接入 PavoDB 并验证一个可复现的图查询。"
