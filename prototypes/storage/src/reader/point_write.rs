@@ -129,6 +129,7 @@ impl Version {
             &tx,
             RecordReader {
                 catalogue: prior.catalogue.clone(),
+                field_limits: prior.field_limits,
                 info: prior.info,
                 entity_bytes: prior.entity_bytes,
                 nodes,

@@ -111,6 +111,28 @@ pub(super) fn read_catalog(
     Ok(tables)
 }
 
+// Each stored row has all declared fields, plus _id and _label. Edges
+// additionally store _src and _dst. The exact label is checked after decode.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FieldLimits {
+    pub(super) nodes: usize,
+    pub(super) edges: usize,
+}
+
+impl FieldLimits {
+    pub(super) fn new<'a>(schemas: impl Iterator<Item = &'a Schema>) -> Self {
+        let mut limits = Self::default();
+        for schema in schemas {
+            if schema.is_node() {
+                limits.nodes = limits.nodes.max(schema.fields.len() + 2);
+            } else {
+                limits.edges = limits.edges.max(schema.fields.len() + 4);
+            }
+        }
+        limits
+    }
+}
+
 pub(super) fn load(tx: &ReadTransaction, options: StoreOptions) -> Result<Graph> {
     let stamp = read_stamp(tx, options)?;
     // Reject count mismatches before decoding entities. Do not use
@@ -134,18 +156,19 @@ pub(super) fn load(tx: &ReadTransaction, options: StoreOptions) -> Result<Graph>
             format!("full open needs {count} records, exceeds max_open_records={max}"),
         ));
     }
-    let mut entities = |table: ReadOnlyTable<u64, &'static [u8]>| -> Result<Records> {
+    let limits = FieldLimits::new(tables.values());
+    let mut entities = |table: ReadOnlyTable<u64, &'static [u8]>, limit| -> Result<Records> {
         Records::try_from_ordered(table.iter().map_err(storage)?.map(|row| {
             let (key, val) = row.map_err(storage)?;
             account(&mut total, val.value().len(), stamp[5])?;
             Ok((
                 key.value(),
-                serde_json::from_slice(val.value()).map_err(storage)?,
+                Graph::decode_v2_entity(val.value(), limit).map_err(storage)?,
             ))
         }))
     };
-    let nodes = entities(nodes)?;
-    let edges = entities(edges)?;
+    let nodes = entities(nodes, limits.nodes)?;
+    let edges = entities(edges, limits.edges)?;
     if total != stamp[5] {
         return Err(inconsistent());
     }

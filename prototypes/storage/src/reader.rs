@@ -49,6 +49,7 @@ pub struct RecordInfo {
 /// Store::open_read_only to validate the complete graph before import.
 pub struct RecordReader {
     catalogue: Arc<Graph>,
+    field_limits: records::FieldLimits,
     info: RecordInfo,
     entity_bytes: u64,
     nodes: Table,
@@ -101,6 +102,7 @@ impl RecordReader {
         )
         .map_err(storage)?;
         Ok(Self {
+            field_limits: records::FieldLimits::new(catalogue.tables.values()),
             catalogue: Arc::new(catalogue),
             info: RecordInfo {
                 epoch,
@@ -190,7 +192,11 @@ impl RecordReader {
             return Err(inconsistent());
         }
         budget.charge(raw.len())?;
-        let row: Value = serde_json::from_slice(raw).map_err(storage)?;
+        let fields = match kind {
+            RecordKind::Node => self.field_limits.nodes,
+            RecordKind::Edge => self.field_limits.edges,
+        };
+        let row = Graph::decode_v2_entity(raw, fields).map_err(storage)?;
         let schema = self
             .catalogue
             .check_record(kind == RecordKind::Node, id, &row)

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod adjacency;
 mod constraints;
 mod delta;
+mod encoding;
 mod indexes;
 mod records;
 mod shards;

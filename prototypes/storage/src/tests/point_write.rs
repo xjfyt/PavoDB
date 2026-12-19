@@ -520,3 +520,47 @@ fn same_width_catalogue_change_cannot_reuse_the_audited_schema() -> Result<()> {
     assert_eq!(score(&pinned, "b")?, 20);
     Ok(())
 }
+
+#[test]
+fn ambiguous_and_nested_entity_fields_fail_on_full_and_deferred_paths() -> Result<()> {
+    for replacement in [
+        r#""score":19,"score":20"#,
+        r#""score":19,"sc\u006fre":20"#,
+        r#""score":[20]"#,
+        r#""score":{"value":20}"#,
+        r#""score":20,"extra":null"#,
+    ] {
+        let f = fixture()?;
+        edit(&f, |tx| {
+            let mut nodes = tx.open_table(records::NODES).map_err(storage)?;
+            let row = nodes.get(2).map_err(storage)?.unwrap().value().to_vec();
+            let old = std::str::from_utf8(&row).unwrap();
+            let new = old.replace(r#""score":20"#, replacement);
+            assert!(new.len() > old.len());
+            nodes.insert(2, new.as_bytes()).map_err(storage)?;
+            let meta = tx.open_table(records::META).map_err(storage)?;
+            let raw = meta.get(records::KEY).map_err(storage)?.unwrap();
+            let mut totals = records::decode(raw.value(), StoreOptions::default())?;
+            drop(raw);
+            drop(meta);
+            totals[5] += (new.len() - old.len()) as u64;
+            let mut encoded = index::encode(totals)?;
+            encoded.push(b' ');
+            replace_stamp(tx, &encoded)
+        })?;
+        let b = Budget::default();
+        let reader = RecordReader::open(&f.0)?;
+        assert_eq!(score(&reader, "根")?, 10);
+        assert_eq!(
+            reader.get(RecordKind::Node, 2, &b).unwrap_err().stage,
+            "storage"
+        );
+        assert!(reader.get(RecordKind::Edge, 4, &b).is_err());
+        assert!(reader.verify_indexes(&b).is_err());
+        drop(reader);
+        assert!(Store::open_read_only(&f.0).is_err());
+        assert!(PointWriter::open(&f.0, &b).is_err());
+        assert!(RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &b).is_err());
+    }
+    Ok(())
+}
