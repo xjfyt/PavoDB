@@ -1,0 +1,139 @@
+"""Synthetic adapter tests. No upstream scenarios, checkout or runner required."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import tck
+
+# Authored locally to exercise parameter binding, ordering and duplicate rows.
+SOURCE = '''Feature: adapter self-test
+  Scenario Outline: [7] Parameter with an alias
+    Given an empty graph
+    And parameters are:
+      | needle | <p> |
+    When executing query:
+      """
+      UNWIND [$needle, $needle, <q>] AS x
+      RETURN x AS marker
+      """
+    Then the result should be, in order:
+      | marker |
+      | <p>    |
+      | <p>    |
+      | <q>    |
+    And no side effects
+
+    Examples:
+      | p    | q    |
+      | 709  | true |
+      | null | 'ø'  |
+'''
+
+
+def parse(source=SOURCE):
+    return list(tck.scenarios("synthetic", source))
+
+
+def replies(rows):
+    result = [dict(ok=True, id=i, columns=[], rows=[], more=False, inTransaction=i in (2, 3))
+              for i in range(1, 7)]
+    result[2].update(columns=["marker"], rows=rows)
+    result[4].update(columns=["id", "name", "type", "comment"])
+    return result
+
+
+class Parser(unittest.TestCase):
+    def test_checkout_and_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(subprocess, "check_output", return_value="unrelated"):
+                with self.assertRaisesRegex(ValueError, "expected openCypher"):
+                    tck.checkout(Path(folder))
+            with patch.object(subprocess, "check_output", return_value=tck.REVISION):
+                with self.assertRaisesRegex(ValueError, "modified M23"):
+                    tck.checkout(Path(folder))
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            tck.inspect({"fixture": SOURCE}, "unused", None)
+        with self.assertRaisesRegex(ValueError, "unknown feature"):
+            tck.inspect({"fixture": SOURCE}, "unused", "other")
+
+    def test_expand(self):
+        first, second = parse()
+        self.assertEqual(first[0]["scenario"], 7)
+        self.assertEqual(first[0]["line"], 2)
+        self.assertEqual(first[0]["exampleLine"] + 1, second[0]["exampleLine"])
+        step = tck.statement(*second[2:])
+        self.assertEqual(step.request["params"], {"needle": None})
+        self.assertIn("'ø'", step.request["query"])
+        self.assertEqual(step.rows, ([None], [None], ["ø"]))
+        self.assertTrue(step.ordered)
+
+    def test_inheritance_and_ignore(self):
+        self.assertEqual(parse(SOURCE.replace("  Scenario", "  Background:\n  Scenario"))[0][1],
+                         "background")
+        self.assertEqual(parse(SOURCE.replace("  Scenario", "  @ignore\n  Scenario"))[0][1], "tag")
+        self.assertEqual(parse("Feature: Reserved\n"), [])
+
+    def test_fail_closed(self):
+        for before, after in [
+            ("<p>    |", "<missing> |"),
+            ("Given an empty graph", "Given the named graph"),
+            ("And parameters are:", "And a custom procedure"),
+            ("And no side effects", ""),
+            ("And no side effects", "And no side effects\n    And another check"),
+            ("When executing query:", 'When executing query:\n      """\n      """'),
+            ("in order:", "ignoring order:"),
+            ("709", "[709]"),
+            ("709", "'a\\nb'"),
+        ]:
+            with self.subTest(after=after), self.assertRaises(tck.Skip):
+                tck.statement(*parse(SOURCE.replace(before, after))[0][2:])
+        with self.assertRaises(ValueError):
+            parse(SOURCE.replace("| p    | q", "| p    | p"))
+
+
+class Replay(unittest.TestCase):
+    def setUp(self):
+        self.step = tck.statement(*parse()[0][2:])
+
+    def replay(self, data):
+        with patch.object(subprocess, "run") as worker:
+            worker.return_value.returncode = 0
+            worker.return_value.stdout = "\n".join(map(json.dumps, data)).encode()
+            result = tck.evaluate("fake", self.step)
+            requests = list(map(json.loads, worker.call_args.kwargs["input"].splitlines()))
+            self.assertEqual(requests[0]["path"], ":memory:")
+            self.assertEqual(requests[3]["op"], "commit")
+            self.assertEqual(requests[4]["query"], "CALL show_tables() RETURN *")
+            return result["status"]
+
+    def test_typed_bag_and_order(self):
+        self.assertEqual(self.replay(replies([[709], [709], [True]])), "pass")
+        self.assertEqual(self.replay(replies([[True], [709], [709]])), "fail")
+        self.step.ordered = False
+        self.assertEqual(self.replay(replies([[True], [709], [709]])), "pass")
+        self.assertEqual(self.replay(replies([[1], [709], [709]])), "fail")
+        self.assertEqual(self.replay(replies([[True], [709]])), "fail")
+        self.step.rows = ([0.0],)
+        self.assertEqual(self.replay(replies([[-0.0]])), "pass")
+        self.assertEqual(self.replay(replies([[0]])), "fail")
+
+    def test_effects_and_envelopes(self):
+        for index, damage in [(4, dict(rows=[[4, "unexpected", "NODE", ""]])),
+                              (2, dict(inTransaction=False)), (2, dict(columns=["other"])),
+                              (2, dict(more=True)), (5, dict(id=None)),
+                              (2, dict(ok=False, error="rejected", stage="unsupported"))]:
+            with self.subTest(index=index, damage=damage):
+                data = replies(self.step.rows)
+                data[index].update(damage)
+                self.assertEqual(self.replay(data), "fail")
+
+    def test_timeout(self):
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("fake", 1)):
+            self.assertEqual(tck.evaluate("fake", self.step)["reason"], "timeout")
+
+
+if __name__ == "__main__":
+    unittest.main()
