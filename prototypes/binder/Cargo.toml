@@ -1,0 +1,14 @@
+[package]
+name = "pavodb-binder"
+description = "PavoDB prototype query scope and catalog checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pavodb-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+pavodb-language = { path = "../language" }

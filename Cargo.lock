@@ -19,6 +19,14 @@ name = "pavodb"
 version = "0.0.0"
 
 [[package]]
+name = "pavodb-binder"
+version = "0.0.0"
+dependencies = [
+ "pavodb-contracts",
+ "pavodb-language",
+]
+
+[[package]]
 name = "pavodb-contracts"
 version = "0.0.0"
 dependencies = [

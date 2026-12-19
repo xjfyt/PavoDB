@@ -1,0 +1,305 @@
+//! Validate against the same catalog snapshot and parameter set used for execution.
+//! No data is read or written by this pass.
+
+mod expr;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use expr::Kind;
+use pavodb_contracts::*;
+
+type Scope = BTreeMap<String, Kind>;
+
+struct Binder<'a> {
+    graph: &'a Graph,
+    params: &'a Params,
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("bind", message)
+}
+
+/// Validate the entire statement even if a preceding operator may produce no rows.
+pub fn bind(stmt: &Statement, graph: &Graph, params: &Params) -> Result<()> {
+    plan(stmt, graph, params).map(drop)
+}
+
+/// Expand wildcards from the bound scope even if no rows reach the projection.
+/// Ordinary statements reuse the parsed syntax without copying it.
+pub fn plan<'a>(
+    stmt: &'a Statement,
+    graph: &Graph,
+    params: &Params,
+) -> Result<std::borrow::Cow<'a, Statement>> {
+    use std::borrow::Cow;
+    let binder = Binder { graph, params };
+    let mut expanded = Cow::Borrowed(stmt);
+    match stmt {
+        Statement::CreateTable {
+            schema,
+            if_not_exists,
+        } => graph.check_schema(schema, *if_not_exists),
+        Statement::Call { name, args } => binder.procedure(name, args),
+        Statement::Query(clauses) => binder.query(clauses, &mut expanded),
+    }?;
+    Ok(expanded)
+}
+
+impl Binder<'_> {
+    fn table(&self, name: &str) -> Result<&Schema> {
+        self.graph
+            .tables
+            .get(name)
+            .ok_or_else(|| invalid(format!("unknown table {name}")))
+    }
+
+    fn procedure(&self, name: &str, args: &[Expr]) -> Result<()> {
+        let connections = match name.to_ascii_lowercase().as_str() {
+            "show_tables" if args.is_empty() => return Ok(()),
+            "show_tables" => return Err(invalid("show_tables expects no arguments")),
+            "table_info" => false,
+            "show_connection" => true,
+            _ => return Err(invalid(format!("unknown procedure {name}"))),
+        };
+        let [table] = args else {
+            return Err(invalid(format!("{name} expects one table name")));
+        };
+        let value = match table {
+            Expr::Literal(value) => value,
+            Expr::Param(key) => self.parameter(key)?,
+            _ => {
+                return Err(invalid(
+                    "expected a literal or parameter for the table name",
+                ));
+            }
+        };
+        let schema = self.table(
+            value
+                .as_str()
+                .ok_or_else(|| invalid("expected a table name"))?,
+        )?;
+        if connections && schema.is_node() {
+            return Err(invalid("show_connection expects a relationship table"));
+        }
+        Ok(())
+    }
+
+    fn query(&self, clauses: &[Clause], expanded: &mut std::borrow::Cow<Statement>) -> Result<()> {
+        let mut scope = Scope::new();
+        for (i, clause) in clauses.iter().enumerate() {
+            if let Clause::With(p) | Clause::Return(p) = clause
+                && p.items.iter().any(|(e, _)| matches!(e, Expr::Star))
+            {
+                let Statement::Query(plan) = expanded.to_mut() else {
+                    unreachable!()
+                };
+                let (Clause::With(proj) | Clause::Return(proj)) = &mut plan[i] else {
+                    unreachable!()
+                };
+                for (expr, name) in std::mem::take(&mut proj.items) {
+                    if matches!(expr, Expr::Star) {
+                        proj.items
+                            .extend(scope.keys().map(|k| (Expr::Var(k.clone()), k.clone())));
+                    } else {
+                        proj.items.push((expr, name));
+                    }
+                }
+            }
+            match clause {
+                Clause::Match {
+                    patterns, filter, ..
+                } => {
+                    for p in patterns {
+                        self.pattern(&mut scope, p, false)?;
+                    }
+                    self.predicate(&scope, filter.as_ref())?;
+                }
+                Clause::Create(patterns) => {
+                    for p in patterns {
+                        self.pattern(&mut scope, p, true)?;
+                    }
+                }
+                Clause::Merge(pattern) => self.pattern(&mut scope, pattern, true)?,
+                Clause::Delete { vars, .. } => {
+                    for name in vars {
+                        if !matches!(scope.get(name), Some(Kind::Node(_) | Kind::Edge(_))) {
+                            return Err(invalid(format!(
+                                "DELETE expects a node or relationship variable, got {name}"
+                            )));
+                        }
+                    }
+                }
+                Clause::Unwind { expr, var } => {
+                    self.infer(&scope, expr, false)?
+                        .expect(&Kind::List, "UNWIND")?;
+                    declare(&mut scope, var, Kind::Dynamic)?;
+                }
+                Clause::With(projection) => scope = self.project(&scope, projection)?,
+                Clause::Return(projection) => {
+                    if i + 1 != clauses.len() {
+                        return Err(invalid("RETURN must be the last clause"));
+                    }
+                    self.project(&scope, projection)?;
+                }
+            }
+        }
+        match clauses.last() {
+            Some(Clause::Match { .. } | Clause::With(_) | Clause::Unwind { .. }) | None => {
+                Err(invalid("query must end with RETURN or an update"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn project(&self, input: &Scope, p: &Projection) -> Result<Scope> {
+        let mut output = Scope::new();
+        for (expr, alias) in &p.items {
+            if matches!(expr, Expr::Star) {
+                if input.is_empty() {
+                    return Err(invalid("no variables in scope for *"));
+                }
+                for (name, kind) in input {
+                    declare(&mut output, name, kind.clone())?;
+                }
+            } else {
+                // Aliases are simultaneous: a sibling projection sees only the input.
+                declare(&mut output, alias, self.infer(input, expr, true)?)?;
+            }
+        }
+        if output.is_empty() {
+            return Err(invalid("empty projection"));
+        }
+        self.predicate(&output, p.filter.as_ref())?;
+        if !p.order.is_empty() {
+            let mut visible = input.clone();
+            visible.extend(output.clone());
+            for (expr, _) in &p.order {
+                self.infer(&visible, expr, false)?;
+            }
+        }
+        for expr in p.skip.iter().chain(&p.limit) {
+            // Pagination must not depend on an individual row.
+            self.infer(&Scope::new(), expr, false)?
+                .expect(&Kind::Int, "SKIP/LIMIT")?;
+        }
+        Ok(output)
+    }
+
+    fn predicate(&self, scope: &Scope, filter: Option<&Expr>) -> Result<()> {
+        if let Some(expr) = filter {
+            self.infer(scope, expr, false)?
+                .expect(&Kind::Bool, "WHERE")?;
+        }
+        Ok(())
+    }
+
+    fn pattern(&self, scope: &mut Scope, p: &Pattern, write: bool) -> Result<()> {
+        let mut left = self.node(scope, &p.start, write)?;
+        for (rel, node) in &p.hops {
+            if write && (rel.direction == Direction::Both || rel.range.is_some()) {
+                return Err(invalid(
+                    "updates require a directed, fixed-length relationship",
+                ));
+            }
+            if let Some(range) = &rel.range
+                && range.max.is_some_and(|max| max < range.min)
+            {
+                return Err(invalid("invalid traversal bounds"));
+            }
+            let label = rel.label.as_deref();
+            if write && label.is_none() {
+                return Err(invalid("relationship creation requires a type"));
+            }
+            self.attributes(scope, label, false, &rel.props)?;
+            if let Some(var) = &rel.var {
+                let kind = if rel.range.is_some() {
+                    Kind::List
+                } else {
+                    Kind::Edge(rel.label.clone())
+                };
+                declare(scope, var, kind)?;
+            }
+            let right = self.node(scope, node, write)?;
+            // In a variable-length read the endpoint labels need not be a direct pair.
+            if rel.range.is_none()
+                && let (Some(name), Some(a), Some(b)) = (label, &left, &right)
+            {
+                let valid = self.table(name)?.endpoints.iter().any(|(src, dst)| {
+                    (rel.direction != Direction::In && src == a && dst == b)
+                        || (rel.direction != Direction::Out && src == b && dst == a)
+                });
+                if !valid {
+                    return Err(Error::new(
+                        if write { "constraint" } else { "bind" },
+                        format!("invalid endpoints for {name} between {a} and {b}"),
+                    ));
+                }
+            }
+            left = right;
+        }
+        if let Some(path) = &p.var {
+            declare(scope, path, Kind::Path)?;
+        }
+        Ok(())
+    }
+
+    fn node(&self, scope: &mut Scope, node: &NodePattern, write: bool) -> Result<Option<String>> {
+        let existing = node.var.as_ref().and_then(|name| scope.get(name));
+        let label = match existing {
+            Some(Kind::Node(old)) => {
+                if let (Some(current), Some(new)) = (old, &node.label)
+                    && current != new
+                {
+                    return Err(invalid("conflicting labels for the same node"));
+                }
+                if write && !node.props.is_empty() {
+                    return Err(invalid("cannot redeclare properties on a bound node"));
+                }
+                old.clone().or_else(|| node.label.clone())
+            }
+            Some(_) => return Err(invalid("node pattern requires a node variable")),
+            None if write && node.label.is_none() => {
+                return Err(invalid("node creation requires a label"));
+            }
+            None => node.label.clone(),
+        };
+        self.attributes(scope, label.as_deref(), true, &node.props)?;
+        if let Some(var) = &node.var {
+            scope.insert(var.clone(), Kind::Node(label.clone()));
+        }
+        Ok(label)
+    }
+
+    fn attributes(
+        &self,
+        scope: &Scope,
+        label: Option<&str>,
+        node: bool,
+        props: &[(String, Expr)],
+    ) -> Result<()> {
+        let schema = label.map(|l| self.table(l)).transpose()?;
+        if let Some(s) = schema
+            && s.is_node() != node
+        {
+            return Err(invalid(format!("wrong table kind for {}", s.name)));
+        }
+        let mut keys = BTreeSet::new();
+        for (key, expr) in props {
+            if !keys.insert(key) {
+                return Err(invalid(format!("duplicate property {key}")));
+            }
+            let ty = self.infer(scope, expr, false)?;
+            if let Some(s) = schema {
+                ty.expect(&Kind::field(s, key)?, key)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn declare(scope: &mut Scope, name: &str, kind: Kind) -> Result<()> {
+    if scope.insert(name.to_owned(), kind).is_some() {
+        return Err(invalid(format!("duplicate binding {name}")));
+    }
+    Ok(())
+}
