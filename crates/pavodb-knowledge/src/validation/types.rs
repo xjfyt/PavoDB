@@ -104,7 +104,7 @@ pub(super) fn datatype(iri: &str) -> Result<()> {
             .is_some_and(|tail| {
                 matches!(
                     tail,
-                    "string>" | "integer>" | "decimal>" | "date>" | "boolean>"
+                    "string>" | "integer>" | "decimal>" | "byte>" | "date>" | "boolean>"
                 )
             }) =>
         {
@@ -123,6 +123,7 @@ pub(super) fn matches_type(value: &Term, iri: &str) -> bool {
     match l.datatype().as_str().strip_prefix(XSD) {
         Some("string") => true,
         Some("integer" | "decimal") => numeric(value),
+        Some("byte") => l.value().parse::<i8>().is_ok(),
         Some("boolean") => matches!(l.value(), "true" | "false" | "0" | "1"),
         Some("date") => valid_date(l.value()),
         _ => l.language().is_some(),

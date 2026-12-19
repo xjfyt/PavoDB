@@ -18,7 +18,9 @@
 
 - 支持显式目标节点、目标类、隐式类目标、指定谓词的主体或客体。类成员识别沿数据图的 `rdfs:subClassOf` 递归去重。支持节点形状、直接属性及单谓词逆向路径、停用形状和指定严重度。
 - 支持最小和最大数量、类、六类节点种类、数据类型、固定值、枚举列表、最小和最大长度、语言范围和同语言唯一性。长度按 Unicode 字符计。整数和十进制值域支持包含或排除边界的上下限，按十进制数位比较。无法比较的值逐项报告。
-- `sh:datatype` 限 string、integer、decimal、boolean、date 和 rdf:langString。日期限定无时区、四位非零年份的公历年月日。不能用这个日期子集验证带时区输入。IRI、字面量的词法和语言须符合[交换合同](09-rdf-skos.md)。
+- `sh:datatype` 限 string、integer、decimal、byte、boolean、date 和 rdf:langString。[xsd:byte](https://www.w3.org/TR/xmlschema11-2/#byte) 要求显式类型、带可选正负号的十进制整数和 -128 至 127 的闭区间。日期限定无时区、四位非零年份的公历年月日。不能用这个日期子集验证带时区输入。IRI、字面量的词法和语言须符合[交换合同](09-rdf-skos.md)。
+- [属性值集合比较](https://www.w3.org/TR/shacl/#EqualsConstraintComponent)使用 RDF 词项身份。`sh:equals` 对两侧独有的值分别报告，`sh:disjoint` 对交集逐值报告。节点形状取焦点本身作左侧值，属性形状按路径取值。右侧都从焦点沿指定谓词正向取值。同一参数的多个谓词分别检查。
+- [封闭节点形状](https://www.w3.org/TR/shacl/#ClosedConstraintComponent)用 `sh:closed true` 限制焦点的出边。允许的谓词来自 `sh:property` 声明的直接路径和可选的 `sh:ignoredProperties` IRI 列表。逆向路径不能放行同名正向谓词。每条额外出边报告实际谓词及客体。独立的忽略列表和属性形状上的 `sh:closed` 均明确拒绝。运行 `cargo test --locked -p pavodb-knowledge --test validation_properties` 复查增量、报告与提交拦截。
 - 不接受跨图空白节点目标、命名图直接混检、复合路径、任意 SPARQL 约束、脚本或未支持的 SHACL 谓词。标注消息不参与判定。该子集不覆盖完整 SHACL Core。运行 `cargo test --locked -p pavodb-knowledge --test validation` 复验。
 
 形状图中孤立的路径表达式空白节点不会自行成为形状。形状经 `sh:path` 引用路径时才检查该路径的结构，仍只支持直接谓词和单谓词逆向路径。路径构造和显式形状类型、目标或约束混用时也会校验，不能借此隐藏错误。运行 `cargo test --locked -p pavodb-knowledge --lib validation::compile` 复查未使用的畸形路径及已引用路径的拒绝行为。

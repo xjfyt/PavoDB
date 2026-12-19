@@ -58,6 +58,8 @@ impl<'a> Graph<'a> {
             .ok_or_else(|| invalid(format!("missing {p} on {id}")))
     }
     pub(super) fn list(&self, mut id: &'a str, b: &Budget) -> Result<BTreeSet<String>> {
+        const FIRST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>";
+        const REST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
         let mut seen = BTreeSet::new();
         let mut values = BTreeSet::new();
         while id != "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>" {
@@ -65,13 +67,17 @@ impl<'a> Graph<'a> {
             if !seen.insert(id) {
                 return Err(invalid("cyclic SHACL list"));
             }
-            let value = self.one(id, "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>")?;
+            let value = self.one(id, FIRST)?;
             if value.starts_with("_:") {
                 return Err(invalid("cross-graph blank node in value list"));
             }
             b.charge(160 + value.len())?;
             values.insert(value.into());
-            id = self.one(id, "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>")?;
+            id = self.one(id, REST)?;
+        }
+        b.tick(1)?;
+        if self.optional(id, FIRST)?.is_some() || self.optional(id, REST)?.is_some() {
+            return Err(invalid("rdf:nil cannot extend a SHACL list"));
         }
         Ok(values)
     }

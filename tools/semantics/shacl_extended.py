@@ -14,7 +14,11 @@ from support import arguments, call, rdf, save
 
 # Digest sorted IDs only, independently of candidate and Jena observations.
 ID_SHA256 = "0890ebb71f3433c010719b8d201dc9826dfe7be84d43423b744c48f4f0a81d10"
-REQUIRED = {"path/path-unused-001"}
+REQUIRED = {
+    "path/path-unused-001",
+    "node/closed-001", "node/closed-002", "node/disjoint-001", "node/equals-001",
+    "property/disjoint-001", "property/equals-001", "property/datatype-ill-formed",
+}
 UNSUPPORTED = (
     "unsupported SHACL predicate <", "unsupported SHACL property path",
     "range bound must be integer or decimal", "unsupported sh:datatype",

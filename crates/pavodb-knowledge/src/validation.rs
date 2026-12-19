@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 mod compile;
 mod graph;
 mod incremental;
+mod pairs;
 pub use incremental::{CheckScope, ValidatedGraph};
 mod types;
 use graph::Graph;
+use pairs::Pair;
 const SH: &str = "<http://www.w3.org/ns/shacl#";
 fn short(v: &str) -> Option<&str> {
     v.strip_prefix(SH)?.strip_suffix('>')
@@ -57,6 +59,8 @@ enum Test {
     In(BTreeSet<String>),
     Language(BTreeSet<String>),
     Bound(Term),
+    Pair(Pair, String),
+    Closed(BTreeSet<String>),
 }
 #[derive(Debug, Clone)]
 struct Constraint {
@@ -144,25 +148,58 @@ impl Shape {
         }
         for c in &self.constraints {
             b.tick(1)?;
-            let mut issue = |value: Option<&str>| -> Result<()> {
+            let mut emit = |value: Option<&str>, unexpected: Option<&str>| -> Result<()> {
+                let path = unexpected.map(|p| (p, false)).or_else(|| {
+                    self.property
+                        .as_ref()
+                        .map(|p| (p.predicate.as_str(), p.inverse))
+                });
                 b.charge(
                     400 + self.id.len()
                         + self.severity.len()
-                        + self.property.as_ref().map_or(0, |p| p.predicate.len())
+                        + c.component.len()
+                        + path.map_or(0, |(p, _)| p.len())
                         + focus.len()
                         + value.map_or(0, str::len),
                 )?;
                 results.push(Violation {
                     focus_node: focus.into(),
                     source_shape: self.id.clone(),
-                    result_path: self.property.clone(),
+                    result_path: path.map(|(predicate, inverse)| PropertyPath {
+                        predicate: predicate.into(),
+                        inverse,
+                    }),
                     source_constraint_component: c.component.clone(),
                     value: value.map(String::from),
                     result_severity: self.severity.clone(),
                 });
                 Ok(())
             };
+            if let Test::Closed(allowed) = &c.test {
+                // Only node shapes can use this profile. Each unexpected
+                // outgoing triple carries its own forward result path.
+                if let Some(edges) = data.out.get(focus) {
+                    for (&predicate, targets) in edges {
+                        b.tick(1)?;
+                        if !allowed.contains(predicate) {
+                            for &object in targets {
+                                b.tick(1)?;
+                                emit(Some(object), Some(predicate))?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut issue = |value: Option<&str>| emit(value, None);
             match &c.test {
+                Test::Pair(kind, predicate) => {
+                    let other = data
+                        .out
+                        .get(focus)
+                        .and_then(|row| row.get(predicate.as_str()));
+                    kind.check(&values, other, b, |value| issue(Some(value)))?;
+                }
                 Test::Count(n) if c.field == "minCount" => {
                     if values.len() < *n {
                         issue(None)?;

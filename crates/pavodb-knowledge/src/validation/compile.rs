@@ -63,6 +63,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
     let mut disabled = false;
     let mut severity = sh("Violation");
     let mut property = None;
+    let mut closed = None;
+    let mut ignored = None;
     let mut typed_node = false;
     let mut typed_property = false;
     for (&p, values) in &g.out[id] {
@@ -88,6 +90,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     | "property"
                     | "class"
                     | "hasValue"
+                    | "equals"
+                    | "disjoint"
                     | "message"
                     | "name"
                     | "description"
@@ -120,6 +124,21 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                 }
                 "property" => {
                     links.push(v.to_owned());
+                    continue;
+                }
+                "closed" => {
+                    closed = Some(types::boolean(v)?);
+                    continue;
+                }
+                "ignoredProperties" => {
+                    let list = g.list(v, b)?;
+                    for predicate in &list {
+                        b.tick(1)?;
+                        if !predicate.starts_with('<') {
+                            return Err(invalid("sh:ignoredProperties requires a list of IRIs"));
+                        }
+                    }
+                    ignored = Some(list);
                     continue;
                 }
                 "severity" => {
@@ -155,6 +174,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     Test::Kind(kind.into())
                 }
                 "hasValue" => Test::Contains(external(v)?),
+                "equals" => Test::Pair(Pair::Equals, iri(v)?),
+                "disjoint" => Test::Pair(Pair::Disjoint, iri(v)?),
                 // W3C uniqueLang-002 requires the literal true, not its
                 // value-equivalent lexical variant "1"^^xsd:boolean.
                 "uniqueLang" => Test::UniqueLang(types::boolean(v)? && v.starts_with("\"true\"")),
@@ -204,6 +225,32 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                 .any(|c| matches!(c.field.as_str(), "minCount" | "maxCount" | "uniqueLang")))
     {
         return Err(invalid("incompatible node and property shape parameters"));
+    }
+    if ignored.is_some() && closed.is_none() {
+        return Err(invalid("sh:ignoredProperties requires sh:closed"));
+    }
+    if closed.is_some() && property.is_some() {
+        // Checking a value node's own outgoing edges would require more
+        // than the two endpoints used by incremental validation.
+        return Err(invalid("sh:closed is supported only on node shapes"));
+    }
+    if closed == Some(true) {
+        let mut allowed = ignored.unwrap_or_default();
+        let path = sh("path");
+        for link in &links {
+            b.tick(1)?;
+            let predicate = g.one(link, &path)?;
+            // Inverse paths are blank nodes, not permitted forward predicates.
+            if predicate.starts_with('<') {
+                b.charge(80 + predicate.len())?;
+                allowed.insert(predicate.into());
+            }
+        }
+        constraints.push(Constraint {
+            field: "closed".into(),
+            component: sh("ClosedConstraintComponent"),
+            test: Test::Closed(allowed),
+        });
     }
     Ok(Shape {
         id: id.into(),
