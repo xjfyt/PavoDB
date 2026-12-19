@@ -9,7 +9,10 @@ use redb::{
 use std::path::Path;
 
 mod maintenance;
+mod point_write;
 mod seek;
+
+pub use point_write::{PointSnapshot, PointWriter};
 
 type Table = ReadOnlyTable<u64, &'static [u8]>;
 

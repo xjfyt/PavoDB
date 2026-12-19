@@ -5,7 +5,7 @@ mod disk;
 mod index;
 mod reader;
 mod records;
-pub use reader::{RecordInfo, RecordKind, RecordReader};
+pub use reader::{PointSnapshot, PointWriter, RecordInfo, RecordKind, RecordReader};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -298,34 +298,40 @@ impl WriteTxn {
     }
 
     fn publish(&self, persist: impl FnOnce() -> Result<()>) -> Result<()> {
-        // The lease excludes other writers. Readers can keep pinning the
-        // last committed graph while redb flushes the new one.
-        let mut pending = PendingCommit {
-            current: &self.lease.0.current,
-            published: false,
-        };
-        persist()
-            .map_err(|err| storage(format!("commit outcome uncertain; reopen the store: {err}")))?;
-        // Exchange only the pointer under the lock. Release the retired
-        // snapshot after dropping the write guard.
-        let _retired = pending
-            .current
-            .write()
-            .map_err(storage)?
-            .replace(self.graph.clone());
-        pending.published = true;
-        Ok(())
+        publish_after_commit(&self.lease.0.current, || {
+            persist()?;
+            Ok(self.graph.clone())
+        })
     }
+}
+
+// Both owners exclude competing writers before staging. Readers keep pinning
+// the previous snapshot throughout the flush and installation of the next one.
+fn publish_after_commit<T>(
+    current: &RwLock<Option<Arc<T>>>,
+    persist: impl FnOnce() -> Result<Arc<T>>,
+) -> Result<()> {
+    let mut pending = PendingCommit {
+        current,
+        published: false,
+    };
+    let next = persist()
+        .map_err(|err| storage(format!("commit outcome uncertain; reopen the store: {err}")))?;
+    // Exchange only the pointer under the lock. Release the retired snapshot
+    // after dropping the write guard.
+    let _retired = current.write().map_err(storage)?.replace(next);
+    pending.published = true;
+    Ok(())
 }
 
 // Once the durable commit starts, an error or unwind leaves its outcome
 // unknown. Seal the handle before the writer lease can be released.
-struct PendingCommit<'a> {
-    current: &'a RwLock<Option<Arc<Graph>>>,
+struct PendingCommit<'a, T> {
+    current: &'a RwLock<Option<Arc<T>>>,
     published: bool,
 }
 
-impl Drop for PendingCommit<'_> {
+impl<T> Drop for PendingCommit<'_, T> {
     fn drop(&mut self) {
         if !self.published {
             let _retired = self

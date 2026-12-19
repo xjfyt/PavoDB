@@ -1,0 +1,378 @@
+use super::*;
+use crate::{RecordKind, Store, tests::Fixture};
+use pavodb_contracts::{Direction, Props, Schema, json};
+use redb::TableDefinition;
+use std::process::{self, Command};
+
+fn seed(path: &Path, constrained: bool) -> Result<()> {
+    let mut tx = Store::create_new(path)?.begin()?;
+    let g = tx.graph();
+    let mut node: Schema = serde_json::from_value(json!({
+        "name":"V","fields":[{"name":"id","ty":"STRING"},{"name":"score","ty":"INT64"},
+        {"name":"label","ty":"STRING"},{"name":"ready","ty":"BOOLEAN"}],
+        "primary_key":"id","endpoints":[]
+    }))
+    .unwrap();
+    if constrained {
+        node.constraints.unique.push(vec!["score".into()]);
+    }
+    g.create_table(node, false)?;
+    g.create_table(
+        serde_json::from_value(json!({
+            "name":"E", "fields":[], "primary_key":null, "endpoints":[["V","V"]]
+        }))
+        .unwrap(),
+        false,
+    )?;
+    for (key, value) in [("根", json!(10)), ("b", json!(20)), ("x", Value::Null)] {
+        g.insert_node_id(
+            "V",
+            Props::from_iter([
+                ("id".into(), json!(key)),
+                ("score".into(), value),
+                ("label".into(), json!("Y")),
+                ("ready".into(), json!(true)),
+            ]),
+        )?;
+    }
+    for (src, dst) in [(1, 2), (1, 2), (1, 1), (2, 1)] {
+        g.insert_edge_id("E", src, dst, Props::new())?;
+    }
+    tx.commit()
+}
+
+fn fixture() -> Result<Fixture> {
+    let f = Fixture::new();
+    seed(&f.0, false)?;
+    indexes(&f, "label")?;
+    Ok(f)
+}
+
+fn indexes(f: &Fixture, field: &str) -> Result<()> {
+    RecordReader::replace_property_indexes(
+        &f.0,
+        StoreOptions::default(),
+        &[("V", field)],
+        &Budget::default(),
+    )
+}
+
+fn edit(f: &Fixture, change: impl FnOnce(&WriteTransaction) -> Result<()>) -> Result<()> {
+    let db = disk::open_maintenance(&f.0)?;
+    let tx = db.begin_write().map_err(storage)?;
+    change(&tx)?;
+    tx.commit().map_err(storage)
+}
+
+fn score(reader: &RecordReader, key: &str) -> Result<i64> {
+    Ok(reader
+        .get_by_primary_key("V", &json!(key), &Budget::default())?
+        .unwrap()["score"]
+        .as_i64()
+        .unwrap())
+}
+
+fn reopen(path: &Path, expected: i64) -> Result<()> {
+    let budget = Budget::default();
+    let store = Store::open_read_only(path)?;
+    let graph = store.snapshot()?;
+    assert_eq!(graph.lookup("V", &json!("b")).unwrap()["score"], expected);
+    assert_eq!(graph.neighbors(1, Direction::Both).count(), 4);
+    drop(store);
+    let reader = RecordReader::open(path)?;
+    assert_eq!(score(&reader, "b")?, expected);
+    assert_eq!(
+        reader
+            .scan(RecordKind::Edge, 0, &budget)?
+            .collect::<Result<Vec<_>>>()?
+            .len(),
+        4
+    );
+    reader.verify_indexes(&budget)
+}
+
+#[test]
+fn pinned_cursors_and_indexed_properties_span_commits_and_full_reopen() -> Result<()> {
+    let f = fixture()?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&f.0, &b)?;
+    assert!(PointWriter::open(&f.0, &b).is_err());
+    assert!(RecordReader::open(&f.0).is_err());
+    assert!(Store::open_existing(&f.0).is_err());
+    let pinned = writer.snapshot()?;
+    let mut cursor = pinned.checked_neighbors(1, Direction::Out, 0, &b)?;
+    assert_eq!(cursor.next().unwrap()?.1["score"], 20);
+    let old_info = pinned.info();
+    let changed = std::thread::scope(|scope| {
+        scope
+            .spawn(|| writer.set_i64("V", &json!("b"), "score", 21, &b))
+            .join()
+            .unwrap()
+    })?;
+    assert_eq!(changed.changed_records, 1);
+    assert!(changed.encoded_bytes > 0);
+    assert_eq!(score(&*writer.snapshot()?, "b")?, 21);
+    assert_eq!(
+        writer.set_i64("V", &json!("b"), "score", 21, &b)?,
+        CommitStats::default()
+    );
+    writer.set_i64("V", &json!("b"), "score", -9, &b)?;
+    assert_eq!(score(&pinned, "b")?, 20);
+    assert_eq!(cursor.next().unwrap()?.1["score"], 20);
+    assert_eq!(cursor.next().unwrap()?.1["score"], 10);
+    assert!(cursor.next().is_none());
+    drop(cursor);
+    let current = writer.snapshot()?;
+    assert_eq!(old_info, current.info());
+    assert_eq!(
+        current
+            .checked_neighbors(1, Direction::Out, 4, &b)?
+            .next()
+            .unwrap()?
+            .1["score"],
+        -9
+    );
+    let rows = current
+        .seek_property("V", "label", &json!("Y"), 1, &b)?
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(rows[0]["score"], -9);
+    assert_eq!(rows.len(), 2);
+    current.verify_indexes(&b)?;
+    pinned.verify_indexes(&b)?;
+    drop((pinned, current));
+    drop(writer);
+    reopen(&f.0, -9)?;
+    let mut ordinary = Store::open_existing(&f.0)?.begin()?;
+    ordinary.graph().update(2, "score", json!(33))?;
+    ordinary.commit()?;
+    reopen(&f.0, 33)
+}
+
+#[test]
+fn invalid_target_types_constraints_and_unavailable_keys_fail_closed() -> Result<()> {
+    let f = fixture()?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&f.0, &b)?;
+    for (label, key, field, value) in [
+        ("V", json!("b"), "id", 1),
+        ("V", json!("b"), "_id", 1),
+        ("V", json!("b"), "absent", 1),
+        ("V", json!("b"), "label", 1),
+        ("V", json!("b"), "ready", 1),
+        ("E", json!("b"), "score", 1),
+        ("missing", json!("b"), "score", 20),
+        ("V", json!("x"), "score", 20),
+        ("V", json!("missing"), "score", 20),
+        ("V", json!(2), "score", 20),
+        ("V", json!("b"), "score", 100),
+    ] {
+        assert!(writer.set_i64(label, &key, field, value, &b).is_err());
+    }
+    drop(writer);
+    indexes(&f, "score")?;
+    let writer = PointWriter::open(&f.0, &b)?;
+    assert_eq!(
+        writer
+            .set_i64("V", &json!("b"), "score", 21, &b)
+            .unwrap_err()
+            .stage,
+        "unsupported"
+    );
+    drop(writer);
+    reopen(&f.0, 20)?;
+    let f = Fixture::new();
+    seed(&f.0, true)?;
+    assert!(matches!(PointWriter::open(&f.0, &b), Err(e) if e.stage == "unsupported"));
+    reopen(&f.0, 20)
+}
+
+#[test]
+fn budget_after_staging_aborts_without_publishing_or_blocking_the_next_writer() -> Result<()> {
+    let f = fixture()?;
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    assert!(matches!(PointWriter::open(&f.0, &cancelled), Err(e) if e.stage == "cancelled"));
+    assert!(
+        matches!(PointWriter::open(&f.0, &Budget::new(5, 8192)), Err(e) if e.stage == "budget")
+    );
+    let options = StoreOptions::new(10)?;
+    assert!(PointWriter::open_with_options(&f.0, options, &Budget::default()).is_err());
+    let writer = PointWriter::open(&f.0, &Budget::default())?;
+    let update = |b: &Budget| writer.set_i64("V", &json!("b"), "score", 21, b);
+    assert_eq!(update(&cancelled).unwrap_err().stage, "cancelled");
+    assert_eq!(update(&Budget::new(100, 1)).unwrap_err().stage, "budget");
+    // Field check, key lookup, row decode and staging succeed. The final
+    // pre-commit work charge fails after redb has received a replacement.
+    assert_eq!(update(&Budget::new(4, 8192)).unwrap_err().stage, "budget");
+    assert_eq!(score(&*writer.snapshot()?, "b")?, 20);
+    assert_eq!(update(&Budget::default())?.changed_records, 1);
+    drop(writer);
+    reopen(&f.0, 21)
+}
+
+#[test]
+fn exclusive_lease_and_lost_ack_pin_old_reads_but_seal_new_ones() -> Result<()> {
+    let f = fixture()?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&f.0, &b)?;
+    let old = writer.snapshot()?;
+    let lease = writer.writer.lock().unwrap();
+    let (tx, _) = writer.stage("V", &json!("b"), "score", 21, &b)?.unwrap();
+    let err = publish_after_commit(&writer.current, || {
+        tx.commit().map_err(storage)?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    assert_eq!(
+                        writer
+                            .set_i64("V", &json!("b"), "score", 22, &b)
+                            .unwrap_err()
+                            .stage,
+                        "transaction"
+                    );
+                    assert!(writer.current.try_read().is_ok());
+                    assert_eq!(score(&*writer.snapshot()?, "b")?, 20);
+                    Ok(())
+                })
+                .join()
+                .unwrap()
+        })?;
+        Err(storage("injected lost acknowledgment"))
+    })
+    .unwrap_err();
+    assert!(err.message.contains("commit outcome uncertain"));
+    drop(lease);
+    assert!(writer.snapshot().is_err());
+    assert!(writer.set_i64("V", &json!("b"), "score", 22, &b).is_err());
+    assert_eq!(score(&old, "b")?, 20);
+    drop(old);
+    drop(writer);
+    reopen(&f.0, 21)
+}
+
+#[test]
+fn unknown_layout_and_equal_count_stale_indexes_are_not_accepted() -> Result<()> {
+    let b = Budget::default();
+    for case in 0..6 {
+        let f = fixture()?;
+        edit(&f, |tx| {
+            match case {
+                0 => {
+                    tx.open_table(TableDefinition::<u64, u64>::new("ix_future"))
+                        .map_err(storage)?;
+                }
+                1 => {
+                    tx.open_table(records::META)
+                        .map_err(storage)?
+                        .insert("future", &[1u8][..])
+                        .map_err(storage)?;
+                }
+                2 => {
+                    tx.open_table(TableDefinition::<u8, &[u8]>::new("ix1_stamp"))
+                        .map_err(storage)?
+                        .insert(2, &[1u8][..])
+                        .map_err(storage)?;
+                }
+                3 | 4 => {
+                    let name = if case == 3 { "ix1_in" } else { "ix1_out" };
+                    let mut table = tx
+                        .open_table(TableDefinition::<(u64, u64), ()>::new(name))
+                        .map_err(storage)?;
+                    let endpoint = if case == 3 { 2 } else { 1 };
+                    table.remove((endpoint, 4)).map_err(storage)?.unwrap();
+                    table.insert((3, 4), ()).map_err(storage)?;
+                }
+                _ => {
+                    let mut table = tx.open_table(records::NODES).map_err(storage)?;
+                    let raw = table.get(2).map_err(storage)?.unwrap().value().to_vec();
+                    let mut row: Value = serde_json::from_slice(&raw).unwrap();
+                    row["label"] = json!("Z");
+                    let new = serde_json::to_vec(&row).unwrap();
+                    assert_eq!(new.len(), raw.len());
+                    table.insert(2, new.as_slice()).map_err(storage)?;
+                }
+            }
+            Ok(())
+        })?;
+        assert!(
+            PointWriter::open(&f.0, &b).is_err(),
+            "accepted bad layout {case}"
+        );
+        assert_eq!(score(&RecordReader::open(&f.0)?, "b")?, 20);
+    }
+    let missing = Fixture::new();
+    assert!(PointWriter::open(&missing.0, &b).is_err());
+    assert!(!missing.0.exists());
+    disk::make_legacy(&missing.0, &Default::default())?;
+    assert!(PointWriter::open(&missing.0, &b).is_err());
+    Ok(())
+}
+
+#[test]
+fn same_width_legacy_rewrite_requires_explicit_index_recovery() -> Result<()> {
+    let f = fixture()?;
+    let b = Budget::default();
+    let before = RecordReader::open(&f.0)?.info();
+    edit(&f, |tx| {
+        let mut meta = tx.open_table(records::META).map_err(storage)?;
+        let stamp = meta
+            .get(records::KEY)
+            .map_err(storage)?
+            .unwrap()
+            .value()
+            .to_vec();
+        let legacy =
+            serde_json::to_vec(&records::decode(&stamp, StoreOptions::default())?).unwrap();
+        meta.insert(records::KEY, legacy.as_slice())
+            .map_err(storage)?;
+        let mut table = tx.open_table(records::NODES).map_err(storage)?;
+        let raw = table.get(2).map_err(storage)?.unwrap().value().to_vec();
+        let mut row: Value = serde_json::from_slice(&raw).unwrap();
+        row["score"] = json!(22);
+        row["label"] = json!("Z");
+        let new = serde_json::to_vec(&row).unwrap();
+        assert_eq!(new.len(), raw.len());
+        table.insert(2, new.as_slice()).map_err(storage)?;
+        Ok(())
+    })?;
+    assert_eq!(RecordReader::open(&f.0)?.info(), before);
+    assert!(PointWriter::open(&f.0, &b).is_err());
+    assert_eq!(score(&RecordReader::open(&f.0)?, "b")?, 22);
+    indexes(&f, "label")?;
+    let writer = PointWriter::open(&f.0, &b)?;
+    writer.set_i64("V", &json!("b"), "score", 23, &b)?;
+    drop(writer);
+    reopen(&f.0, 23)
+}
+
+#[test]
+fn point_process_exit_before_or_after_durable_commit_recovers_whole_record() -> Result<()> {
+    const MODE: &str = "PAVODB_TEST_POINT_EXIT";
+    if let Some(mode) = std::env::var_os(MODE) {
+        let path = Path::new("db.pavo");
+        seed(path, false)?;
+        let b = Budget::default();
+        let writer = PointWriter::open(path, &b)?;
+        let (tx, _) = writer.stage("V", &json!("b"), "score", 21, &b)?.unwrap();
+        if mode == "before" {
+            process::exit(73);
+        }
+        tx.commit().map_err(storage)?;
+        process::exit(74);
+    }
+    for (mode, exit, expected) in [("before", 73, 20), ("after", 74, 21)] {
+        let f = Fixture::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("point_process_exit_before_or_after_durable_commit_recovers_whole_record")
+            .env(MODE, mode)
+            .current_dir(f.0.parent().unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(exit));
+        let recovered = PointWriter::open(&f.0, &Budget::default())?;
+        assert_eq!(score(&*recovered.snapshot()?, "b")?, expected);
+        drop(recovered);
+        reopen(&f.0, expected)?;
+    }
+    Ok(())
+}

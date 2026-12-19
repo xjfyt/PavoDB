@@ -59,6 +59,33 @@ pub(super) struct Tables {
     pub(super) properties: Option<property::Reader>,
 }
 
+// The point writer may only leave indexes untouched when all tables and
+// configuration keys are known. Call after opening every required table:
+// four authoritative tables, four index tables and optionally ixp1_rows.
+pub(super) fn check_point_layout(tx: &ReadTransaction, tables: &Tables) -> Result<()> {
+    let properties = usize::from(tables.properties.is_some());
+    if tx.list_tables().map_err(storage)?.count() != 8 + properties
+        || tx.list_multimap_tables().map_err(storage)?.next().is_some()
+        || tx
+            .open_table(records::META)
+            .map_err(storage)?
+            .len()
+            .map_err(storage)?
+            != 1
+        || tx
+            .open_table(STAMP)
+            .map_err(storage)?
+            .len()
+            .map_err(storage)?
+            != 1 + properties as u64
+    {
+        return Err(storage(
+            "point writes require an exact v2 table and index layout",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn open(tx: &ReadTransaction, stamp: [u64; 6], graph: &Graph) -> Result<Option<Tables>> {
     let meta = tx.open_table(records::META).map_err(storage)?;
     let value = meta

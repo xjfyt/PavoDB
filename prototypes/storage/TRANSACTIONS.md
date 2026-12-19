@@ -1,6 +1,6 @@
 # 快照与并发
 
-> **对应代码** — [写事务和快照](src/lib.rs) · [提交与恢复](README.md) · [并发回归](src/tests/concurrency.rs)
+> **对应代码** — [写事务和快照](src/lib.rs) · [按需点写](src/reader/point_write.rs) · [提交与恢复](README.md) · [并发回归](src/tests/concurrency.rs) · [点写回归](src/tests/point_write.rs)
 > **维护提示** — 写者所有权、可见时点或失败后的恢复步骤变化时同步维护
 > **最后验证** — 2026-12-20
 
@@ -36,3 +36,34 @@ cargo test --locked -p pavodb-storage concurrency
 ```
 
 测试在持久化回调中启动另一线程，检查写者冲突和新读者能否立即获取读锁，保留旧快照跨过真实 redb 提交，核对删除后的邻接及重开结果。另有落盘成功后模拟丢失确认、同步阶段展开 panic、丢弃事务和校验失败的回归。用同步事件确认顺序，不按磁盘耗时推测执行阶段。
+
+## 四、按主键修改单个定长整数
+
+`pavodb_storage::PointWriter` 是独立的 Rust 存储入口，供大图上的有限更新使用。调用方显式选择该接口。常驻 `Store`、Cypher 会话、磁盘只读查询和既有事务边界保持各自原有行为。
+
+```rust
+use pavodb_contracts::{Budget, Result, json};
+use pavodb_storage::{PointWriter, StoreOptions};
+use std::path::Path;
+
+fn update(path: &Path) -> Result<()> {
+    let audit = Budget::new(80_000_000, 3_000_000_000);
+    let options = StoreOptions::new(1 << 30)?;
+    let writer = PointWriter::open_with_options(path, options, &audit)?;
+    let key = json!(7);
+    let pinned = writer.snapshot()?;
+    writer.set_i64("V", &key, "score", 1000008, &Budget::default())?;
+    let current = writer.snapshot()?;
+    assert_eq!(pinned.get_by_primary_key("V", &key, &Budget::default())?.unwrap()["score"], 1000007);
+    assert_eq!(current.get_by_primary_key("V", &key, &Budget::default())?.unwrap()["score"], 1000008);
+    Ok(())
+}
+```
+
+示例假定 `V.id` 为整数主键，节点 7 当前 `score` 为 1000007。打开和每次写入各用独立预算。打开时独占现有 v2 文件，按既有流程恢复，读取完整目录并流式校验所有实体、端点、主键、两张邻接表、可选索引和统计。目录至多 1024 表、序列化定义共 1 MiB。拒绝含约束的目录、未知表或索引配置、额外元数据键、未建索引、标记失效或逐项校验错误的文件。旧写者使标记失效时，先按[索引合同](INDEX.md)离线核查并显式重建所需索引。若发现失效的可选表残留，需明确指定要恢复的字段或清除可选索引。
+
+`set_i64` 只按现有节点表的精确类型主键定位一条记录。缺失主键、类型错误、空值、非规范记录编码、修改主键、非 `INT64` 字段、已建可选索引的字段、变化后 JSON 长度不同均拒绝。相同值返回零变更。仅当类型、原记录字节和修改后长度全部匹配时才写一条实体。身份、索引字段、端点、逻辑长度和两份索引标记均保持一致。不提供插入、删除、批写或任意查询更新。
+
+每次写入持单写者名额，竞争写者立即失败。最后一次预算和取消检查发生在提交前。随后使用同步提交并刷新读快照，落盘或刷新结果不确定时封存该句柄。释放所有快照和写者后重开核对，避免直接重放。已发布快照持有固定的 redb 读事务，跨多次提交保留旧值与游标顺序。新读者在同步阶段仍能取得上次发布的版本。`PointSnapshot` 借用写者并可按 `RecordReader` 使用，不能脱离所有者。长读推迟旧页回收，固定许多版本会增加内存与磁盘占用。
+
+该路径不构造常驻实体图。仍需为打开时的全量审计、目录、16 MiB 页缓存、当前记录、快照和 redb 事务留出资源。累计计费预算、图逻辑字节和进程内存限额各自独立。可运行 `cargo test --locked -p pavodb-storage point_write` 复核正常提交、旧写者、损坏索引、提交前回滚、进程中断和丢确认恢复。
