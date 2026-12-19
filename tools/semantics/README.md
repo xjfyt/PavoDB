@@ -26,6 +26,18 @@ python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli ta
 
 保留三方比较。标准预期和独立参考分别记数，任一不一致严格模式返回非零。已知 `property/uniqueLang-001` 的三条违规在 W3C 预期中没有具体值，Jena 另附三个值。诊断中的 `sameExceptValue` 只用于定位，不能免除差异。该工具不把跳过、报告对照或 RDF 样本合入 200 个核心场景。
 
+### 1、冻结清单外的独立检查
+
+在同一环境中运行[补充工具](shacl_extended.py)，单独核对其余 51 项。工具固定排序后的用例标识摘要，原来的 47 项与 200 个核心场景保持不变。
+
+```bash
+python tools/semantics/shacl_extended.py --checkout "$fixtures/data-shapes" --cli target/release/pavo-knowledge --java "$JAVA_HOME/bin/java" --jena "$JENA_HOME" --report "$reports/shacl-extended.json"
+```
+
+检查器保留嵌套路径、列表次序、重复项与空白节点共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。已支持的 `path/path-unused-001` 含有未引用的路径，三方均报告一条违规。其余 50 项的明确拒绝单列为 `unsupported`。Jena 在 51 项中有 50 项符合 W3C 预期，`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。
+
+退出码 1 表示存在差异、执行错误或清单不完整，当前三方对照会因上述路径差异返回 1。以 `--candidate-only` 替代 `--jena` 时只检查 W3C，当前返回 2，表示仍有未支持项且没有其他差异。只有所选对照的 51 项全部匹配才返回 0。
+
 ## 三、知识工作流与回归
 
 [knowledge-v1](knowledge-v1.json) 冻结 38 个断言入口及共用测试源码。只依赖项目 Rust 工具链、Git 与 Python 标准库。RDF 和 SHACL 的外部语料不并入此清单。使用不同平台的独立报告目录，已有文件不会覆盖。
