@@ -29,10 +29,12 @@ def compare(frame, case, index):
     require(isinstance(frame, dict), f"step {index}: expected an object")
     frame = dict(frame)
     if expected["ok"] is False:
+        require(frame.get("ok") is False and frame.get("stage") == expected["stage"],
+                f"step {index}: expected {expected['stage']} error, received {canonical(frame)[:360]}")
         error = frame.pop("error", None)
         require(isinstance(error, str) and error.strip(), f"step {index}: missing diagnostic")
         if case["reason"]:
-            require(case["reason"] in error, f"step {index}: unexpected diagnostic")
+            require(case["reason"] in error, f"step {index}: unexpected diagnostic {error[:200]}")
     elif not case["ordered"]:
         require(isinstance(frame.get("rows"), list), f"step {index}: missing rows")
         for obj in (frame, expected):
