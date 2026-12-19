@@ -12,13 +12,46 @@ pub(super) enum Kind {
     Bool,
     String,
     Map,
-    List,
+    // One level of entity provenance, never inferred from a JSON value.
+    List(Option<Box<Kind>>),
     Node(Option<String>),
     Edge(Option<String>),
     Path,
 }
 
 impl Kind {
+    pub(super) fn entity_list(self) -> Self {
+        match self {
+            Self::Node(_) | Self::Edge(_) | Self::Path => Self::List(Some(Box::new(self))),
+            _ => Self::List(None),
+        }
+    }
+
+    pub(super) fn element(self) -> Self {
+        match self {
+            Self::List(Some(entity)) => *entity,
+            _ => Self::Dynamic,
+        }
+    }
+
+    pub(super) fn is_reference(&self) -> bool {
+        matches!(self, Self::Node(_) | Self::Edge(_) | Self::Path)
+    }
+
+    // Preserve known entities through nullable expressions and lists. A
+    // dynamic value can be an arbitrary user map and poisons provenance.
+    fn common(self, other: Self) -> Self {
+        match (&self, &other) {
+            (Self::Null, _) => other,
+            (_, Self::Null) => self,
+            _ if self == other => self,
+            (Self::Node(_), Self::Node(_)) => Self::Node(None),
+            (Self::Edge(_), Self::Edge(_)) => Self::Edge(None),
+            (Self::List(_), Self::List(_)) => self.element().common(other.element()).entity_list(),
+            _ => Self::Dynamic,
+        }
+    }
+
     pub(super) fn value(value: &Value) -> Result<Self> {
         Ok(match value {
             Value::Null => Self::Null,
@@ -27,7 +60,7 @@ impl Kind {
             Value::Number(n) if n.is_f64() => Self::Double,
             Value::Number(_) => return Err(invalid("integer outside INT64 range")),
             Value::String(_) => Self::String,
-            Value::Array(_) => Self::List,
+            Value::Array(_) => Self::List(None),
             Value::Object(_) => Self::Map,
         })
     }
@@ -49,6 +82,7 @@ impl Kind {
 
     pub(super) fn expect(&self, expected: &Self, at: &str) -> Result<()> {
         if self == expected
+            || matches!((self, expected), (Self::List(_), Self::List(None)))
             || matches!(self, Self::Dynamic | Self::Null)
             || (*self == Self::Int && *expected == Self::Double)
         {
@@ -61,7 +95,7 @@ impl Kind {
         match op {
             "=" | "<>" | "<" | ">" | "<=" | ">=" => Ok(Self::Bool),
             "IN" => {
-                right.expect(&Self::List, op)?;
+                right.expect(&Self::List(None), op)?;
                 Ok(Self::Bool)
             }
             "AND" | "OR" | "XOR" => {
@@ -122,10 +156,11 @@ impl Binder<'_> {
             Expr::Param(key) => Kind::value(self.parameter(key)?),
             Expr::Star => Err(invalid("* requires a projection or count(*)")),
             Expr::List(values) => {
+                let mut element = Kind::Null;
                 for x in values {
-                    self.infer(scope, x, false)?;
+                    element = element.common(self.infer(scope, x, false)?);
                 }
-                Ok(Kind::List)
+                Ok(element.entity_list())
             }
             Expr::Case(case) => {
                 if case.branches.is_empty() {
@@ -150,11 +185,7 @@ impl Binder<'_> {
                     .chain(&case.fallback)
                 {
                     let kind = self.infer(scope, result, false)?;
-                    if output == Kind::Null {
-                        output = kind;
-                    } else if kind != Kind::Null && kind != output {
-                        output = Kind::Dynamic;
-                    }
+                    output = output.common(kind);
                 }
                 Ok(output)
             }
@@ -190,23 +221,37 @@ impl Binder<'_> {
         allow_aggregate: bool,
     ) -> Result<Kind> {
         if name == "coalesce" && !args.is_empty() {
+            let mut output = Kind::Null;
             for arg in args {
-                self.infer(scope, arg, false)?;
+                output = output.common(self.infer(scope, arg, false)?);
             }
-            return Ok(Kind::Dynamic);
+            return Ok(
+                if output.is_reference() || matches!(output, Kind::List(Some(_))) {
+                    output
+                } else {
+                    Kind::Dynamic
+                },
+            );
         }
         use Kind::*;
         let signature: Option<(&[Kind], Kind)> = match name {
             "substring" if args.len() == 3 => Some((&[String, Int, Int], String)),
             "left" | "right" | "substring" => Some((&[String, Int], String)),
-            "split" | "string_split" => Some((&[String, String], List)),
+            "split" | "string_split" => Some((&[String, String], List(None))),
             "substr" => Some((&[String, Int, Int], String)),
-            "list_extract" => Some((&[List, Int], Dynamic)),
-            "list_reverse" => Some((&[List], List)),
+            "list_extract" => {
+                let [items, index] = args else {
+                    return Err(invalid("incorrect argument count for list_extract"));
+                };
+                let list = self.infer(scope, items, false)?;
+                list.expect(&List(None), name)?;
+                self.infer(scope, index, false)?.expect(&Int, name)?;
+                return Ok(list.element());
+            }
             "round" if args.len() == 2 => Some((&[Double, Int], Double)),
             "replace" => Some((&[String, String, String], String)),
-            "range" if args.len() == 3 => Some((&[Int, Int, Int], List)),
-            "range" => Some((&[Int, Int], List)),
+            "range" if args.len() == 3 => Some((&[Int, Int, Int], List(None))),
+            "range" => Some((&[Int, Int], List(None))),
             _ => None,
         };
         if let Some((inputs, output)) = signature {
@@ -239,7 +284,7 @@ impl Binder<'_> {
             }
             "min" | "max" => Ok(ty),
             "count" => Ok(Kind::Int),
-            "collect" => Ok(Kind::List),
+            "collect" => Ok(ty.entity_list()),
             "tostring" => Ok(Kind::String),
             "tointeger" if matches!(ty, Int | Double | Bool | String | Null | Dynamic) => Ok(Int),
             "tofloat" if matches!(ty, Int | Double | String | Null | Dynamic) => Ok(Double),
@@ -252,32 +297,42 @@ impl Binder<'_> {
                     _ => Double,
                 })
             }
-            "head" | "last" | "tail" => {
-                ty.expect(&List, name)?;
-                Ok(if name == "tail" { List } else { Dynamic })
+            "head" | "last" | "tail" | "list_reverse" => {
+                ty.expect(&List(None), name)?;
+                Ok(if matches!(name, "head" | "last") {
+                    ty.element()
+                } else if matches!(ty, List(Some(_))) {
+                    ty
+                } else {
+                    List(None)
+                })
             }
-            "reverse" if matches!(ty, String | List | Null | Dynamic) => Ok(ty),
-            "isempty" if matches!(ty, String | List | Map | Null | Dynamic) => Ok(Bool),
-            "keys" if entity || ty == Map => Ok(List),
+            "reverse" if matches!(ty, String | List(_) | Null | Dynamic) => Ok(ty),
+            "isempty" if matches!(ty, String | List(_) | Map | Null | Dynamic) => Ok(Bool),
+            "keys" if entity || ty == Map => Ok(List(None)),
             "lower" | "upper" | "tolower" | "toupper" | "trim" | "ltrim" | "rtrim" => {
                 ty.expect(&Kind::String, name)?;
                 Ok(Kind::String)
             }
             "nodes" | "relationships" => {
                 ty.expect(&Kind::Path, name)?;
-                Ok(Kind::List)
+                Ok(match (ty, name) {
+                    (Path, "nodes") => Node(None).entity_list(),
+                    (Path, _) => Edge(None).entity_list(),
+                    _ => List(None),
+                })
             }
             "length" | "size"
                 if matches!(
                     ty,
-                    Kind::Path | Kind::List | Kind::String | Kind::Null | Kind::Dynamic
+                    Kind::Path | Kind::List(_) | Kind::String | Kind::Null | Kind::Dynamic
                 ) =>
             {
                 Ok(Kind::Int)
             }
             "id" if entity => Ok(Kind::Int),
             "label" | "type" if entity => Ok(Kind::String),
-            "labels" if entity => Ok(Kind::List),
+            "labels" if entity => Ok(Kind::List(None)),
             "properties" if entity => Ok(Kind::Map),
             _ => Err(invalid(format!(
                 "unknown function or invalid argument for {name}"

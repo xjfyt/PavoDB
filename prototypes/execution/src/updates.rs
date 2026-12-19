@@ -62,21 +62,32 @@ impl Context<'_> {
                 // A MERGE branch can introduce new bindings after matching.
                 continue;
             };
-            if value.is_null() {
-                continue;
-            }
-            if value.get("_nodes").is_some() {
-                for key in ["_nodes", "_rels"] {
-                    let items = value[key]
-                        .as_array_mut()
-                        .ok_or_else(|| Error::new("execute", "invalid path"))?;
-                    for item in items {
-                        self.budget.tick(1)?;
-                        self.refresh_entity(graph, item)?;
-                    }
+            // Only the binder can annotate a list of graph references.
+            // Never walk arbitrary arrays supplied through parameters.
+            let values = match value {
+                Value::Array(items) => {
+                    self.budget.tick(items.len())?;
+                    items.as_mut_slice()
                 }
-            } else {
-                self.refresh_entity(graph, value)?;
+                v => std::slice::from_mut(v),
+            };
+            for item in values {
+                if item.is_null() {
+                    continue;
+                }
+                if item.get("_nodes").is_some() {
+                    for key in ["_nodes", "_rels"] {
+                        let entities = item[key]
+                            .as_array_mut()
+                            .ok_or_else(|| Error::new("execute", "invalid path"))?;
+                        for entity in entities {
+                            self.budget.tick(1)?;
+                            self.refresh_entity(graph, entity)?;
+                        }
+                    }
+                } else {
+                    self.refresh_entity(graph, item)?;
+                }
             }
         }
         Ok(())

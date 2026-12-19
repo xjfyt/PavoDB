@@ -48,18 +48,27 @@ pub fn plan<'a>(
 
 /// Column constraints shared across branches, including columns whose type
 /// cannot be resolved until UNWIND or another dynamic expression produces a row.
-pub struct UnionTypes(Vec<Kind>);
+pub struct UnionTypes {
+    slots: Vec<Kind>,
+    // JSON object encoding erases the difference between an entity and a
+    // map. A branch may use entity encoding only for its own typed columns.
+    references: Vec<Vec<bool>>,
+}
 
 impl UnionTypes {
-    pub fn check_row(&mut self, values: &[Value]) -> Result<()> {
-        if values.len() != self.0.len() {
+    pub fn check_row(&mut self, branch: usize, values: &[Value]) -> Result<()> {
+        let references = self
+            .references
+            .get(branch)
+            .ok_or_else(|| invalid("unknown UNION branch"))?;
+        if values.len() != self.slots.len() {
             return Err(invalid("unexpected UNION result width"));
         }
-        for (index, (slot, value)) in self.0.iter_mut().zip(values).enumerate() {
+        for (index, (slot, value)) in self.slots.iter_mut().zip(values).enumerate() {
             let actual = Kind::value(value)?;
             // Entities and paths are returned as JSON objects. Never infer
             // entity identity by inspecting a user map's property names.
-            if matches!(slot, Kind::Node(_) | Kind::Edge(_) | Kind::Path) && actual == Kind::Map {
+            if references[index] && actual == Kind::Map {
                 continue;
             }
             Self::merge(index, slot, actual, "execute")?;
@@ -97,6 +106,7 @@ pub fn union_plans<'a>(
     let binder = Binder { graph, params };
     let mut types = Vec::new();
     let mut plans = Vec::new();
+    let mut references = Vec::new();
     for (index, branch) in branches.iter().enumerate() {
         budget.tick(1)?;
         let Statement::Query(clauses) = branch else {
@@ -121,15 +131,24 @@ pub fn union_plans<'a>(
                 index + 1
             )));
         }
+        let mut typed = Vec::with_capacity(types.len());
         for (position, (slot, (_, name))) in types.iter_mut().zip(&projection.items).enumerate() {
             let ty = projected
                 .remove(name)
                 .ok_or_else(|| invalid("missing UNION column"))?;
+            typed.push(ty.is_reference());
             UnionTypes::merge(position, slot, ty, "bind")?;
         }
+        references.push(typed);
         plans.push(plan);
     }
-    Ok((plans, UnionTypes(types)))
+    Ok((
+        plans,
+        UnionTypes {
+            slots: types,
+            references,
+        },
+    ))
 }
 
 impl Binder<'_> {
@@ -199,12 +218,35 @@ impl Binder<'_> {
             }
             match clause {
                 Clause::Match {
-                    patterns, filter, ..
+                    patterns,
+                    filter,
+                    optional,
                 } => {
+                    // A label on an outer node restricts this optional branch
+                    // only. Failed matches keep the original node, which can
+                    // belong to a different table. Restore just those names.
+                    let mut restore = Vec::new();
+                    if *optional {
+                        for pattern in patterns {
+                            for node in std::iter::once(&pattern.start)
+                                .chain(pattern.hops.iter().map(|(_, n)| n))
+                            {
+                                if node.label.is_some()
+                                    && let Some(var) = &node.var
+                                    && matches!(scope.get(var), Some(Kind::Node(None)))
+                                {
+                                    restore.push(var);
+                                }
+                            }
+                        }
+                    }
                     for p in patterns {
                         self.pattern(&mut scope, p, false)?;
                     }
                     self.predicate(&scope, filter.as_ref())?;
+                    for var in restore {
+                        scope.insert(var.clone(), Kind::Node(None));
+                    }
                 }
                 Clause::Create(patterns) => {
                     for p in patterns {
@@ -248,9 +290,9 @@ impl Binder<'_> {
                     }
                 }
                 Clause::Unwind { expr, var } => {
-                    self.infer(&scope, expr, false)?
-                        .expect(&Kind::List, "UNWIND")?;
-                    declare(&mut scope, var, Kind::Dynamic)?;
+                    let list = self.infer(&scope, expr, false)?;
+                    list.expect(&Kind::List(None), "UNWIND")?;
+                    declare(&mut scope, var, list.element())?;
                 }
                 Clause::With(projection) => scope = self.project(&scope, projection)?,
                 Clause::Return(projection) => {
@@ -356,7 +398,7 @@ impl Binder<'_> {
             self.attributes(scope, label, false, &rel.props)?;
             if let Some(var) = &rel.var {
                 let kind = if rel.range.is_some() {
-                    Kind::List
+                    Kind::Edge(rel.label.clone()).entity_list()
                 } else {
                     Kind::Edge(rel.label.clone())
                 };
@@ -445,7 +487,7 @@ impl Binder<'_> {
 fn references(scope: &Scope, bytes: &mut usize) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for (name, kind) in scope {
-        if matches!(kind, Kind::Node(_) | Kind::Edge(_) | Kind::Path) {
+        if kind.is_reference() || matches!(kind, Kind::List(Some(_))) {
             *bytes = bytes
                 .checked_sub(name.len() + size_of::<String>())
                 .ok_or_else(|| Error::new("budget", "too many property update references"))?;

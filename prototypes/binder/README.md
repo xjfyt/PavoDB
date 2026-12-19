@@ -34,6 +34,24 @@ MATCH (v:V) WITH v.id AS key RETURN v;
 
 [表达式绑定](src/expr.rs) 对函数名按 ASCII 忽略大小写，递归检查所有实参，包含 `coalesce` 可能跳过的分支。即使没有输入行，已知的类型或参数数量错误也在绑定阶段报告。具体函数与示例见[执行器](../execution/README.md)。
 
-- `range`、`substring` 支持两个或三个参数。步长、下标和长度必须为整数，取值限制留到执行期复核。对 `head`、`last` 和动态展开的元素不推断静态元素类型。
+- `range`、`substring` 支持两个或三个参数。步长、下标和长度必须为整数，取值限制留到执行期复核。对 `head`、`last` 和 `list_extract`，仅当输入列表有确定的图实体或路径来源时保留元素类型。
 - 字符串切片与大小写函数要求文本。数值函数接受整数和浮点，`abs` 保留输入数值类型，`sign` 返回整数。转换函数拒绝不支持的源类型。存在但值为 NULL 的参数可以绑定，缺参数仍报错。
 - `keys` 接受节点、关系、映射。列表反转仍返回列表，字符串反转仍返回字符串。聚合表达式不能嵌入标量函数内部，需先用 `WITH` 产生聚合结果。
+
+## 四、实体来源与可选匹配
+
+`collect(n)` 收集已绑定节点时保留来源。经 `UNWIND` 和 `WITH` 改名后仍按原身份匹配，命名路径可直接读取。以下示例沿用第二节的表 `V` 和第一节集成用例中的关系表 `E`。
+
+```cypher
+MATCH (v:V)
+WITH collect(v) AS vertices
+UNWIND vertices AS item
+WITH item AS start
+OPTIONAL MATCH p=(start)-[:E]->(other)
+RETURN start.id, other.id, length(p);
+```
+
+- 绑定器只为一层列表保留节点、关系或路径类型，包括同类实体组成的列表、变长关系以及取自已知路径的 `nodes` 和 `relationships`。若同类实体跨标签，则不限定具体表。列表反转和 `tail` 保留已知来源。含不同类别的值、普通参数数组与嵌套列表不推定实体身份。属性更新会同步刷新当前作用域内已知的实体列表和路径列表。
+- `OPTIONAL MATCH` 给外层无标签节点新增的标签条件仅约束该可选子句。未命中时保留原节点，为本子句新增的变量填 NULL。多段模式共用一次左连接。路径变量必须使用当前作用域内的新名称。
+- `UNION` 各分支独立绑定。联合列声明为图引用时，动态分支返回的普通对象不会仅因包含 `_id` 或 `_label` 而成为图引用。列表作为联合结果仍仅核对顶层类别，不递归比较元素。
+- 在仓库根目录运行 `cargo test --locked -p pavodb --test entity_scope`，核对[实体来源回归用例](../../crates/pavodb/tests/entity_scope.rs)。

@@ -25,7 +25,7 @@ pub(super) fn read(
         }
         for row in result.rows {
             budget.tick(row.len().saturating_add(1))?;
-            types.check_row(&row)?;
+            types.check_row(index, &row)?;
             if mode == UnionMode::Distinct {
                 // Keep indices, not a second copy of every path, map and list.
                 // Equal hashes must still compare equal across all columns.
