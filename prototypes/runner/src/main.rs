@@ -1,12 +1,16 @@
 //! Local process boundary. One session and at most one outstanding result.
 //! All output on stdout is protocol traffic.
 
+mod cache;
+
+use cache::Cache;
 use pavodb::{Database, Error, Output, Params, Prepared, Result, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
 const MAX_RESULT: usize = 16 * 1024 * 1024;
@@ -26,6 +30,7 @@ fn protocol(message: &str) -> Error {
 enum Command {
     Open {
         path: String,
+        cache_queries: Option<bool>,
         #[serde(default)]
         existing: bool,
         #[serde(default)]
@@ -42,6 +47,11 @@ enum Command {
     Prepare {
         query: String,
     },
+    ClosePrepared {
+        handle: u64,
+    },
+    CacheStats {},
+    ClearCache {},
     Execute {
         query: Option<String>,
         handle: Option<u64>,
@@ -106,24 +116,32 @@ fn bounded(output: Output) -> Result<Output> {
     Ok(output)
 }
 
+struct Handle {
+    plan: Arc<Prepared>,
+    bytes: usize,
+}
+
 struct Connection {
     session: Session,
-    plans: BTreeMap<u64, Prepared>,
+    plans: BTreeMap<u64, Handle>,
+    cache: Cache,
     prepared_bytes: usize,
     pending: Option<Cursor>,
     rollback_only: bool,
 }
 
 impl Connection {
-    fn open(path: String, existing: bool, read_only: bool) -> Result<Self> {
+    fn open(path: String, existing: bool, read_only: bool, cache_queries: bool) -> Result<Self> {
         if path.is_empty() {
             return Err(protocol("empty database path"));
         }
-        if existing && !std::path::Path::new(&path).is_file() {
+        if existing && path == ":memory:" {
             return Err(Error::new("storage", "existing regular file required"));
         }
         let database = if read_only {
             Database::open_read_only(&path)?
+        } else if existing {
+            Database::open_existing(&path)?
         } else if path == ":memory:" {
             Database::memory()
         } else {
@@ -132,6 +150,7 @@ impl Connection {
         Ok(Self {
             session: database.session(),
             plans: BTreeMap::new(),
+            cache: Cache::new(cache_queries),
             prepared_bytes: 0,
             pending: None,
             rollback_only: false,
@@ -160,15 +179,12 @@ impl Connection {
         params: Params,
         page_size: Option<NonZeroUsize>,
     ) -> Result<Page> {
-        let temp;
         let plan = match (query, handle) {
-            (Some(text), None) => {
-                temp = self.session.prepare(&text)?;
-                &temp
-            }
+            (Some(text), None) => self.cache.plan(&self.session, text)?,
             (None, Some(id)) => self
                 .plans
                 .get(&id)
+                .map(|h| Arc::clone(&h.plan))
                 .ok_or_else(|| protocol("unknown prepared handle"))?,
             _ => return Err(protocol("execute requires exactly one of query and handle")),
         };
@@ -177,7 +193,7 @@ impl Connection {
         if auto_write {
             self.session.begin(false)?;
         }
-        let output = match self.session.run(plan, params).and_then(bounded) {
+        let output = match self.session.run(&plan, params).and_then(bounded) {
             Ok(output) => output,
             Err(error) => {
                 if auto_write && self.session.in_transaction() {
@@ -195,6 +211,36 @@ impl Connection {
             size: page_size.map_or(usize::MAX, NonZeroUsize::get),
         });
         self.fetch(None)
+    }
+
+    fn prepare(&mut self, query: String, last_handle: &mut u64) -> Result<Page> {
+        let bytes = query.len();
+        if self.plans.len() >= MAX_PLANS || self.prepared_bytes + bytes > MAX_LINE {
+            return Err(Error::new("budget", "prepared statement limit reached"));
+        }
+        let handle = last_handle
+            .checked_add(1)
+            .ok_or_else(|| protocol("handle space exhausted"))?;
+        let plan = Arc::new(self.session.prepare(&query)?);
+        self.plans.insert(handle, Handle { plan, bytes });
+        *last_handle = handle;
+        self.prepared_bytes += bytes;
+        Ok(Page {
+            handle: Some(handle),
+            ..Page::default()
+        })
+    }
+
+    fn complete_statement(&mut self, result: Result<Page>) -> Result<Page> {
+        // Syntax and protocol result-size checks can fail outside Session::run.
+        // A failed statement must not let preceding writes commit by accident.
+        if let Err(err) = &result
+            && err.stage != "protocol"
+            && self.session.in_transaction()
+        {
+            self.rollback_only = true;
+        }
+        result
     }
 
     fn dispatch(&mut self, cmd: Command, last_handle: &mut u64) -> Result<Page> {
@@ -222,20 +268,20 @@ impl Connection {
                 self.pending = None;
             }
             Command::Prepare { query } => {
-                if self.plans.len() >= MAX_PLANS || self.prepared_bytes + query.len() > MAX_LINE {
-                    return Err(Error::new("budget", "prepared statement limit reached"));
-                }
-                let handle = last_handle
-                    .checked_add(1)
-                    .ok_or_else(|| protocol("handle space exhausted"))?;
-                self.plans.insert(handle, self.session.prepare(&query)?);
-                *last_handle = handle;
-                self.prepared_bytes += query.len();
-                return Ok(Page {
-                    handle: Some(handle),
-                    ..Page::default()
-                });
+                let result = self.prepare(query, last_handle);
+                return self.complete_statement(result);
             }
+            Command::ClosePrepared { handle } => {
+                let released = self
+                    .plans
+                    .remove(&handle)
+                    .ok_or_else(|| protocol("unknown prepared handle"))?;
+                self.prepared_bytes -= released.bytes;
+            }
+            Command::CacheStats {} => {
+                return Ok(self.cache.stats(self.plans.len(), self.prepared_bytes));
+            }
+            Command::ClearCache {} => self.cache.clear(),
             Command::Execute {
                 query,
                 handle,
@@ -243,13 +289,7 @@ impl Connection {
                 page_size,
             } => {
                 let result = self.execute(query, handle, params, page_size);
-                if let Err(err) = &result
-                    && err.stage != "protocol"
-                    && self.session.in_transaction()
-                {
-                    self.rollback_only = true;
-                }
-                return result;
+                return self.complete_statement(result);
             }
             Command::Fetch { page_size } => return self.fetch(page_size),
         }
@@ -272,11 +312,13 @@ impl Runner {
             }
             Command::Open {
                 path,
+                cache_queries,
                 existing,
                 missing_parameters_as_null,
                 read_only,
             } if self.connection.is_none() => {
-                let mut conn = Connection::open(path, existing, read_only)?;
+                let mut conn =
+                    Connection::open(path, existing, read_only, cache_queries.unwrap_or(true))?;
                 conn.session
                     .set_missing_parameters_as_null(missing_parameters_as_null)?;
                 self.connection = Some(conn);

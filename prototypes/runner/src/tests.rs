@@ -152,3 +152,203 @@ fn missing_parameter_policy_is_scoped_to_an_open_session() {
     assert_eq!(replies[3]["rows"], json!([[17]]));
     assert_eq!(replies[6]["stage"], "bind");
 }
+
+#[test]
+fn cached_syntax_rebinds_against_each_snapshot_and_parameter_set() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"execute","query":"MATCH (v:V) RETURN v.id"}
+{"id":3,"op":"execute","query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY)"}
+{"id":4,"op":"execute","query":"MATCH (v:V) RETURN v.id"}
+{"id":5,"op":"execute","query":"CREATE (:V {id:$id})","params":{"id":1}}
+{"id":6,"op":"execute","query":"CREATE (:V {id:$id})"}
+{"id":7,"op":"execute","query":"CREATE (:V {id:$id})","params":{"id":1}}
+{"id":8,"op":"execute","query":"CREATE (:V {id:$id})","params":{"id":2}}
+{"id":9,"op":"begin","readOnly":true}
+{"id":10,"op":"execute","query":"CREATE (:V {id:$id})","params":{"id":3}}
+{"id":11,"op":"rollback"}
+{"id":12,"op":"execute","query":"MATCH (v:V) RETURN v.id"}
+{"id":13,"op":"cacheStats"}"#);
+    assert_eq!(replies[1]["stage"], "bind");
+    assert_eq!(replies[3]["rows"], json!([]));
+    assert_eq!(replies[4]["ok"], true);
+    assert_eq!(replies[5]["stage"], "bind");
+    assert_eq!(replies[6]["ok"], false);
+    assert_eq!(replies[7]["inTransaction"], false);
+    assert_eq!(replies[9]["stage"], "transaction");
+    assert_eq!(replies[10]["inTransaction"], false);
+    let rows = replies[11]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&json!([1])) && rows.contains(&json!([2])));
+    assert_eq!(
+        replies[12]["columns"],
+        json!([
+            "enabled",
+            "entries",
+            "sourceBytes",
+            "hits",
+            "misses",
+            "bypasses",
+            "evictions",
+            "preparedHandles",
+            "preparedBytes"
+        ])
+    );
+    let stats = &replies[12]["rows"][0];
+    assert_eq!(stats[1], 3);
+    assert_eq!(stats[3], 6);
+    assert_eq!(stats[4], 3);
+}
+
+#[test]
+fn lru_refreshes_hits_and_does_not_evict_on_parse_error() {
+    let session = Database::memory().session();
+    let mut cache = Cache::new(true);
+    for i in 0..cache::MAX_ENTRIES {
+        cache.plan(&session, format!("RETURN {i}")).unwrap();
+    }
+    let first = cache.plan(&session, "RETURN 0".into()).unwrap();
+    assert!(cache.plan(&session, "RETURN (".into()).is_err());
+    assert_eq!(cache.stats(0, 0).rows[0][6], 0);
+    cache
+        .plan(&session, format!("RETURN {}", cache::MAX_ENTRIES))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &cache.plan(&session, "RETURN 0".into()).unwrap()
+    ));
+    cache.plan(&session, "RETURN 1".into()).unwrap();
+    let stats = cache.stats(0, 0);
+    assert_eq!(stats.rows[0][1], cache::MAX_ENTRIES);
+    assert_eq!(stats.rows[0][3], 2);
+    assert_eq!(stats.rows[0][4], cache::MAX_ENTRIES + 3);
+    assert_eq!(stats.rows[0][6], 2);
+}
+
+#[test]
+fn text_limits_and_opt_out_bypass_without_rejecting_valid_queries() {
+    let mut session = Database::memory().session();
+    let mut cache = Cache::new(true);
+    let capacity = cache::MAX_BYTES / cache::MAX_TEXT;
+    for i in 0..=capacity {
+        let mut text = format!("RETURN '树{i}'");
+        text.push_str(&" ".repeat(cache::MAX_TEXT - text.len()));
+        cache.plan(&session, text).unwrap();
+    }
+    let mut text = "RETURN '树'".to_owned();
+    text.push_str(&" ".repeat(cache::MAX_TEXT + 1 - text.len()));
+    let plan = cache.plan(&session, text).unwrap();
+    assert_eq!(
+        session.run(&plan, Params::new()).unwrap().rows,
+        vec![vec![json!("树")]]
+    );
+    let stats = cache.stats(0, 0);
+    assert_eq!(stats.rows[0][1], capacity);
+    assert_eq!(stats.rows[0][2], cache::MAX_BYTES);
+    assert_eq!(stats.rows[0][5], 1);
+    assert_eq!(stats.rows[0][6], 1);
+
+    let replies = run(
+        r#"{"id":1,"op":"open","path":":memory:","cacheQueries":false}
+{"id":2,"op":"execute","query":"RETURN 1"}
+{"id":3,"op":"execute","query":"RETURN 1"}
+{"id":4,"op":"cacheStats"}
+{"id":5,"op":"close"}
+{"id":6,"op":"open","path":":memory:"}
+{"id":7,"op":"cacheStats"}"#,
+    );
+    assert_eq!(replies[2]["rows"], json!([[1]]));
+    assert_eq!(replies[3]["rows"], json!([[false, 0, 0, 0, 0, 2, 0, 0, 0]]));
+    assert_eq!(replies[6]["rows"], json!([[true, 0, 0, 0, 0, 0, 0, 0, 0]]));
+}
+
+#[test]
+fn closing_handles_respects_pending_pages_and_is_independent_of_cache_clear() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"prepare","query":"UNWIND [1,2] AS n RETURN n"}
+{"id":3,"op":"execute","handle":1,"pageSize":1}
+{"id":4,"op":"closePrepared","handle":1}
+{"id":5,"op":"cacheStats"}
+{"id":6,"op":"fetch"}
+{"id":7,"op":"closePrepared","handle":1}
+{"id":8,"op":"closePrepared","handle":1}
+{"id":9,"op":"execute","handle":1}
+{"id":10,"op":"prepare","query":"RETURN 1"}
+{"id":11,"op":"execute","query":"RETURN 1"}
+{"id":12,"op":"execute","query":"RETURN 1"}
+{"id":13,"op":"clearCache"}
+{"id":14,"op":"execute","handle":2}
+{"id":15,"op":"cacheStats"}"#);
+    assert_eq!(replies[2]["more"], true);
+    for i in [3, 4, 7, 8] {
+        assert_eq!(replies[i]["stage"], "protocol");
+    }
+    assert_eq!(replies[5]["rows"], json!([[2]]));
+    assert_eq!(replies[6]["ok"], true);
+    assert_eq!(replies[9]["handle"], 2);
+    assert_eq!(replies[13]["rows"], json!([[1]]));
+    assert_eq!(replies[14]["rows"], json!([[true, 0, 0, 1, 1, 0, 0, 1, 8]]));
+}
+
+#[test]
+fn closing_returns_capacity_and_prepare_errors_require_rollback() {
+    let mut conn = Connection::open(":memory:".into(), false, false, true).unwrap();
+    let mut last = 0;
+    let prepare = || Command::Prepare {
+        query: "RETURN '树'".into(),
+    };
+    for _ in 0..MAX_PLANS {
+        conn.dispatch(prepare(), &mut last).unwrap();
+    }
+    conn.dispatch(Command::Begin { read_only: false }, &mut last)
+        .unwrap();
+    assert_eq!(
+        conn.dispatch(prepare(), &mut last).err().unwrap().stage,
+        "budget"
+    );
+    assert!(conn.dispatch(Command::Commit {}, &mut last).is_err());
+    conn.dispatch(Command::Rollback {}, &mut last).unwrap();
+    conn.dispatch(Command::ClosePrepared { handle: 1 }, &mut last)
+        .unwrap();
+    assert_eq!(conn.prepared_bytes, (MAX_PLANS - 1) * "RETURN '树'".len());
+    let page = conn.dispatch(prepare(), &mut last).unwrap();
+    assert_eq!(page.handle, Some(MAX_PLANS as u64 + 1));
+
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"execute","query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY)"}
+{"id":3,"op":"begin"}
+{"id":4,"op":"execute","query":"CREATE (:V {id:1})"}
+{"id":5,"op":"prepare","query":"RETURN ("}
+{"id":6,"op":"commit"}
+{"id":7,"op":"rollback"}
+{"id":8,"op":"execute","query":"MATCH (v:V) RETURN v.id"}
+{"id":9,"op":"prepare","query":"RETURN 1"}"#);
+    assert_eq!(replies[3]["ok"], true);
+    assert_eq!(replies[4]["ok"], false);
+    assert_eq!(replies[5]["stage"], "transaction");
+    assert_eq!(replies[6]["inTransaction"], false);
+    assert_eq!(replies[7]["rows"], json!([]));
+    assert_eq!(replies[8]["handle"], 1);
+}
+
+#[test]
+fn cache_hit_over_result_budget_rolls_back_every_page_before_commit() {
+    let write = "UNWIND $ids AS x CREATE (:V {id:x}) RETURN $data AS payload";
+    let lines = [
+        json!({"id":1,"op":"open","path":":memory:"}),
+        json!({"id":2,"op":"execute","query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY)"}),
+        json!({"id":3,"op":"execute","query":write,"params":{"ids":[1],"data":"ok"}}),
+        json!({"id":4,"op":"execute","query":write,"params":{"ids":[2,3,4,5,6,7],"data":"\0".repeat(500_000)},"pageSize":1}),
+        json!({"id":5,"op":"execute","query":"MATCH (v:V) RETURN v.id"}),
+        json!({"id":6,"op":"cacheStats"}),
+    ];
+    let replies = run(&lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"));
+    assert_eq!(replies[2]["rows"], json!([["ok"]]));
+    assert_eq!(replies[3]["stage"], "budget");
+    assert_eq!(replies[4]["rows"], json!([[1]]));
+    assert_eq!(replies[4]["inTransaction"], false);
+    assert_eq!(replies[5]["rows"][0][3], 1);
+}
