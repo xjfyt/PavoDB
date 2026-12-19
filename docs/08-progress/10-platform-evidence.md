@@ -39,6 +39,19 @@
 - 各端单独运行 13 组 Python 与 TypeScript 检查，收集 215 项。Windows 跳过一项 Linux 限额器用例，其余通过。Windows 在编译 FFI 时收到 MSVC 创建导入库与导出文件的 `linker_messages` 提示，C 链接和导出表检查通过。两种 Linux 环境均全部通过。仅 Unix 构建有额外的重复描述符释放及最终符号链接拒绝测试。
 - 从 `53da8d5` 到 `4f1f96f` 只改了独立知识集成测试、验收器和文档。三端复用冻结的命令行运行器、服务、动态库并重新构建具名测试，核心均通过 200/200，语义扩展均通过 38/38。含新增两项的相关 Rust 集成测试 16/16、验收器 26/26 及严格 Clippy 均通过。两个补充场景见[事件投影](../../crates/pavodb-knowledge/tests/event_projection.rs)和[恢复后检索](../../crates/pavodb-knowledge/tests/supplier_recovery.rs)。此后 `c7b4303` 补充了负载报告复核，产品源码、存储格式和固定分母均未改变。
 
+### 1、成包复验
+
+用干净提交 `736af89` 的脚本复验上述 Windows 目录和两份 Linux 归档。逐包核对四个可执行文件和一个动态库的摘要，公开头文件按统一换行核对。下表给出压缩文件自身的 SHA-256，供辨认本次本地副本。重新打包可能改变压缩文件摘要。
+
+| 归档 | SHA-256 |
+|---|---|
+| `pavodb-rocky-x86_64.tar.gz` | `25f6b86921e98381a4cf845e385654387c716fc30bdf3bb58899741cc142a5a3` |
+| `pavodb-ubuntu-x86_64.tar.gz` | `0f94bc5fa7a3a5405a6313c8b67714d97b0ff2fae248e3438aed72184045b309` |
+
+Windows、Ubuntu、Rocky 各用原生包，另在 Ubuntu 上使用 Rocky 包。四种组合均通过 `--release --smoke-only --offline` 的 8 项检查，各自完成[知识账本](../../tools/semantics/portable_book.py)的建库、追加、恢复三步。修订从 2 推进到 5，恢复后检查点的摘要均为 `0f43a67f67fa11a90f37b601f493c42a5ce667ea4f716a6145ad39d534aa5aa4`。此处单独验证同一包的运行能力，跨机副本往返见第五节。未在组合之间共用核心或语义清单分数。
+
+三端另核对该提交的 75 页文档、6 个文档检查测试、26 个验收器测试及 70 个测量工具测试。Windows 跳过一项 Linux 限额器测试，其余均通过。
+
 ## 三、复验中的失败与处理
 
 1. 在 `878083d` 的 Windows 发布配置检查中，浏览器关闭后一次 POST 请求出现 `WinError 10053`。同一测试另发 500 次有 24 次中断。原处理器响应后关闭时仍有未读正文。`53da8d5` 对拒绝的请求先发响应，再丢弃长度唯一且不超过 8 KiB 的正文。新增三项传输回归，保留原 C36 至 C40。修复后同一请求四组各 500 次全通过。Windows 和 Ubuntu 另以 [Playwright 脚本](../../prototypes/hosts/browser_smoke.py)在 1360×800、390×844 两种视口执行搜索、选中、邻居展开、表格、JSON、复位与横向溢出检查。
