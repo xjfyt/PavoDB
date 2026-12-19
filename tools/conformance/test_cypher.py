@@ -5,10 +5,26 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import cypher
+import k0_cases
 import neo_local
 
 
 class Harness(unittest.TestCase):
+    def test_language_probes_are_distinct_from_the_base_matrix(self):
+        names = [name for name, _, _ in k0_cases.scalar_probes()]
+        self.assertTrue(names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(set(names).intersection(cypher.CASES))
+        for name, query, rows in k0_cases.scalar_probes():
+            steps = cypher.SUITES["language"][name]
+            self.assertEqual(steps[0].request["query"], query)
+            self.assertEqual(steps[0].rows, tuple(rows))
+        with patch.object(cypher, "replay", return_value={"status": "pass"}), \
+             patch.object(cypher, "fingerprint", return_value="stub"):
+            result = cypher.inspect("runner", None, None, "language")
+        self.assertEqual(result["suite"], "language")
+        self.assertEqual(result["cases"].keys(), cypher.SUITES["language"].keys())
+
     def run_suite(self, reference=None, candidate="pass"):
         with patch.object(cypher, "local_reference", return_value=reference) as worker, \
              patch.object(cypher, "replay", return_value={"status": candidate}), \

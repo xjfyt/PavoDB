@@ -5,7 +5,7 @@ import json
 import re
 import sys
 
-from cypher import CASES, EMPTY, SEED
+from cypher import EMPTY, SEED, SUITES
 from run import compare
 
 
@@ -56,14 +56,14 @@ def error_code(exc):
     return type(exc).__name__
 
 
-def reference(port, password):
+def reference(port, password, suite="base"):
     report = dict(status="blocked", database="pavotest", cases={})
     if not password or not 1 <= port <= 65535:
         return dict(report, reason="invalid local configuration")
     try:
         report["driver"] = importlib.metadata.version("neo4j")
         from neo4j import GraphDatabase
-        from neo4j.exceptions import CypherSyntaxError
+        from neo4j.exceptions import ClientError
     except ImportError:
         return dict(report, reason="install the optional neo4j Python driver")
     uri = f"bolt://127.0.0.1:{port}"
@@ -75,11 +75,13 @@ def reference(port, password):
             report["protocol"] = str(info.protocol_version)
             if not re.fullmatch(r"Neo4j/\d+[.][0-9A-Za-z.+_-]+", info.agent):
                 return dict(report, reason="unknown server version", server=None)
-            for name, case in CASES.items():
+            for name, case in SUITES[suite].items():
                 try:
                     with driver.session(database=report["database"]) as session:
                         report["cases"][name] = exercise(session, case)
-                except CypherSyntaxError as exc:
+                except ClientError as exc:
+                    if not error_code(exc).startswith("Neo.ClientError.Statement."):
+                        raise
                     report["cases"][name] = dict(status="difference", reason=error_code(exc))
     except NotEmpty:
         return dict(report, reason="pavotest must be empty")
@@ -91,8 +93,9 @@ def reference(port, password):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neo4j-local", type=int, required=True, metavar="PORT")
+    parser.add_argument("--suite", choices=SUITES, default="base")
     args = parser.parse_args()
-    result = reference(args.neo4j_local, sys.stdin.buffer.read().decode("utf-8"))
+    result = reference(args.neo4j_local, sys.stdin.buffer.read().decode("utf-8"), args.suite)
     print(json.dumps(result, ensure_ascii=True, allow_nan=False))
 
 

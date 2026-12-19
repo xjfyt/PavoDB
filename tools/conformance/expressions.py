@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from cases import op, sql
+from k0_cases import scalar_probes
 from run import BASE, PY, VERSIONS, fingerprint, replay
 
 # No comparison of physical IDs or result order. Explicit aliases keep expressions portable.
@@ -73,9 +74,10 @@ if __name__ == "__main__":
     cli.add_argument("--runner", type=Path, required=True)
     cli.add_argument("--reference", choices=VERSIONS, required=True)
     cli.add_argument("--report", type=Path, required=True)
-    cli.add_argument("--suite", choices=("functions", "conditional"), default="functions")
+    suites = {"functions": PROBES, "conditional": CONDITIONAL, "language": scalar_probes()}
+    cli.add_argument("--suite", choices=suites, default="functions")
     args = cli.parse_args()
-    probes = CONDITIONAL if args.suite == "conditional" else PROBES
+    probes = suites[args.suite]
     report = check(args.runner.resolve(strict=True), args.reference, probes)
     report['suite'] = args.suite
     with args.report.open("x", encoding="utf-8") as out:

@@ -60,5 +60,7 @@ python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-lo
 
 ## 五、独立协议与官方语料
 
+[语言探针](k0_cases.py)由 `expressions.py --suite language` 和 `cypher.py --suite language` 共用。前者需分别指定 Kuzu 和 Ladybug，后者可选独立回环 Neo4j。均需提供 `--runner` 和新建的 `--report` 路径。量词短路、NULL、映射和切片等断言独立于 40 项主矩阵和默认 13 组对照。差异仍产生非零退出码。
+
 - [Bolt 驱动参考行为](BOLT.md)仅连接隔离的 Neo4j 测试实例，覆盖参数、分批读取、回滚、错误恢复及净零写入提交与书签。PavoDB 目前不提供 Bolt 服务。
 - [openCypher M23 场景复验](TCK.md)从固定修订读取官方特性文件，单列执行、失败和未支持的前提或断言。它和本页自编用例使用不同的分母。

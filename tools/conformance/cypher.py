@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from cases import op, sql
+import k0_cases
 from run import BASE, encoded, fingerprint, replay
 
 
@@ -84,15 +85,19 @@ CASES = {
 }
 
 
+SUITES = {"base": CASES, "language": k0_cases.cases()}
+
+
 def candidate_steps(case):
     return [op("open"), *DDL, op("begin"), *SEED, *case, op("rollback"), EMPTY, op("close")]
 
 
-def local_reference(port, password):
+def local_reference(port, password, suite="base"):
     if not password:
         return dict(status="blocked", reason="missing PAVO_NEO4J_TEST_PASSWORD")
     # Pin the endpoint in the worker. A stalled driver cannot hold the harness forever.
-    command = [sys.executable, str(BASE / "neo_local.py"), "--neo4j-local", str(port)]
+    command = [sys.executable, str(BASE / "neo_local.py"), "--neo4j-local", str(port),
+               "--suite", suite]
     try:
         process = subprocess.run(command, input=password, capture_output=True,
                                  encoding="utf-8", timeout=120)
@@ -107,20 +112,21 @@ def local_reference(port, password):
     return dict(status="blocked", reason="local Neo4j worker failed")
 
 
-def inspect(runner, port, password):
+def inspect(runner, port, password, suite="base"):
+    cases = SUITES[suite]
     inputs = {name: [asdict(step) for step in candidate_steps(case)]
-              for name, case in CASES.items()}
-    result = dict(format=1, utc=datetime.now(timezone.utc).isoformat(),
+              for name, case in cases.items()}
+    result = dict(format=1, suite=suite, utc=datetime.now(timezone.utc).isoformat(),
                   runnerSha256=fingerprint(runner),
                   suiteSha256=hashlib.sha256(encoded(inputs).encode()).hexdigest(),
                   neo4jRequested=port is not None, cases={})
-    for name, case in CASES.items():
+    for name, case in cases.items():
         observed = replay([runner], candidate_steps(case), 20)
         result["cases"][name] = dict(steps=inputs[name], candidate=observed)
     if port is None:
         ref = dict(status="skipped", reason="--neo4j-local not supplied")
     else:
-        ref = local_reference(port, password)
+        ref = local_reference(port, password, suite)
     results = ref.pop("cases", {})
     result["neo4j"] = ref
     counts = Counter()
@@ -139,8 +145,8 @@ def inspect(runner, port, password):
         record["status"] = state
         counts[state] += 1
     result["counts"] = dict(counts)
-    result["ok"] = (counts["candidate-only"] == len(CASES) if port is None
-                    else ref["status"] == "complete" and counts["shared"] == len(CASES))
+    result["ok"] = (counts["candidate-only"] == len(cases) if port is None
+                    else ref["status"] == "complete" and counts["shared"] == len(cases))
     return result
 
 
@@ -148,6 +154,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--runner", type=Path, required=True)
     cli.add_argument("--report", type=Path, required=True)
+    cli.add_argument("--suite", choices=SUITES, default="base")
     cli.add_argument("--neo4j-local", action="store_true",
                      help="compare with an isolated empty local Neo4j database named pavotest")
     cli.add_argument("--neo4j-port", type=int)
@@ -159,7 +166,7 @@ def main():
     password = os.environ.pop("PAVO_NEO4J_TEST_PASSWORD", None)
     runner = args.runner.resolve(strict=True)
     with args.report.open("x", encoding="utf-8") as output:
-        report = inspect(runner, port, password)
+        report = inspect(runner, port, password, args.suite)
         json.dump(report, output, ensure_ascii=False, indent=2, allow_nan=False)
     for name, record in report["cases"].items():
         if record["status"] not in ("candidate-only", "shared"):
