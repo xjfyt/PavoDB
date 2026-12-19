@@ -18,7 +18,7 @@
 
 ```bash
 dir=$(mktemp -d)
-target/debug/pavo --script --atomic "$dir/demo.pavo" <<'CYPHER'
+target/debug/pavo --create --script --atomic "$dir/demo.pavo" <<'CYPHER'
 CREATE NODE TABLE V(id INT64 PRIMARY KEY, score INT64);
 UNWIND [1,2,3] AS i
 CREATE (:V {id:i,score:i*10});
@@ -29,10 +29,12 @@ target/debug/pavo --read-only "$dir/demo.pavo" --format table \
   -c ':explain MATCH (v:V) RETURN v.score ORDER BY v.score DESC LIMIT 1'
 ```
 
-- `-c/--execute` 运行一条语句。`-f/--file PATH` 和 `--script` 分别从文件及标准输入读取 UTF-8 分号脚本，最后一个分号可省略。交互终端支持跨行语句，以分号结束。单行和单条各限 1 MiB。`--params` 或 `--params-file` 提供至多 4 MiB 的 JSON 参数对象，在同一次调用中复用。敏感值使用受保护的文件。
+- 指定文件路径时默认打开或创建。用 `--create` 排他新建，目标已存在即失败。用 `--existing` 只打开已有库，避免拼写错误导致建空库。`--read-only` 只读打开已有文件，不修复或创建。`--create` 与后两项互斥。这三个选项均要求文件路径。旧版 v1 文件始终只读。
+- `-c/--execute` 和管道逐行模式每次只接受一条语句，可带末尾分号。多条语句会在执行首条前拒绝。逐行模式以 LF 分隔输入记录，记录内的 CR 也能终止 `//` 注释。
+- `-f/--file PATH` 和 `--script` 分别从文件及标准输入读取 UTF-8 分号脚本，最后一个分号可省略。交互终端支持跨行语句，以分号结束。单行和单条各限 1 MiB。`--params` 或 `--params-file` 提供至多 4 MiB 的 JSON 参数对象，在同一次调用中复用。敏感值使用受保护的文件。
 - `--format json|csv|table` 控制输出。交互默认表格，表格截断长值。CSV 每个有列结果都有表头，NULL 留空，空串为双引号，复合值为 JSON。CSV 保留原始数据，不处理电子表格公式。
-- 独占一行的命令有 `:tables`、`:stats`、`:schema V`、`:procedures`、`:explain QUERY`、`:begin`、`:begin read`、`:commit`、`:rollback` 和 `:help`。普通交互可用 `:quit`。`--read-only` 仅打开已有库。文件复制使用独立入口 `pavo --copy SOURCE NEW_DIRECTORY`。
-- `--atomic` 让整段输入共享事务，不能与手工事务命令混合，输出在成功退出前为暂定。脚本首错或事务未关闭时退出失败，回滚未提交内容。未加 `--atomic` 时先前提交仍保留。
+- 独占一行的命令有 `:tables`、`:stats`、`:schema V`、`:procedures`、`:explain QUERY`、`:begin`、`:begin read`、`:commit`、`:rollback` 和 `:help`。普通交互可用 `:quit`。文件复制使用独立入口 `pavo --copy SOURCE NEW_DIRECTORY`。
+- `--atomic` 让整段输入共享事务，不能与手工事务命令混合，输出在成功退出前为暂定。脚本首错或事务未关闭时退出失败，回滚未提交内容。未加 `--atomic` 时先前提交仍保留。新文件在执行脚本前已创建，失败回滚不会删除文件。
 
 ## 二、浏览器
 

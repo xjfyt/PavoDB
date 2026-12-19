@@ -14,6 +14,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo --copy SOURCE NEW_DIRECTORY
 
+  --create             Create a new database, failing if the path exists
+  --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
   -c, --execute QUERY  Execute one Cypher statement
   -f, --file PATH      Execute a UTF-8, semicolon-delimited script
@@ -27,6 +29,8 @@ pavo --copy SOURCE NEW_DIRECTORY
 Without a path, use a temporary in-memory database. A writable path may be
 created. Piped input defaults to JSON output and one statement per line.
 The terminal uses tables and semicolons. A script may omit the last semicolon.
+Use --script or -f for multiple statements on one line. -c and the default
+line protocol reject extra statements before running any part of that input.
 Each statement is limited to 1 MiB. CSV is raw data with a header per result.
 
 Commands on separate lines:
@@ -49,6 +53,8 @@ struct Options {
     source: Option<Source>,
     params: Option<Params>,
     format: Option<Format>,
+    create: bool,
+    existing: bool,
     read_only: bool,
     atomic: bool,
 }
@@ -82,13 +88,21 @@ impl Options {
             };
             match if positional { "" } else { arg.as_str() } {
                 "--" => positional = true,
+                "--create" => opts.create = true,
+                "--existing" => opts.existing = true,
                 "--read-only" => opts.read_only = true,
                 "--atomic" => opts.atomic = true,
                 "-c" | "--execute" | "-f" | "--file" | "--script" => {
                     let source = match arg.as_str() {
                         "--script" => Source::Script,
                         "-c" | "--execute" => Source::Execute(value()?),
-                        _ => Source::File(File::open(value()?)?),
+                        _ => {
+                            let file = File::open(value()?)?;
+                            if file.metadata()?.is_dir() {
+                                return Err("--file cannot be a directory".into());
+                            }
+                            Source::File(file)
+                        }
                     };
                     once(&mut opts.source, source, "use only one input source")?;
                 }
@@ -117,6 +131,14 @@ impl Options {
                 s if s.starts_with('-') => return Err(format!("unknown option {s}").into()),
                 _ => once(&mut opts.path, arg, "supply only one database path")?,
             }
+        }
+        if opts.create && (opts.existing || opts.read_only) {
+            return Err("--create conflicts with --existing and --read-only".into());
+        }
+        if (opts.create || opts.existing || opts.read_only)
+            && matches!(opts.path.as_deref(), None | Some("" | ":memory:"))
+        {
+            return Err("--create, --existing and --read-only require a file path".into());
         }
         Ok(opts)
     }
@@ -217,7 +239,17 @@ impl<W: Write> Shell<W> {
                 return Err(format!("line {n}: input line exceeds 1 MiB").into());
             }
             let trimmed = line.trim();
-            if buffer.is_empty() && (trimmed.is_empty() || !script && trimmed.starts_with("//")) {
+            // The lexer also ends a // comment at CR. A read_line() can
+            // contain more tokens after that CR, even before the first LF.
+            if buffer.is_empty()
+                && (trimmed.is_empty()
+                    || !script
+                        && trimmed.starts_with("//")
+                        && trimmed.split('\r').all(|fragment| {
+                            let fragment = fragment.trim();
+                            fragment.is_empty() || fragment.starts_with("//")
+                        }))
+            {
                 continue;
             }
             if buffer.is_empty() && trimmed == ":quit" {
@@ -283,13 +315,14 @@ fn run() -> Result<()> {
             Format::Json
         });
     let path = opts.path.as_deref().unwrap_or(":memory:");
-    if opts.read_only && path == ":memory:" {
-        return Err("--read-only requires an existing file".into());
-    }
     let db = if path == ":memory:" {
         Database::memory()
     } else if opts.read_only {
         Database::open_read_only(path)?
+    } else if opts.create {
+        Database::create_new(path)?
+    } else if opts.existing {
+        Database::open_existing(path)?
     } else {
         Database::open(path)?
     };
@@ -297,7 +330,7 @@ fn run() -> Result<()> {
         session: db.session(),
         params: opts.params.unwrap_or_default(),
         atomic: opts.atomic,
-        read_only: opts.read_only,
+        read_only: db.is_read_only(),
         format,
         writer: BufWriter::new(io::stdout().lock()),
     };

@@ -208,3 +208,60 @@ fn invalid_options_fail_before_creating_files() {
     assert!(!std::path::Path::new(&db).exists());
     assert!(invoke(&["--help"], "", true).contains(":schema"));
 }
+
+#[test]
+fn single_statement_inputs_never_execute_prefix_or_discard_suffix() {
+    let dir = Temp::new();
+    let db = dir.path("test.pavo");
+    run(&[&db], SETUP);
+    let pair = "CREATE (:V {id:2}); RETURN 3";
+    invoke(&[&db, "-c", pair], "", false);
+    invoke(&[&db], pair, false);
+    invoke(&[&db], &format!("// comment\r{pair}\n"), false);
+    assert_eq!(run(&[&db, "-c", QUERY], "")[0]["rows"], json!([[1]]));
+
+    // A bare CR terminates a Cypher line comment even inside one stdin record.
+    let input = "// comment\r// next\r\n// header\rRETURN ';' AS s; // tail\n";
+    assert_eq!(
+        run(&[], input),
+        vec![json!({"columns":["s"],"rows":[[";"]]})]
+    );
+    let out = run(&[&db, "--script", "--atomic"], pair);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1]["rows"], json!([[3]]));
+    assert_eq!(
+        run(&[&db, "-c", "MATCH (v:V) RETURN count(*)"], "")[0]["rows"],
+        json!([[2]])
+    );
+}
+
+#[test]
+fn file_open_modes_fail_closed_and_reopen_only_when_requested() {
+    let dir = Temp::new();
+    let db = dir.path("test.pavo");
+    for flag in ["--create", "--existing"] {
+        invoke(&[flag], "", false);
+        invoke(&[flag, ":memory:"], "", false);
+    }
+    invoke(&[&db, "--create", "--existing"], "", false);
+    invoke(&[&db, "--read-only", "--create"], "", false);
+    invoke(&[&db, "--existing", "-c", QUERY], "", false);
+    invoke(&[&db, "--file", &dir.path(".")], "", false);
+    assert!(!std::path::Path::new(&db).exists());
+    run(&[&db, "--create"], SETUP);
+    let before = fs::read(&db).unwrap();
+    invoke(&[&db, "--create"], SETUP, false);
+    assert_eq!(before, fs::read(&db).unwrap());
+    run(&[&db, "--existing", "-c", "CREATE (:V {id:2})"], "");
+    let out = run(
+        &[
+            &db,
+            "--existing",
+            "--read-only",
+            "-c",
+            "MATCH (v:V) RETURN count(*)",
+        ],
+        "",
+    );
+    assert_eq!(out[0]["rows"], json!([[2]]));
+}
