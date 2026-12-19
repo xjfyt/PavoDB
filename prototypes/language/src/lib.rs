@@ -24,7 +24,11 @@ pub fn parse(query: &str) -> Result<Statement> {
         operators: 0,
     };
     let statement = if p.take("CALL") {
-        let name = p.ident()?;
+        let mut name = p.ident()?;
+        while p.take(".") {
+            name.push('.');
+            name.push_str(&p.ident()?);
+        }
         p.expect("(")?;
         let args = p.arguments(")", 0)?;
         if p.take("RETURN") {
@@ -178,7 +182,17 @@ impl<'a> Parser<'a> {
             } else if self.take("CREATE") {
                 Clause::Create(self.comma(Self::pattern)?)
             } else if self.take("MERGE") {
-                Clause::Merge(self.pattern()?)
+                self.merge()?
+            } else if self.take("SET") {
+                Clause::Set {
+                    assignments: self.assignments(false)?,
+                    references: Vec::new(),
+                }
+            } else if self.take("REMOVE") {
+                Clause::Set {
+                    assignments: self.assignments(true)?,
+                    references: Vec::new(),
+                }
             } else if self.take("UNWIND") {
                 let expr = self.expr()?;
                 self.expect("AS")?;
@@ -212,6 +226,50 @@ impl<'a> Parser<'a> {
             }
             _ => Ok(Statement::Query(clauses)),
         }
+    }
+
+    fn assignments(&mut self, remove: bool) -> Result<Vec<Assignment>> {
+        self.comma(|p| {
+            let var = p.ident()?;
+            p.expect(".")?;
+            let property = p.ident()?;
+            let value = if remove {
+                Expr::Literal(Value::Null)
+            } else {
+                p.expect("=")?;
+                p.expr()?
+            };
+            Ok(Assignment {
+                var,
+                property,
+                value,
+            })
+        })
+    }
+
+    fn merge(&mut self) -> Result<Clause> {
+        let pattern = self.pattern()?;
+        let mut on_create = Vec::new();
+        let mut on_match = Vec::new();
+        while self.take("ON") {
+            let branch = if self.take("CREATE") {
+                &mut on_create
+            } else {
+                self.expect("MATCH")?;
+                &mut on_match
+            };
+            if !branch.is_empty() {
+                return Err(self.err("duplicate MERGE branch"));
+            }
+            self.expect("SET")?;
+            *branch = self.assignments(false)?;
+        }
+        Ok(Clause::Merge(Box::new(Merge {
+            pattern,
+            on_create,
+            on_match,
+            references: Vec::new(),
+        })))
     }
 
     fn after(&mut self, keyword: &str) -> Result<Option<Expr>> {

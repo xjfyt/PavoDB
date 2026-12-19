@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod graph;
+mod properties;
 mod syntax;
 pub use graph::Graph;
 pub use serde_json::{Value, json};

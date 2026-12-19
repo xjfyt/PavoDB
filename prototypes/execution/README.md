@@ -26,3 +26,18 @@ MATCH (a:V {id:1})-[:E*1..3]->(b:V) RETURN b.id ORDER BY b.id;
 - `SHORTEST` 按目标保留首次发现的路径，`ALL SHORTEST` 保留等长路径。先求最短距离再判断长度下限，起点距离为零。边标签与边属性在扩展前过滤，`WHERE` 在选路后过滤。仅最短路径可以省略上限。路径含 `_nodes` 和 `_rels`，变长关系变量为边数组。
 - `src/writes.rs` 在同一事务中按完整模式执行 `MERGE`。创建关系要求指定方向与单跳。删除先合并重复身份、先删边再删节点。普通删除仍受邻边约束。
 - `src/expr.rs` 负责表达式及投影。执行按子句物化行，遍历队列保留路径引用。扫描、行与路径展开使用共享工作预算和累计分配估算。估算不能替代进程内存上限。尚无磁盘溢写或代价优化。
+
+## 三、更新实体属性
+
+[更新执行](src/updates.rs) 接收绑定计划。先建节点表，再依次运行下列语句。两次合并分别创建和匹配同一节点，引用数从 1 变为 2，清空名称不删除节点。
+
+```cypher
+CREATE NODE TABLE Paper(id INT64, title STRING, cites INT64, PRIMARY KEY(id));
+MERGE (p:Paper {id:1}) ON CREATE SET p.title='城市公园', p.cites=1 ON MATCH SET p.cites=p.cites+1 RETURN p.cites;
+MERGE (p:Paper {id:1}) ON CREATE SET p.title='城市公园', p.cites=1 ON MATCH SET p.cites=p.cites+1 RETURN p.cites;
+MATCH (p:Paper {id:1}) REMOVE p.title RETURN p.id, p.title;
+```
+
+- 支持节点和关系的已声明非主键字段。`REMOVE p.title` 与 `SET p.title=NULL` 都保留列结构。未匹配的可选目标为 NULL 时跳过该项。
+- 按输入行顺序执行，每行按赋值书写顺序更新。前一项写入可被后一项读取。多行命中同一实体会逐行更新。子句结束后变量、直接别名与路径展示最终属性。先前投影出的标量、列表和映射保留投影时的值。
+- `MERGE` 命中完整模式时，对每条匹配执行 `ON MATCH SET`。未命中时创建模式并执行 `ON CREATE SET`。事务失败须回滚。请用 [更新用例](tests/updates.rs) 复核读写分类、主键约束、重复行和路径。

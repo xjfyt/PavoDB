@@ -187,3 +187,52 @@ fn bounded_input_and_recursion() {
         assert!(parse(&input).is_err());
     }
 }
+
+#[test]
+fn namespaced_calls_and_property_writes_have_distinct_effects() {
+    let stmt = parse("CALL algo.pagerank($options) RETURN *").unwrap();
+    assert!(!stmt.is_write());
+    assert_eq!(
+        stmt,
+        Statement::Call {
+            name: "algo.pagerank".into(),
+            args: vec![Expr::Param("options".into())]
+        }
+    );
+    let stmt =
+        parse("MATCH (n) SET n.title = $title, n.`score` = 7 REMOVE n.old RETURN n").unwrap();
+    assert!(stmt.is_write());
+    let Statement::Query(clauses) = stmt else {
+        panic!()
+    };
+    let Clause::Set { assignments, .. } = &clauses[1] else {
+        panic!()
+    };
+    assert_eq!(assignments[0].value, Expr::Param("title".into()));
+    assert_eq!(assignments[1].property, "score");
+    let Clause::Set { assignments, .. } = &clauses[2] else {
+        panic!()
+    };
+    assert_eq!(assignments[0].value, Expr::Literal(json!(null)));
+    assert!(parse("MATCH (n) REMOVE n.old").unwrap().is_write());
+}
+
+#[test]
+fn merge_actions_are_unambiguous() {
+    let stmt = clauses("MERGE (n:V {id:$id}) ON MATCH SET n.title=$title ON CREATE SET n.score=0");
+    let Clause::Merge(action) = &stmt[0] else {
+        panic!()
+    };
+    assert_eq!(action.on_create[0].property, "score");
+    assert_eq!(action.on_match[0].property, "title");
+    for bad in [
+        "CALL algo.()",
+        "CALL .algo()",
+        "MATCH (n) SET n.name",
+        "MATCH (n) REMOVE n.name=7",
+        "MERGE (v:V {id:1}) ON MATCH SET v.x=1 ON MATCH SET v.y=2",
+        "MERGE (v:V {id:1}) ON CREATE DELETE v",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().stage, "parse", "{bad}");
+    }
+}

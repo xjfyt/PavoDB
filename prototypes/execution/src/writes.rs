@@ -7,19 +7,28 @@ impl Context<'_> {
         &self,
         graph: &mut Graph,
         rows: Vec<Row>,
-        pattern: &Pattern,
+        merge: &Merge,
     ) -> Result<Vec<Row>> {
+        let pattern = &merge.pattern;
         let mut output = Vec::new();
         for mut row in rows {
+            self.refresh(graph, &mut row, &merge.references)?;
             let before = output.len();
             // Match the complete pattern in this write transaction. A partial
             // match does not authorize reusing previously unbound nodes.
             self.matches(graph, &row, pattern, None, &mut output)?;
-            if before == output.len() {
+            let actions = if before == output.len() {
                 self.create(graph, &mut row, pattern)?;
                 output.push(row);
+                &merge.on_create
+            } else {
+                &merge.on_match
+            };
+            if !actions.is_empty() {
+                self.assign(graph, &mut output[before..], actions, &merge.references)?;
             }
         }
+        self.refresh_all(graph, &mut output, &merge.references)?;
         Ok(output)
     }
 

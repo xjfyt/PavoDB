@@ -26,7 +26,12 @@ pub enum Clause {
         filter: Option<Expr>,
     },
     Create(Vec<Pattern>),
-    Merge(Pattern),
+    Merge(Box<Merge>),
+    Set {
+        assignments: Vec<Assignment>,
+        /// Bound entity and path variables. Never infer identity from a user map.
+        references: Vec<String>,
+    },
     Delete {
         detach: bool,
         vars: Vec<String>,
@@ -37,6 +42,19 @@ pub enum Clause {
         expr: Expr,
         var: String,
     },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Assignment {
+    pub var: String,
+    pub property: String,
+    pub value: Expr,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Merge {
+    pub pattern: Pattern,
+    pub on_create: Vec<Assignment>,
+    pub on_match: Vec<Assignment>,
+    pub references: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Projection {
@@ -112,7 +130,10 @@ impl Statement {
             Self::Query(clauses) => clauses.iter().any(|c| {
                 matches!(
                     c,
-                    Clause::Create(_) | Clause::Merge(_) | Clause::Delete { .. }
+                    Clause::Create(_)
+                        | Clause::Merge(_)
+                        | Clause::Set { .. }
+                        | Clause::Delete { .. }
                 )
             }),
         }

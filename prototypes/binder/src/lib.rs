@@ -25,7 +25,8 @@ pub fn bind(stmt: &Statement, graph: &Graph, params: &Params) -> Result<()> {
 }
 
 /// Expand wildcards from the bound scope even if no rows reach the projection.
-/// Ordinary statements reuse the parsed syntax without copying it.
+/// Annotate updates with in-scope entity and path names. Other statements
+/// reuse the parsed syntax without copying it.
 pub fn plan<'a>(
     stmt: &'a Statement,
     graph: &Graph,
@@ -86,6 +87,7 @@ impl Binder<'_> {
 
     fn query(&self, clauses: &[Clause], expanded: &mut std::borrow::Cow<Statement>) -> Result<()> {
         let mut scope = Scope::new();
+        let mut reference_bytes = 8 * 1024 * 1024;
         for (i, clause) in clauses.iter().enumerate() {
             if let Clause::With(p) | Clause::Return(p) = clause
                 && p.items.iter().any(|(e, _)| matches!(e, Expr::Star))
@@ -119,7 +121,33 @@ impl Binder<'_> {
                         self.pattern(&mut scope, p, true)?;
                     }
                 }
-                Clause::Merge(pattern) => self.pattern(&mut scope, pattern, true)?,
+                Clause::Merge(merge) => {
+                    self.pattern(&mut scope, &merge.pattern, true)?;
+                    if !merge.on_create.is_empty() || !merge.on_match.is_empty() {
+                        self.assignments(&scope, &merge.on_create)?;
+                        self.assignments(&scope, &merge.on_match)?;
+                        let Statement::Query(plan) = expanded.to_mut() else {
+                            unreachable!()
+                        };
+                        let Clause::Merge(bound) = &mut plan[i] else {
+                            unreachable!()
+                        };
+                        bound.references = references(&scope, &mut reference_bytes)?;
+                    }
+                }
+                Clause::Set { assignments, .. } => {
+                    self.assignments(&scope, assignments)?;
+                    let Statement::Query(plan) = expanded.to_mut() else {
+                        unreachable!()
+                    };
+                    let Clause::Set {
+                        references: names, ..
+                    } = &mut plan[i]
+                    else {
+                        unreachable!()
+                    };
+                    *names = references(&scope, &mut reference_bytes)?;
+                }
                 Clause::Delete { vars, .. } => {
                     for name in vars {
                         if !matches!(scope.get(name), Some(Kind::Node(_) | Kind::Edge(_))) {
@@ -149,6 +177,31 @@ impl Binder<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    fn assignments(&self, scope: &Scope, assignments: &[Assignment]) -> Result<()> {
+        for Assignment {
+            var,
+            property,
+            value,
+        } in assignments
+        {
+            let Some(Kind::Node(label) | Kind::Edge(label)) = scope.get(var) else {
+                return Err(invalid(format!("expected node or relationship for {var}")));
+            };
+            if property.starts_with('_') {
+                return Err(invalid(format!("reserved property {property}")));
+            }
+            let ty = self.infer(scope, value, false)?;
+            if let Some(name) = label {
+                let schema = self.table(name)?;
+                if schema.primary_key.as_ref() == Some(property) {
+                    return Err(Error::new("constraint", "primary keys are immutable"));
+                }
+                ty.expect(&Kind::field(schema, property)?, property)?;
+            }
+        }
+        Ok(())
     }
 
     fn project(&self, input: &Scope, p: &Projection) -> Result<Scope> {
@@ -295,6 +348,21 @@ impl Binder<'_> {
         }
         Ok(())
     }
+}
+
+// One name in the query may occur in every update scope. Bound total
+// annotations instead of multiplying long identifiers by the clause count.
+fn references(scope: &Scope, bytes: &mut usize) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (name, kind) in scope {
+        if matches!(kind, Kind::Node(_) | Kind::Edge(_) | Kind::Path) {
+            *bytes = bytes
+                .checked_sub(name.len() + size_of::<String>())
+                .ok_or_else(|| Error::new("budget", "too many property update references"))?;
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
 }
 
 fn declare(scope: &mut Scope, name: &str, kind: Kind) -> Result<()> {

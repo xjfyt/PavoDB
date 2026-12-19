@@ -427,6 +427,7 @@ dependencies = [
 name = "pavodb-execution"
 version = "0.0.0"
 dependencies = [
+ "pavodb-binder",
  "pavodb-contracts",
  "pavodb-language",
 ]

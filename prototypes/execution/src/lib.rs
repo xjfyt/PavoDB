@@ -3,6 +3,7 @@
 
 pub mod expr;
 mod traversal;
+mod updates;
 mod writes;
 
 use pavodb_contracts::*;
@@ -63,7 +64,17 @@ impl Context<'_> {
             match clause {
                 Clause::Match { patterns, .. } => validate_hops(patterns, false)?,
                 Clause::Create(patterns) => validate_hops(patterns, true)?,
-                Clause::Merge(pattern) => validate_hops(std::slice::from_ref(pattern), true)?,
+                Clause::Set { references, .. } if references.is_empty() => {
+                    return Err(Error::new("bind", "SET requires a bound plan"));
+                }
+                Clause::Merge(merge) => {
+                    if merge.references.is_empty()
+                        && (!merge.on_create.is_empty() || !merge.on_match.is_empty())
+                    {
+                        return Err(Error::new("bind", "MERGE actions require a bound plan"));
+                    }
+                    validate_hops(std::slice::from_ref(&merge.pattern), true)?
+                }
                 _ => {}
             }
         }
@@ -93,7 +104,16 @@ impl Context<'_> {
                     }
                     rows
                 }
-                Clause::Merge(pattern) => self.merge(access.writer()?, rows, pattern)?,
+                Clause::Merge(merge) => self.merge(access.writer()?, rows, merge)?,
+                Clause::Set {
+                    assignments,
+                    references,
+                } => {
+                    let graph = access.writer()?;
+                    self.assign(graph, &mut rows, assignments, references)?;
+                    self.refresh_all(graph, &mut rows, references)?;
+                    rows
+                }
                 Clause::Delete { detach, vars } => {
                     self.delete(access.writer()?, &rows, *detach, vars)?;
                     rows

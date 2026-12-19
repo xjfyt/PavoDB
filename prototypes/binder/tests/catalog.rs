@@ -115,3 +115,29 @@ fn clauses_are_checked_even_when_the_graph_is_empty() {
         assert_eq!(check(&g, q).unwrap_err(), "bind", "{q}");
     }
 }
+
+#[test]
+fn property_updates_bind_all_branches_before_any_match() {
+    let g = catalog();
+    for q in [
+        "MATCH (a:V)-[r:E]->(b:V) SET a.name='a',r.kind=b.name REMOVE b.name",
+        "MERGE (n:V {id:1}) ON CREATE SET n.name='new' ON MATCH SET n.name=NULL",
+        "MATCH (n:V) WITH n AS x SET x.name=upper(x.name)",
+    ] {
+        assert_eq!(check(&g, q), Ok(()), "{q}");
+    }
+    for q in [
+        "SET z.unknown = 1",
+        "MATCH (n) SET n._id = 7",
+        "MATCH (n:V) SET n.name = 2",
+        "MATCH (n:V) WITH n.name AS x REMOVE x.name",
+        "MATCH (a)-[r:E*1..2]->(b) SET r.kind = 'invalid'",
+        "MERGE (n:V {id:1}) ON MATCH SET n.unknown = 'never'",
+        "MERGE (n:V {id:1}) ON CREATE SET n.name = $missing",
+    ] {
+        assert_eq!(check(&g, q).unwrap_err(), "bind", "{q}");
+    }
+    for q in ["MATCH (n:V) SET n.id=2", "MATCH (n:V) REMOVE n.id"] {
+        assert_eq!(check(&g, q).unwrap_err(), "constraint", "{q}");
+    }
+}
