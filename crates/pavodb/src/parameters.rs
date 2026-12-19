@@ -9,6 +9,7 @@ fn missing(expr: &Expr, params: &Params) -> bool {
         Expr::List(items) | Expr::Call(_, items) => items.iter().any(|item| missing(item, params)),
         Expr::Binary(left, _, right) => missing(left, params) || missing(right, params),
         Expr::Unary(_, child) => missing(child, params),
+        Expr::Quantified(q) => missing(&q.input, params) || missing(&q.predicate, params),
         Expr::Case(case) => {
             case.subject.as_ref().is_some_and(|e| missing(e, params))
                 || case
@@ -116,6 +117,25 @@ pub(super) fn substitute(stmt: &Prepared, params: &Params, budget: &Budget) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantifiers_check_both_the_source_and_predicate_for_missing_parameters() -> Result<()> {
+        let mut session = Database::memory().session();
+        let stmt =
+            session.prepare("RETURN any(x IN $xs WHERE true), none(x IN [] WHERE x=$value)")?;
+        assert_eq!(session.run(&stmt, Params::new()).unwrap_err().stage, "bind");
+        session.set_missing_parameters_as_null(true)?;
+        assert_eq!(
+            json!(session.run(&stmt, Params::new())?.rows),
+            json!([[null, null]])
+        );
+        let params = Params::from_iter([("xs".into(), json!([1])), ("value".into(), Value::Null)]);
+        assert_eq!(
+            json!(session.run(&stmt, params)?.rows),
+            json!([[true, true]])
+        );
+        Ok(())
+    }
 
     #[test]
     fn missing_case_parameters_follow_the_enclosing_expression_profile() -> Result<()> {

@@ -1,4 +1,4 @@
-use super::{CaseExpr, Expr, Kind, Parser, Result, Value, syntax};
+use super::{CaseExpr, Expr, Kind, Parser, Quantifier, QuantifierExpr, Result, Value, syntax};
 
 fn operator(s: &str) -> Option<(u8, &'static str)> {
     const OPS: &[(u8, &str)] = &[
@@ -184,6 +184,27 @@ impl Parser<'_> {
         }
         let name = self.ident()?;
         if self.take("(") {
+            let kind = match name.to_ascii_lowercase().as_str() {
+                "all" => Some(Quantifier::All),
+                "any" => Some(Quantifier::Any),
+                "none" => Some(Quantifier::None),
+                "single" => Some(Quantifier::Single),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let var = self.ident()?;
+                self.expect("IN")?;
+                let input = self.binary(1, depth)?;
+                self.expect("WHERE")?;
+                let predicate = self.binary(1, depth)?;
+                self.expect(")")?;
+                return Ok(Expr::Quantified(Box::new(QuantifierExpr {
+                    kind,
+                    var,
+                    input,
+                    predicate,
+                })));
+            }
             Ok(Expr::Call(name, self.arguments(")", depth)?))
         } else if self.take(".") {
             Ok(Expr::Property(name, self.ident()?))

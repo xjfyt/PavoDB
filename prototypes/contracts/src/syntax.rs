@@ -129,6 +129,24 @@ pub enum Expr {
     Binary(Box<Expr>, String, Box<Expr>),
     Unary(String, Box<Expr>),
     Case(Box<CaseExpr>),
+    Quantified(Box<QuantifierExpr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quantifier {
+    All,
+    Any,
+    None,
+    Single,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuantifierExpr {
+    pub kind: Quantifier,
+    /// Bound only in the predicate. The input sees the outer scope.
+    pub var: String,
+    pub input: Expr,
+    pub predicate: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

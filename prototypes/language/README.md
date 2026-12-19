@@ -1,7 +1,7 @@
 # PavoDB 单语句解析原型
 
 > **维护提示** — 随语法树、方言或解析预算变化更新
-> **最后验证** — 2026-12-19（设计复核，运行结果见集成台账）
+> **最后验证** — 2026-12-20
 
 ## 一、语法入口
 
@@ -20,6 +20,7 @@ MATCH (a:V {id:$id})-[:E* TRAIL 1..3]->(b) RETURN b.id ORDER BY b.id;
 - 支持节点和多端点关系表、`CALL name(...) RETURN *`、`[OPTIONAL] MATCH`、`WHERE`、`UNWIND`、`WITH`、`CREATE`、单模式 `MERGE`、`ON CREATE SET`、`ON MATCH SET`、`SET`、`REMOVE`、`[DETACH] DELETE`、`RETURN`、去重、排序与分页。
 - 支持匿名和具名模式、双向遍历、区间、`WALK`、`TRAIL`、`ACYCLIC`、`SHORTEST` 与 `ALL SHORTEST`。表达式可包含参数、带符号 64 位整数、有限浮点值、布尔值、空值、字符串、列表、属性、函数调用及基本运算。双反引号转义标识符中的反引号。
 - 单句上限 1 MiB、65,536 个词法单元。每个模式至多 64 段关系。单个表达式最多 32 层解析调用和 64 个中缀或后缀运算符。超限直接报错。
+- `all(x IN xs WHERE p)`、`any`、`none`、`single` 必须包含列表表达式与谓词。允许嵌套，共用外层表达式深度和运算符上限。见[量词回归](../execution/tests/quantifiers.rs)。
 - 未覆盖批量脚本、子查询、整张属性映射的替换、复杂类型定义、通用映射表达式或完整方言切换。语法接受不保证类型、函数或路径语义受支持，实际能力以绑定、执行和差分记录为准。
 
 过程名允许用点分隔命名空间，例如 `CALL algo.pagerank($options) RETURN *`。参数可通过宿主提供的对象传入。具体过程名和参数由调用方检查。单字段赋值使用 `变量.字段 = 表达式`，清空字段可写 `REMOVE 变量.字段`。多字段增量更新接受 `SET n = {a:1,b:2}`、`SET n += {a:1}`、`SET n += $props` 或 `SET n += row.props`。对象参数只接受 `+=`。`MERGE` 最多含一个创建分支和一个匹配分支，两个分支顺序不限。见[更新示例](../execution/README.md)。

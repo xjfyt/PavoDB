@@ -212,6 +212,67 @@ pub(crate) fn operand<'a>(
     params: &'a Params,
     budget: &Budget,
 ) -> Result<Cow<'a, Value>> {
+    scoped(expr, Scope::Row(row), params, budget)
+}
+
+// Quantifiers may nest and shadow one another. Borrow each element and the
+// outer row for the duration of a single predicate, including owned inputs.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Row(&'a Row),
+    Local(&'a str, &'a Value, &'a Scope<'a>),
+}
+
+impl<'a> Scope<'a> {
+    fn get(self, name: &str) -> Option<&'a Value> {
+        match self {
+            Self::Row(row) => row.get(name),
+            Self::Local(key, value, _) if key == name => Some(value),
+            Self::Local(_, _, outer) => outer.get(name),
+        }
+    }
+}
+
+fn quantified(q: &QuantifierExpr, outer: Scope, params: &Params, budget: &Budget) -> Result<Value> {
+    let values = scoped(&q.input, outer, params, budget)?;
+    budget.check()?;
+    if values.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut found = false;
+    let mut unknown = false;
+    for item in values.as_array().ok_or_else(invalid)? {
+        budget.tick(1)?;
+        let local = Scope::Local(&q.var, item, &outer);
+        let result = boolean(scoped(&q.predicate, local, params, budget)?.as_ref())?;
+        match (q.kind, result) {
+            (Quantifier::All, Some(false)) | (Quantifier::None, Some(true)) => {
+                return Ok(Value::Bool(false));
+            }
+            (Quantifier::Any, Some(true)) => return Ok(Value::Bool(true)),
+            (Quantifier::Single, Some(true)) if found => return Ok(Value::Bool(false)),
+            (Quantifier::Single, Some(true)) => found = true,
+            (_, None) => unknown = true,
+            _ => {}
+        }
+    }
+    Ok(if unknown {
+        Value::Null
+    } else {
+        Value::Bool(match q.kind {
+            Quantifier::All | Quantifier::None => true,
+            Quantifier::Any => false,
+            Quantifier::Single => found,
+        })
+    })
+}
+
+fn scoped<'a>(
+    expr: &'a Expr,
+    row: Scope<'a>,
+    params: &'a Params,
+    budget: &Budget,
+) -> Result<Cow<'a, Value>> {
     Ok(Cow::Owned(match expr {
         Expr::Literal(v) => return Ok(Cow::Borrowed(v)),
         Expr::Param(k) => {
@@ -229,13 +290,14 @@ pub(crate) fn operand<'a>(
             budget.charge(x.len().saturating_mul(size_of::<Value>()))?;
             Value::Array(
                 x.iter()
-                    .map(|e| eval_with_budget(e, row, params, budget))
+                    .map(|e| scoped(e, row, params, budget).map(Cow::into_owned))
                     .collect::<Result<_>>()?,
             )
         }
+        Expr::Quantified(q) => quantified(q, row, params, budget)?,
         Expr::Star => return Err(invalid()),
         Expr::Unary(op, e) => {
-            let v = operand(e, row, params, budget)?;
+            let v = scoped(e, row, params, budget)?;
             match op.as_str() {
                 "IS NULL" => json!(v.is_null()),
                 "IS NOT NULL" => json!(!v.is_null()),
@@ -247,12 +309,12 @@ pub(crate) fn operand<'a>(
             }
         }
         Expr::Binary(l, op, r) => {
-            let a = operand(l, row, params, budget)?;
+            let a = scoped(l, row, params, budget)?;
             match (op.as_str(), a.as_bool()) {
                 ("AND", Some(false)) | ("OR", Some(true)) => return Ok(a),
                 _ => {}
             }
-            let b = operand(r, row, params, budget)?;
+            let b = scoped(r, row, params, budget)?;
             match op.as_str() {
                 "IN" => membership(&a, &b, budget)?,
                 "=" | "<>" | "<" | "<=" | ">" | ">=" => {
@@ -265,27 +327,27 @@ pub(crate) fn operand<'a>(
             let subject = case
                 .subject
                 .as_ref()
-                .map(|e| operand(e, row, params, budget))
+                .map(|e| scoped(e, row, params, budget))
                 .transpose()?;
             for (when, then) in &case.branches {
                 budget.tick(1)?;
-                let condition = operand(when, row, params, budget)?;
+                let condition = scoped(when, row, params, budget)?;
                 let matches = match &subject {
                     Some(value) => equal(value, &condition, budget)?,
                     None => boolean(&condition)?,
                 };
                 if matches == Some(true) {
-                    return operand(then, row, params, budget);
+                    return scoped(then, row, params, budget);
                 }
             }
             if let Some(fallback) = &case.fallback {
-                return operand(fallback, row, params, budget);
+                return scoped(fallback, row, params, budget);
             }
             Value::Null
         }
         Expr::Call(name, args) if name.eq_ignore_ascii_case("coalesce") => {
             for arg in args {
-                let v = operand(arg, row, params, budget)?;
+                let v = scoped(arg, row, params, budget)?;
                 if !v.is_null() {
                     return Ok(v);
                 }
@@ -296,7 +358,7 @@ pub(crate) fn operand<'a>(
             budget.tick(1)?;
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
-                values.push(eval_with_budget(arg, row, params, budget)?);
+                values.push(scoped(arg, row, params, budget)?.into_owned());
             }
             scalars::call(&name.to_ascii_lowercase(), values, budget)?
         }

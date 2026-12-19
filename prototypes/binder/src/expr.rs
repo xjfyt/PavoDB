@@ -134,6 +134,14 @@ impl Binder<'_> {
             .ok_or_else(|| invalid(format!("missing parameter ${key}")))
     }
 
+    fn list_item(&self, scope: &Scope, values: &[Expr]) -> Result<Kind> {
+        let mut element = Kind::Null;
+        for x in values {
+            element = element.common(self.infer(scope, x, false)?);
+        }
+        Ok(element)
+    }
+
     pub(super) fn infer(&self, scope: &Scope, expr: &Expr, allow_aggregate: bool) -> Result<Kind> {
         let variable = |name: &str| {
             scope
@@ -155,12 +163,20 @@ impl Binder<'_> {
             Expr::Literal(value) => Kind::value(value),
             Expr::Param(key) => Kind::value(self.parameter(key)?),
             Expr::Star => Err(invalid("* requires a projection or count(*)")),
-            Expr::List(values) => {
-                let mut element = Kind::Null;
-                for x in values {
-                    element = element.common(self.infer(scope, x, false)?);
-                }
-                Ok(element.entity_list())
+            Expr::List(values) => Ok(self.list_item(scope, values)?.entity_list()),
+            Expr::Quantified(q) => {
+                let item = if let Expr::List(values) = &q.input {
+                    self.list_item(scope, values)?
+                } else {
+                    let items = self.infer(scope, &q.input, false)?;
+                    items.expect(&Kind::List(None), "quantifier input")?;
+                    items.element()
+                };
+                let mut local = scope.clone();
+                local.insert(q.var.clone(), item);
+                self.infer(&local, &q.predicate, false)?
+                    .expect(&Kind::Bool, "quantifier predicate")?;
+                Ok(Kind::Bool)
             }
             Expr::Case(case) => {
                 if case.branches.is_empty() {
