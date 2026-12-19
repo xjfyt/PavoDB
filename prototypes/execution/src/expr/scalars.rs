@@ -220,6 +220,17 @@ pub(super) fn call(name: &str, mut args: Vec<Value>, budget: &Budget) -> Result<
         }
     }
     #[cfg(feature = "temporal")]
+    if name == "timestamp" && args.is_empty() {
+        return super::temporal::timestamp(budget);
+    }
+    #[cfg(feature = "temporal")]
+    if let Some((kind, source)) = TemporalClock::function(name, args.len()) {
+        if args.len() > 1 {
+            return Err(invalid());
+        }
+        return super::temporal::clock(kind, source, args.first(), budget);
+    }
+    #[cfg(feature = "temporal")]
     if matches!(
         name,
         "duration.between" | "duration.inmonths" | "duration.indays" | "duration.inseconds"

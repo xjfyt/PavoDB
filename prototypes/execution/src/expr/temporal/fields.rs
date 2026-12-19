@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 struct Fields<'a>(BTreeMap<String, &'a Value>);
 
 // Keep a numeric +00:00 distinct from an explicit IANA identifier UTC.
-enum Zone {
+pub(super) enum Zone {
     Fixed(Offset),
     Region(TimeZone),
 }
@@ -177,17 +177,24 @@ impl<'a> Fields<'a> {
         let Some(zone) = self.0.get("timezone") else {
             return Ok(None);
         };
-        let raw = zone.as_str().ok_or_else(invalid)?;
-        if !raw.is_ascii() || raw.len() > 128 {
+        let zone = Zone::parse(zone.as_str().ok_or_else(invalid)?)?;
+        // A region's offset requires a date.
+        if matches!(zone, Zone::Region(_)) && kind != TemporalKind::DateTime {
+            return Err(invalid());
+        }
+        Ok(Some(zone))
+    }
+}
+
+impl Zone {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() || !raw.is_ascii() || raw.len() > 128 {
             return Err(invalid());
         }
         if raw.starts_with(['+', '-']) || raw == "Z" {
-            Ok(Some(Zone::Fixed(iso::parse_offset(raw)?)))
-        } else if kind == TemporalKind::DateTime {
-            Ok(Some(Zone::Region(checked(ZONES.get(raw))?)))
+            Ok(Zone::Fixed(iso::parse_offset(raw)?))
         } else {
-            // A region's offset requires a date.
-            Err(invalid())
+            Ok(Zone::Region(checked(ZONES.get(raw))?))
         }
     }
 }

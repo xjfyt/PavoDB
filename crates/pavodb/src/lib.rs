@@ -133,6 +133,8 @@ impl Database {
         Session {
             store: self.0.clone(),
             txn: None,
+            #[cfg(feature = "temporal")]
+            transaction_start: None,
             failed: false,
             missing_as_null: false,
         }
@@ -163,6 +165,8 @@ fn transaction(reason: &str) -> Error {
 pub struct Session {
     store: Store,
     txn: Option<Transaction>,
+    #[cfg(feature = "temporal")]
+    transaction_start: Option<std::time::SystemTime>,
     failed: bool,
     missing_as_null: bool,
 }
@@ -214,6 +218,10 @@ impl Session {
     /// a result before commit. Idempotent, and a no-op outside transactions.
     pub fn mark_rollback_only(&mut self) {
         if self.txn.take().is_some() {
+            #[cfg(feature = "temporal")]
+            {
+                self.transaction_start = None;
+            }
             self.failed = true;
         }
     }
@@ -227,11 +235,19 @@ impl Session {
         } else {
             Transaction::Write(self.store.begin()?)
         });
+        #[cfg(feature = "temporal")]
+        {
+            self.transaction_start = Some(std::time::SystemTime::now());
+        }
         Ok(())
     }
     pub fn commit(&mut self) -> Result<()> {
         if self.failed {
             return Err(transaction("rollback required"));
+        }
+        #[cfg(feature = "temporal")]
+        {
+            self.transaction_start = None;
         }
         match self
             .txn
@@ -247,6 +263,10 @@ impl Session {
             return Err(transaction("no active transaction"));
         }
         self.txn = None;
+        #[cfg(feature = "temporal")]
+        {
+            self.transaction_start = None;
+        }
         self.failed = false;
         Ok(())
     }
@@ -286,6 +306,8 @@ impl Session {
     }
     fn dispatch(&mut self, stmt: &Parsed, params: &Params, budget: &Budget) -> Result<Output> {
         budget.check()?;
+        #[cfg(feature = "temporal")]
+        let budget = &budget.for_statement(self.transaction_start);
         let read = |graph: &Graph| -> Result<Output> {
             let stmt = match stmt {
                 Parsed::Single(stmt) => stmt,

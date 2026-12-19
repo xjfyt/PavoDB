@@ -12,7 +12,7 @@ pavodb-contracts = { path = "../contracts" }
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
 
 [features]
-temporal = ["dep:jiff"]
+temporal = ["dep:jiff", "pavodb-contracts/temporal"]
 
 [dev-dependencies]
 pavodb-binder = { path = "../binder" }

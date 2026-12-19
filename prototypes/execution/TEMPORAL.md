@@ -18,7 +18,7 @@ cargo build --locked -p pavodb-runner --features temporal
 
 ## 二、类型和边界
 
-支持 `date`、`localtime`、`time`、`localdatetime`、`datetime` 的显式构造。NULL 输入返回 NULL。不读取当前时钟。日历为公历，年份 0000 至 9999，支持年月日、周历和年内序号。省略月、日时从对应时段首日开始。时刻精确到纳秒，超过九位小数或闰秒拒绝。日期与时刻用大写 `T` 分隔，省略时刻视作午夜。
+支持 `date`、`localtime`、`time`、`localdatetime`、`datetime` 的显式构造。NULL 输入返回 NULL。日历为公历，年份 0000 至 9999，支持年月日、周历和年内序号。省略月、日时从对应时段首日开始。时刻精确到纳秒，超过九位小数或闰秒拒绝。日期与时刻用大写 `T` 分隔，省略时刻视作午夜。
 
 - `date`、`localtime` 和 `localdatetime` 不接受带时区的字符串。通过 `date(d)` 或 `localtime(d)` 从显式时态值抽取当地成分。
 - `time` 和 `datetime` 省略时区时取 UTC，显式偏移范围为 ±18 小时。仅 `datetime` 接受方括号内的 IANA 名称。夏令时缺口直接拒绝。重叠时间必须加偏移，偏移与时区规则冲突时也拒绝。
@@ -75,3 +75,25 @@ RETURN datetime({date:day,time:clock,timezone:'Asia/Shanghai'});
 ```
 
 回导端按已知类型选择固定构造器，以参数传入 `iso` 文本。例如 `RETURN datetime($iso)`。不要将类型名拼进查询或让客户端时间库先降到毫秒。启用特性后，参数和映射字面量中的 `_pavoTemporal` 均保留给执行器使用，直接传入上述对象会在绑定时拒绝。写入普通文本列前须显式使用 `toString`，另行保存类型。
+
+## 八、语句和事务时刻
+
+只在启用 `temporal` 的构建中提供以下时钟。五个日期和时刻构造器均可使用。无时区参数时使用 UTC，显式指定时使用固定偏移或随包时区库。不会读取宿主时区设置。
+
+| 调用 | 取值时机 |
+|------|----------|
+| `datetime()`、`datetime.statement()` | 每次语句开始时取值，所有行、子查询及 UNION 分支共用 |
+| `datetime.transaction()` | 显式读写事务开始后固定，直到提交或回滚。无显式事务时与语句时刻相同 |
+| `datetime.realtime()` | 每次实际调用时读取系统时钟 |
+| `timestamp()` | 语句时刻的 Unix 毫秒值，与 `datetime().epochMillis` 相同 |
+
+三个带后缀的调用可传单个时区名或偏移字符串，传 NULL 返回 NULL。只含 `timezone` 的构造映射等同于显式语句时钟。先把相同绝对时刻换算成指定区域的当地时间，再按所选类型提取成分。区域夏令时重叠时保留实际偏移。
+
+```cypher
+RETURN datetime.transaction('Europe/Paris') AS started,
+       datetime.statement('+05:45') AS current,
+       localtime({timezone:'Asia/Tokyo'}) AS local,
+       timestamp() AS milliseconds;
+```
+
+系统时钟可能重复或回拨。值的存储精度可达纳秒，不保证系统每纳秒更新。Windows 回归用能精确表示的 100 纳秒整倍数检查重叠时间的偏移与回导。应用复用预算或预编译计划时会重新确定语句时间，剩余工作量、内存额度和取消状态保留。见[会话回归](../../crates/pavodb/tests/clocks.rs)、[时刻快照](../contracts/src/clock.rs)。

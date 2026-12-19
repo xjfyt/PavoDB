@@ -146,6 +146,21 @@ DURATION = [
 ]
 
 
+CLOCKS = [
+    ("clock-consistency", "datetime() = datetime.statement()", True),
+    ("clock-seconds", "timestamp() = datetime.statement().epochMillis", True),
+    ("clock-wall", "datetime.realtime().offsetSeconds", 0),
+    ("clock-transaction", "datetime.transaction() = datetime.transaction()", True),
+    ("clock-offset", "datetime.statement('+05:45').offsetSeconds", 20700),
+    ("clock-zone", "datetime.statement('America/New_York').timezone", "America/New_York"),
+    ("clock-map", "datetime({timezone:'Europe/Paris'}) = datetime.statement('Europe/Paris')", True),
+    ("clock-local", "localtime.statement('+05:45') = localtime(datetime.statement('+05:45'))", True),
+    ("clock-null", "[date.transaction(null), time.statement(null), localdatetime.realtime(null)]",
+                   [None, None, None]),
+    ("clock-elapsed", "duration.inSeconds(localtime(),localtime()).nanoseconds", 0),
+]
+
+
 TEMPORAL = [
     ("civil-date", "toString(date('2024-02-29'))", "2024-02-29"),
     ("ordinal-date", "date({year:2024,ordinalDay:60})=date('2024-02-29')", True),

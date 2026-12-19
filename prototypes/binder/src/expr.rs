@@ -1,7 +1,7 @@
 use super::{Binder, Scope, invalid};
 use pavodb_contracts::{Expr, Result, Schema, Value};
 #[cfg(feature = "temporal")]
-use pavodb_contracts::{TEMPORAL_TAG, TemporalKind};
+use pavodb_contracts::{TEMPORAL_TAG, TemporalClock, TemporalKind};
 
 /// Dynamic values are checked by the executor or the graph mutation boundary.
 /// Null represents a known null, not a missing parameter or identifier.
@@ -335,6 +335,15 @@ impl Binder<'_> {
         }
         use Kind::*;
         #[cfg(feature = "temporal")]
+        if let Some((kind, _)) = TemporalClock::function(name, args.len()) {
+            match args {
+                [] => {}
+                [zone] => self.infer(scope, zone, false)?.expect(&String, name)?,
+                _ => return Err(invalid("clock expects at most one time zone")),
+            }
+            return Ok(Temporal(kind));
+        }
+        #[cfg(feature = "temporal")]
         if matches!(
             name,
             "duration.between" | "duration.inmonths" | "duration.indays" | "duration.inseconds"
@@ -379,6 +388,8 @@ impl Binder<'_> {
         }
         let signature: Option<(&[Kind], Kind)> = match name {
             "rand" => Some((&[], Double)),
+            #[cfg(feature = "temporal")]
+            "timestamp" => Some((&[], Int)),
             #[cfg(feature = "temporal")]
             "datetime.fromepoch" => Some((&[Int, Int], Temporal(TemporalKind::DateTime))),
             #[cfg(feature = "temporal")]

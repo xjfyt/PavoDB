@@ -1,5 +1,5 @@
 //! Optional temporal values. Keep civil time, offset and the zone identifier
-//! separate. Nothing here consults the machine clock or the system timezone.
+//! separate. Clock functions use the statement's samples and bundled zones.
 mod difference;
 mod duration;
 mod fields;
@@ -13,7 +13,9 @@ use duration::Duration;
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, ISOWeekDate, Time, Weekday, date, time};
 use jiff::tz::{Offset, TimeZone, TimeZoneDatabase};
-use pavodb_contracts::{Budget, Error, Result, TEMPORAL_TAG, TemporalKind, Value, json};
+use pavodb_contracts::{
+    Budget, Error, Result, TEMPORAL_TAG, TemporalClock, TemporalKind, Value, json,
+};
 use std::cmp::Ordering;
 use std::sync::LazyLock;
 
@@ -225,10 +227,71 @@ pub(super) fn construct(kind: TemporalKind, arg: &Value, budget: &Budget) -> Res
     let value = match arg {
         Value::String(s) => iso::parse(kind, s)?,
         _ if tag(arg).is_some() => Moment::decode(arg)?.select(kind)?,
+        Value::Object(map)
+            if map.len() == 1
+                && let Some((name, zone)) = map.iter().next()
+                && name.eq_ignore_ascii_case("timezone") =>
+        {
+            return clock(kind, TemporalClock::Statement, Some(zone), budget);
+        }
         Value::Object(_) => fields::construct(kind, arg)?,
         _ => return Err(invalid()),
     };
     value.encode(budget)
+}
+
+pub(super) fn clock(
+    kind: TemporalKind,
+    source: TemporalClock,
+    zone: Option<&Value>,
+    budget: &Budget,
+) -> Result<Value> {
+    use fields::Zone;
+    let instant = checked(Timestamp::try_from(budget.time(source)))?;
+    let (offset, zone) = match zone {
+        None => (Offset::UTC, None),
+        Some(zone) => match Zone::parse(zone.as_str().ok_or_else(invalid)?)? {
+            Zone::Fixed(offset) => (offset, None),
+            Zone::Region(zone) => (zone.to_offset(instant), Some(zone)),
+        },
+    };
+    Moment::resolve(
+        TemporalKind::DateTime,
+        offset.to_datetime(instant),
+        Some(offset),
+        zone,
+    )?
+    .select(kind)?
+    .encode(budget)
+}
+
+pub(super) fn timestamp(budget: &Budget) -> Result<Value> {
+    let instant = checked(Timestamp::try_from(budget.time(TemporalClock::Statement)))?;
+    Ok(json!(instant.as_nanosecond().div_euclid(1_000_000)))
+}
+
+#[test]
+fn a_fixed_transaction_sample_disambiguates_both_sides_of_a_fold() -> Result<()> {
+    // Multiples of 100 ns remain representable even with Windows SystemTime.
+    for (seconds, offset) in [(1_730_611_800, "-04:00"), (1_730_615_400, "-05:00")] {
+        let instant = std::time::UNIX_EPOCH + std::time::Duration::new(seconds, 123_456_700);
+        let budget = Budget::default().for_statement(Some(instant));
+        let value = clock(
+            TemporalKind::DateTime,
+            TemporalClock::Transaction,
+            Some(&json!("America/New_York")),
+            &budget,
+        )?;
+        assert_eq!(
+            value["iso"],
+            format!("2024-11-03T01:30:00.1234567{offset}[America/New_York]")
+        );
+        assert_eq!(
+            Moment::decode(&value)?.timestamp()?.as_second(),
+            seconds as i64
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn epoch(args: &[Value], budget: &Budget) -> Result<Value> {

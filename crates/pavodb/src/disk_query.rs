@@ -21,6 +21,8 @@ impl DiskQuery {
 
     fn bind(&self, query: &str, params: &Params, budget: &Budget) -> Result<Statement> {
         budget.check()?;
+        #[cfg(feature = "temporal")]
+        let budget = &budget.for_statement(None);
         let parsed = pavodb_language::parse_compound(query)?;
         if parsed.is_write() {
             return Err(Error::new("transaction", "read-only disk query"));

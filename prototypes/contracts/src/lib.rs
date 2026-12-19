@@ -1,9 +1,13 @@
 //! Shared values, syntax, resource budgets and graph invariants for the M1 prototype.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "temporal")]
+mod clock;
 mod graph;
 mod properties;
 mod syntax;
+#[cfg(feature = "temporal")]
+pub use clock::TemporalClock;
 pub use graph::{Graph, Records};
 pub use serde_json::{Value, json};
 use std::sync::{
@@ -52,7 +56,7 @@ struct Limits {
 
 /// One query's shared counters. Clones are cancellation handles, not fresh quotas.
 #[derive(Clone, Debug)]
-pub struct Budget(Arc<Limits>);
+pub struct Budget(Arc<Limits>, #[cfg(feature = "temporal")] clock::Times);
 impl Default for Budget {
     fn default() -> Self {
         Self::new(2_000_000, 128 * 1024 * 1024)
@@ -60,11 +64,15 @@ impl Default for Budget {
 }
 impl Budget {
     pub fn new(steps: usize, bytes: usize) -> Self {
-        Self(Arc::new(Limits {
-            steps: steps.into(),
-            bytes: bytes.into(),
-            cancelled: false.into(),
-        }))
+        Self(
+            Arc::new(Limits {
+                steps: steps.into(),
+                bytes: bytes.into(),
+                cancelled: false.into(),
+            }),
+            #[cfg(feature = "temporal")]
+            clock::Times::start(None),
+        )
     }
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release)
