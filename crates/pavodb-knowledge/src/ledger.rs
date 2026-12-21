@@ -232,8 +232,17 @@ impl Knowledge {
         self.commits.push(commit);
         self.state = state;
     }
+    /// Last acknowledged in-memory position only. To authorize a replica or
+    /// read after a write error, use checked_head instead.
     pub fn head(&self) -> &Checkpoint {
         self.commits.last().map_or(&self.initial, |c| &c.checkpoint)
+    }
+    /// Verify that the storage owner can still pin a committed snapshot.
+    /// A failed synchronous commit may already have persisted a revocation.
+    /// In that case the store is sealed until a full reopen and journal replay.
+    pub fn checked_head(&self) -> Result<&Checkpoint> {
+        self.db.session().begin(true)?;
+        Ok(self.head())
     }
     pub fn origin_cursor(&self) -> &Checkpoint {
         &self.initial
@@ -260,12 +269,13 @@ impl Knowledge {
         if !(1..=4096).contains(&limit) {
             return Err(invalid("change page must be 1..4096"));
         }
+        self.checked_head()?;
         let pos = self.verify(after)?;
         Ok(&self.commits[pos..self.commits.len().min(pos.saturating_add(limit))])
     }
     pub fn replay(&mut self, change: &Commit, budget: &Budget) -> Result<Receipt> {
         budget.check()?;
-        if change.checkpoint.seq <= self.head().seq {
+        if change.checkpoint.seq <= self.checked_head()?.seq {
             let pos = self.verify(&change.checkpoint)?;
             if pos == 0 || body(&self.commits[pos - 1].batch)? != body(&change.batch)? {
                 return Err(invalid("conflicting duplicate event"));
@@ -286,6 +296,7 @@ impl Knowledge {
         Ok(receipt)
     }
     pub fn append(&mut self, batch: Batch, budget: &Budget) -> Result<Receipt> {
+        self.checked_head()?;
         if batch.id.starts_with(import::PREFIX) && !self.positions.contains_key(&batch.id) {
             return Err(invalid("reserved import event ID"));
         }
@@ -377,6 +388,7 @@ impl Knowledge {
     }
     /// Resolve the aliases that were effective at the given observation time.
     pub fn resolve(&self, key: &SourceKey, known_at: i64) -> Option<&Identity> {
+        self.checked_head().ok()?;
         let mut seen = BTreeSet::new();
         for c in self
             .commits
@@ -416,6 +428,7 @@ impl Knowledge {
             })
     }
     pub(crate) fn check_view(&self, view: &View, budget: &Budget) -> Result<()> {
+        self.checked_head()?;
         name(&view.principal)?;
         budget.tick(self.state.history.len())
     }

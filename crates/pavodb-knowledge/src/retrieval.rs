@@ -313,7 +313,7 @@ impl Knowledge {
     /// Verify a separately obtained authoritative high-water mark before
     /// serving a replica. Missing or divergent commits require synchronization.
     pub fn require_head(&self, required: &Checkpoint) -> Result<()> {
-        if self.head() != required {
+        if self.checked_head()? != required {
             return Err(stale());
         }
         Ok(())
@@ -322,7 +322,7 @@ impl Knowledge {
     /// commits separately. A retry after a crash starts after that head.
     pub fn catch_up(&mut self, source: &Knowledge, limit: usize, b: &Budget) -> Result<usize> {
         b.check()?;
-        let page = source.changes(self.head(), limit)?;
+        let page = source.changes(self.checked_head()?, limit)?;
         for event in page {
             self.replay(event, b)?;
         }
@@ -335,7 +335,7 @@ impl KnowledgeIndex {
         &self.coverage
     }
     fn check(&self, owner: &Knowledge, view: &View, rules: &RuleSet) -> Result<()> {
-        if owner.head() != &self.coverage.checkpoint
+        if owner.checked_head()? != &self.coverage.checkpoint
             || view != &self.coverage.view
             || rules != &self.coverage.rules
         {

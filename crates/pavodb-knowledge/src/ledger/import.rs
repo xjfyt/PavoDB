@@ -36,6 +36,7 @@ impl Knowledge {
         self.position(&namespace(source)?, None)
     }
     fn position(&self, prefix: &str, budget: Option<&Budget>) -> Result<u64> {
+        self.checked_head()?;
         // BTreeMap order is numeric for the fixed-width, zero-padded sequence.
         // Refuse an ambiguous history even when an older writer created it.
         let mut seq = 0;

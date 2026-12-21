@@ -64,14 +64,14 @@ impl RefreshIndex {
         scope.rules.check()?;
         Ok(Self {
             scope,
-            observed: source.head().clone(),
+            observed: source.checked_head()?.clone(),
             building: None,
             published: None,
         })
     }
 
     fn observe(&mut self, source: &Knowledge) -> Result<()> {
-        if self.observed != *source.head() {
+        if self.observed != *source.checked_head()? {
             // Never move backward or accept a longer, divergent stream.
             source.changes(&self.observed, 1)?;
             self.observed = source.head().clone();
@@ -88,6 +88,9 @@ impl RefreshIndex {
         source: Option<&Knowledge>,
         replica: Option<&Knowledge>,
     ) -> Result<RefreshStatus> {
+        if let Some(r) = replica {
+            r.checked_head()?;
+        }
         let phase = if let Some(source) = source {
             self.observe(source)?;
             if let Some(replica) = replica {

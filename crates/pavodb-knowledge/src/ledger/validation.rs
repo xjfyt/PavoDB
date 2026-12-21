@@ -40,6 +40,7 @@ impl State {
 impl Knowledge {
     /// Full policy and raw validation results are trusted-writer capabilities.
     pub fn validation_policy(&self) -> Option<&ValidationPolicy> {
+        self.checked_head().ok()?;
         self.commits
             .get(self.state.policy?)?
             .batch
@@ -47,11 +48,13 @@ impl Knowledge {
             .as_ref()
     }
     pub fn last_validation(&self) -> Option<&ValidationReport> {
+        self.checked_head().ok()?;
         Some(self.state.checked.as_ref()?.report())
     }
     /// Advisory preview at one head. append always validates again.
     pub fn preview(&self, batch: &Batch, budget: &Budget) -> Result<Preview> {
         budget.check()?;
+        self.checked_head()?;
         if batch.id.starts_with(import::PREFIX) && !self.positions.contains_key(&batch.id) {
             return Err(invalid("reserved import event ID"));
         }

@@ -38,3 +38,22 @@ assert_eq!(db.import_position("crm")?, 1);
 事件名为 `pavodb/import/v1/{来源字节数}:{来源}/{20 位十进制序号}/{原事件名}`，含前缀最多 4096 字节。普通追加及预览保留这一前缀，已有事件仍能读取与复制。证据中保留完整事件名，来源不得放秘密或个人信息。按来源查询 `Knowledge::import_position` 时核对序号连续性和提交次序。该值与全局复制用 `head()` 分开。旧版回退前恢复完整副本，禁止用旧写者伪造保留事件。
 
 `Knowledge::open_existing_with_options` 可对已有账本指定 v2 逻辑容量策略。运行 `cargo test --locked -p pavodb-knowledge --test import` 验证预览、更正、撤权、历史证据、别名区分、复制、逐批容量失败与子进程退出。普通图导入器拒绝对具有两张账本表的库写入。
+
+## 四、真实空间不足演练
+
+[Linux 演练程序](../../crates/pavodb-knowledge/examples/import_space.rs)只接受大小 24 MiB、名称为 `pavo-import-enospc` 的空 tmpfs。下例在允许私有挂载命名空间的专用测试机执行。构建使用普通账号，切换至该账号后运行程序。子进程退出即销毁临时挂载，不使用物理分区。
+
+```bash
+set -eu
+cargo build --locked -p pavodb-knowledge --example import_space
+exe=$(realpath target/debug/examples/import_space)
+dir=$(mktemp -d /var/tmp/pavo-space.XXXXXXXX)
+trap 'rmdir "$dir"' EXIT
+sudo unshare --mount --propagation private sh -ec '
+  mount -t tmpfs -o "size=24m,nodev,nosuid,noexec,mode=0700,uid=$1" pavo-import-enospc "$2"
+  cd "$2"
+  exec runuser -u "$3" -- "$4"
+' drill "$(id -u)" "$dir" "$(id -un)" "$exe"
+```
+
+Ubuntu 26.04.1 上用 Rust 1.98.1 调试构建复验，普通图和知识各三次写入均收到系统 `ENOSPC`，每次腾出空间、关闭、重开，核对原位置与记录，重发并再次重开验证去重。包含可见文档撤权时的提交失败，旧实例拒绝提供可见证据、检索命中、刷新状态和最新游标。该结果限于内存文件系统上的空间耗尽，不覆盖物理设备断电。一般生产写入出现结果不明时须以重开后的状态为准，两种提交结果都需要准备处理。
