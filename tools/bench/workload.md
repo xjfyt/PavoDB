@@ -2,7 +2,7 @@
 
 > **对应代码** — [驱动](workload.py) · [报告复核](workload_report.py) · [进程计数](workload_process.py) · [生成规则](workload_graph.rs) · [进程内测量](../../crates/pavodb/examples/workload.rs) · [旧版夹具](../../prototypes/storage/examples/workload_seed.rs)
 > **维护提示** — 修改生成规则、测量分母、查询形状或计费时同步更新版本、语义核对和命令
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 ## 一、在本机复验
 
@@ -125,3 +125,14 @@ python3 tools/bench/point_batch.py --workspace graph-big --scale large --distrib
 本对照独立于 `concurrent` 和 `point`。按单行、每 64 行一批、每 64 行一批、单行顺序，每轮对相同 1,024 个主键递增整数，分别同步提交 1,024、16、16、1 次。另一个线程查询旧快照。轮次计时为写入循环的墙钟耗时，不含复制、打开审计、读者汇合和事后复核。不同提交次数意味着不同的原子边界。必须逐笔确认时不能直接换算成批量吞吐。
 
 最后验证第 4,096 项非法时无部分更新，随后提交合法的 4,096 行。核对旧版与当前值，关闭重开复核每个目标、元数据和全量索引。进程 I/O 与峰值内存包含副本和审计。失败时保留非零退出及当前阶段的可用记录，不将其计入成功轮次。
+
+## 八、单进程磁盘会话
+
+[会话驱动](disk_session.py)校验现有夹具及其生成标记，建立私有临时副本。命令示例使用上文 `--stage prepare --scale large --distribution long-tail` 产生的目录，要求能同时容纳源和工作副本。
+
+```bash
+python3 -m unittest discover -s tools/bench -p test_disk_session.py
+python3 tools/bench/disk_session.py --workspace large-long-tail --scale large --distribution long-tail --report session-large.json
+```
+
+自动安装 128 MiB 单进程限制，在同一个 `pavo --disk-session --write` 子进程内执行 1,000 次主键点查、100 次两跳、100 次双行原子更新，逐批对照固定版本与最新版本。每次两跳核对 4 批共 100 行的路径顺序和重复边。另校验批间取消、超限后的合法读取、释放固定版本和首尾两次审计信息。报告有 1,407 项操作，批次确认帧不另计。错误前核实的操作计入 `verified`，失败和未检部分保留在 `remaining`。输入帧由脚本预生成，只测全程及打开耗时，不代表实时客户端往返延迟。硬限制口径见[平台说明](LIMITS.md)。
