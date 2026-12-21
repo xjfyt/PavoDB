@@ -66,3 +66,14 @@ let hits = cache.search(&source, &scope, &request, &Budget::default())?;
 3. 观察到新提交时即淘汰旧缓存和半成品。投影、推理、社区和检索共用同一检查点。重建前的查询返回 `stale`，逆序、异流、分叉或副本游标不属于主库前缀返回 `gap`。撤权对历史时点同样有效。查询要求完全匹配的身份、有效时间、获知时间、规则和模型标识。即便向量同维也不复用其他模型的缓存。模型标识由应用按流和实际嵌入模型版本提供，账本没有模型字段，不能自动核实向量的生成方式。改换模型时应先完成整批向量迁移，再为新标识创建缓存。
 
 运行 `cargo test --locked -p pavodb-knowledge --test refresh_index` 复查[状态和拒绝路径](../../crates/pavodb-knowledge/tests/refresh_index.rs)。
+
+## 六、供应商访问调整与恢复测量
+
+[工作进程](../../crates/pavodb-knowledge/examples/refresh_index.rs)为 128 家合成供应商各建一份证明、全文和 16 维向量，每 8 份中有 1 份对访客隐藏。固定获知时间和有效时间为首批录入时刻。对同一证明交替撤权和授权 25 次，最后一次撤权。每轮核对旧请求被拒、文本、推理和社区的可见性，并把 8 次近邻查询与同一身份的当前账本精确扫描对照。要求结果去重、匹配来源与修订、交集余弦分数一致且没有越权来源。Recall@10 分母为 2,000。
+
+```bash
+cargo build --locked --release -p pavodb-knowledge --example refresh_index
+python tools/bench/refresh_index.py --worker target/release/examples/refresh_index --report refresh.json
+```
+
+Windows 加上 `.exe` 后缀。报告使用新路径。无 Git 元数据的源码包须另传 `--revision` 和完整提交号。[统计驱动](../../tools/bench/refresh_index.py)要求 Windows 或 Linux 的进程 I/O 计数。落后窗口从权威提交返回到副本追平及缓存发布，包含一次旧查询拒绝，取 25 次中第 24 小值作为 p95。恢复用时从重开源和首批备份开始，含每页 4 次提交的追平、重建和最终撤权验证。三份账本的关闭后文件长度、进程写入量分别记录。进程写入量包括标准输出等开销，不能等同于物理设备写入或仅归因于索引。缓存仅驻内存。此次合成样本不代表其他数据分布或并发更新。
