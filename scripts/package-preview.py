@@ -11,7 +11,6 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ["pavodb", "pavodb-knowledge", "pavodb-server", "pavodb-ffi", "pavodb-runner"]
@@ -48,9 +47,8 @@ def notices():
             vcs = json.loads((root / ".cargo_vcs_info.json").read_text())["git"]["sha1"]
             if vcs != "7b54ff749c51baa729f7a733a2f02917823ff4a9":
                 raise ValueError("review Oxigraph license for this revision")
-            with urlopen("https://raw.githubusercontent.com/oxigraph/oxigraph/" + vcs +
-                         "/LICENSE-MIT", timeout=30) as response:
-                content = response.read()
+            # https://github.com/oxigraph/oxigraph/blob/7b54ff749c51baa729f7a733a2f02917823ff4a9/LICENSE-MIT
+            content = (ROOT / "scripts/Oxigraph-LICENSE-MIT.txt").read_bytes().replace(b"\r\n", b"\n")
             if sha(content) != "1f4f6736adc52ebfda18bb84947e0ef492bd86a408c0e83872efb75ed5e02838":
                 raise ValueError("license digest mismatch")
             docs["LICENSE-MIT"] = content
@@ -73,6 +71,8 @@ def package(directory, out, revision):
     programs = [name + (".exe" if WINDOWS else "") for name in
                 ("pavo", "pavo-runner", "pavo-knowledge", "pavodb-server")]
     programs.append("pavodb_ffi.dll" if WINDOWS else "libpavodb_ffi.so")
+    if WINDOWS:
+        programs.append("pavodb_ffi.dll.lib")
     files = {"bin/" + name: (directory / name).read_bytes() for name in programs}
     if command((directory / programs[0]).resolve(), "--version") != "pavo " + VERSION:
         raise ValueError("wrong CLI version")
@@ -116,6 +116,16 @@ Python 客户端见 clients/python，TypeScript 客户端需要 Node.js 24 或�
                     item.uname = item.gname = ""
                     with (base / name).open("rb") as reader:
                         tar.addfile(item, reader)
+    # Verify the exact compressed payload rather than just the build directory.
+    expected = {stem + "/" + name: sha(data) for name, data in files.items()}
+    if WINDOWS:
+        with zipfile.ZipFile(archive) as z:
+            actual = [(i.filename, sha(z.read(i))) for i in z.infolist()]
+    else:
+        with tarfile.open(archive) as tar:
+            actual = [(i.name, sha(tar.extractfile(i).read())) for i in tar if i.isfile()]
+    if len(actual) != len(expected) or dict(actual) != expected:
+        raise ValueError("archive did not round-trip")
     print(sha(archive.read_bytes()), archive.name)
 
 
