@@ -61,6 +61,7 @@ enum Test {
     Bound(Term),
     Pair(Pair, String),
     Closed(BTreeSet<String>),
+    Reference(Vec<String>),
 }
 #[derive(Debug, Clone)]
 struct Constraint {
@@ -81,6 +82,7 @@ struct Shape {
 #[derive(Debug, Clone)]
 pub struct Shapes {
     items: BTreeMap<String, Shape>,
+    nested: bool,
 }
 
 impl Constraint {
@@ -131,11 +133,17 @@ impl Constraint {
 impl Shape {
     fn inspect(
         &self,
+        shapes: &Shapes,
         focus: &str,
         data: &Graph<'_>,
         results: &mut Vec<Violation>,
         b: &Budget,
     ) -> Result<()> {
+        b.tick(1)?;
+        if self.disabled {
+            return Ok(());
+        }
+        b.charge(96)?;
         let mut values = BTreeSet::new();
         if let Some(p) = &self.property {
             for item in data.values(focus, &p.predicate, p.inverse) {
@@ -193,6 +201,31 @@ impl Shape {
             }
             let mut issue = |value: Option<&str>| emit(value, None);
             match &c.test {
+                Test::Reference(children) => {
+                    for &value in &values {
+                        b.tick(1)?;
+                        let mut passing = 0;
+                        // Check all branches: a failure (including a budget
+                        // error) must never count as an ordinary violation.
+                        for id in children {
+                            let mut inner = Vec::new();
+                            shapes.items[id].inspect(shapes, value, data, &mut inner, b)?;
+                            if inner.is_empty() {
+                                passing += 1;
+                            }
+                        }
+                        let valid = match c.field.as_str() {
+                            "node" | "and" => passing == children.len(),
+                            "not" => passing == 0,
+                            "or" => passing != 0,
+                            "xone" => passing == 1,
+                            _ => return Err(invalid("unknown SHACL shape constraint")),
+                        };
+                        if !valid {
+                            issue(Some(value))?;
+                        }
+                    }
+                }
                 Test::Pair(kind, predicate) => {
                     let other = data
                         .out
@@ -243,6 +276,14 @@ impl Shape {
                 }
             }
         }
+        // sh:property contributes the child's own reports for each
+        // path to a focus, unlike the conformance tests above.
+        for id in &self.links {
+            b.tick(1)?;
+            for &value in &values {
+                shapes.items[id].inspect(shapes, value, data, results, b)?;
+            }
+        }
         Ok(())
     }
 }
@@ -262,19 +303,12 @@ impl Shapes {
         budget: &Budget,
     ) -> Result<ValidationReport> {
         let mut results = vec![];
-        let mut todo = BTreeSet::new();
         for shape in self.items.values().filter(|s| !s.disabled) {
             for focus in g.targets(&shape.targets, budget)? {
                 if only.is_some_and(|subset| !subset.contains(focus)) {
                     continue;
                 }
-                for id in std::iter::once(&shape.id).chain(&shape.links) {
-                    budget.tick(1)?;
-                    budget.charge(96)?;
-                    if !self.items[id].disabled && todo.insert((id, focus)) {
-                        self.items[id].inspect(focus, g, &mut results, budget)?;
-                    }
-                }
+                shape.inspect(self, focus, g, &mut results, budget)?;
             }
         }
         results.sort_unstable();

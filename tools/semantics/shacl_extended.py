@@ -15,6 +15,10 @@ from support import arguments, call, rdf, save
 # Digest sorted IDs only, independently of candidate and Jena observations.
 ID_SHA256 = "0890ebb71f3433c010719b8d201dc9826dfe7be84d43423b744c48f4f0a81d10"
 REQUIRED = {
+    "node/and-001", "node/and-002", "node/node-001", "node/not-001", "node/not-002",
+    "node/or-001", "node/xone-001", "node/xone-duplicate",
+    "property/and-001", "property/datatype-003", "property/node-001", "property/node-002",
+    "property/not-001", "property/or-001", "property/property-001", "validation-reports/shared",
     "path/path-unused-001",
     "node/closed-001", "node/closed-002", "node/disjoint-001", "node/equals-001",
     "property/disjoint-001", "property/equals-001", "property/datatype-ill-formed",

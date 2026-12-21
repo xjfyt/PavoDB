@@ -42,7 +42,8 @@ impl ValidatedGraph {
         let mut full = false;
         for f in self.facts.symmetric_difference(&next) {
             budget.tick(1)?;
-            if matches!(f.predicate.as_str(), TYPE | SUB_CLASS) {
+            // A change to a distant value can invalidate an upstream focus.
+            if self.shapes.nested || matches!(f.predicate.as_str(), TYPE | SUB_CLASS) {
                 full = true;
                 break;
             }

@@ -57,22 +57,28 @@ impl<'a> Graph<'a> {
         self.optional(id, p)?
             .ok_or_else(|| invalid(format!("missing {p} on {id}")))
     }
-    pub(super) fn list(&self, mut id: &'a str, b: &Budget) -> Result<BTreeSet<String>> {
+    pub(super) fn list(&self, id: &'a str, b: &Budget) -> Result<BTreeSet<String>> {
+        let values = self.ordered_list(id, b)?;
+        if values.iter().any(|v| v.starts_with("_:")) {
+            return Err(invalid("cross-graph blank node in value list"));
+        }
+        Ok(values.into_iter().collect())
+    }
+    // Shape references are local to the shapes graph, and list occurrences
+    // (including duplicate references in sh:xone) must be preserved.
+    pub(super) fn ordered_list(&self, mut id: &'a str, b: &Budget) -> Result<Vec<String>> {
         const FIRST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>";
         const REST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
         let mut seen = BTreeSet::new();
-        let mut values = BTreeSet::new();
+        let mut values = Vec::new();
         while id != "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>" {
             b.tick(1)?;
             if !seen.insert(id) {
                 return Err(invalid("cyclic SHACL list"));
             }
             let value = self.one(id, FIRST)?;
-            if value.starts_with("_:") {
-                return Err(invalid("cross-graph blank node in value list"));
-            }
-            b.charge(160 + value.len())?;
-            values.insert(value.into());
+            b.charge(192 + value.len())?;
+            values.push(value.into());
             id = self.one(id, REST)?;
         }
         b.tick(1)?;

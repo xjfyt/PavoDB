@@ -2,7 +2,7 @@
 
 > **对应代码** — [形状编译](../../crates/pavodb-knowledge/src/validation/compile.rs) · [校验](../../crates/pavodb-knowledge/src/validation.rs) · [测试](../../crates/pavodb-knowledge/tests/validation.rs)
 > **维护提示** — 扩展目标、路径、约束与结果字段时同步核对标准用例和独立实现
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 ## 一、离线检查
 
@@ -23,13 +23,16 @@
 - 属性形状的 [`sh:lessThan` 和 `sh:lessThanOrEquals`](https://www.w3.org/TR/shacl/#LessThanConstraintComponent) 对两个属性值集逐对比较。每个违反条件或无法比较的组合都单独报告左值，同一左值可出现多次。任一侧为空时没有待比较的组合。比较工作、词项解析与结果分配都消耗预算。
 - [比较运算](https://www.w3.org/TR/sparql11-query/#OperatorMapping)支持 integer、decimal 和 byte 之间的精确十进制数值、字符串之间的 Unicode 码点序、布尔值之间的假小于真。不同值域、这几类的错误词法、IRI、空白节点和带语言标签的字面量均不可比。未支持的数据类型参与比较时整次校验报错，包括 dateTime 和浮点类型。
 - [封闭节点形状](https://www.w3.org/TR/shacl/#ClosedConstraintComponent)用 `sh:closed true` 限制焦点的出边。允许的谓词来自 `sh:property` 声明的直接路径和可选的 `sh:ignoredProperties` IRI 列表。逆向路径不能放行同名正向谓词。每条额外出边报告实际谓词及客体。独立的忽略列表和属性形状上的 `sh:closed` 均明确拒绝。运行 `cargo test --locked -p pavodb-knowledge --test validation_properties` 复查增量、报告与提交拦截。
+- [逻辑约束](https://www.w3.org/TR/shacl/#core-components-logical)逐值检查 `sh:and`、`sh:or`、`sh:xone` 和 `sh:not`。列表可包含同一形状图内的空白节点。`sh:xone` 按列表中的出现次数计数，须恰好有一项通过。空列表的 `and` 通过，`or` 与 `xone` 不通过。任何分支的执行错误、取消或资源耗尽都会中止整次检查。
+- [`sh:node`](https://www.w3.org/TR/shacl/#NodeConstraintComponent) 只引用节点形状。引用检查以当前值为焦点，忽略子形状的目标选择器。`sh:node` 与逻辑约束均只报告外层组件、路径、值和严重度。相比之下，`sh:property` 可逐层进入属性值，保留子形状自己的结果。多条路径到达同一子形状和同一值时，每条路径各报告一次。子形状如有独立目标，还会另作直接验证。
+- 形状引用必须指向图中有明确声明、目标或约束的形状。停用形状在引用检查中视作通过。编译拒绝缺失引用、错误的节点或属性形状类型、循环引用和超过 16 个形状的嵌套链，根形状计入上限。运行 `cargo test --locked -p pavodb-knowledge --test validation_nested` 复查组合语义、报告重数与失败路径。
 - 不接受跨图空白节点目标、命名图直接混检、复合路径、任意 SPARQL 约束、脚本或未支持的 SHACL 谓词。标注消息不参与判定。该子集不覆盖完整 SHACL Core。运行 `cargo test --locked -p pavodb-knowledge --test validation` 复验。
 
 形状图中孤立的路径表达式空白节点不会自行成为形状。形状经 `sh:path` 引用路径时才检查该路径的结构，仍只支持直接谓词和单谓词逆向路径。路径构造和显式形状类型、目标或约束混用时也会校验，不能借此隐藏错误。运行 `cargo test --locked -p pavodb-knowledge --lib validation::compile` 复查未使用的畸形路径及已引用路径的拒绝行为。
 
 ## 三、增量复核
 
-用 `Shapes::baseline` 建立不可变校验快照。`ValidatedGraph::refresh` 接收下一份完整集合，检查新旧对称差涉及的主体和客体，覆盖直接路径、逆向路径以及基于谓词的动态目标。未受影响的违规项原样保留并重新排序。类型或子类关系变化时全检。切换形状或视图规则时重新建立基线。增量只缩小逐目标约束检查，建立数据索引和识别目标仍会读入整图。预算失败或取消不会修改之前的结果。
+用 `Shapes::baseline` 建立不可变校验快照。`ValidatedGraph::refresh` 接收下一份完整集合，检查新旧对称差涉及的主体和客体，覆盖直接路径、逆向路径以及基于谓词的动态目标。未受影响的违规项原样保留并重新排序。类型或子类关系变化时全检。形状图中含有逻辑约束、`sh:node` 或属性形状再引用 `sh:property` 时，数据变化后也全检，以覆盖远端值改变及上游焦点消失。切换形状或视图规则时重新建立基线。增量只缩小逐目标约束检查，建立数据索引和识别目标仍会读入整图。预算失败或取消不会修改之前的结果。
 
 语言唯一性以 W3C 的 `uniqueLang-002` 为准，只有词法形式为 true 的布尔词项激活检查。对照回归按各次插入、删除逆向边和修改类型后的全图结果逐项比较。
 

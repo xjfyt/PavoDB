@@ -294,6 +294,14 @@ fn enforce(shape: &str, initial: &str, invalid: &str, fixed: &str) -> Result<()>
 #[test]
 fn invalid_commit_never_publishes_data_grants_or_reports() -> Result<()> {
     enforce(
+        ":s sh:targetNode :a ; sh:path :contact ;
+         sh:node [ sh:xone ( [ sh:property [ sh:path :email ; sh:minCount 1 ] ]
+                            [ sh:property [ sh:path :phone ; sh:minCount 1 ] ] ) ] .",
+        ":a :contact :b . :b :email :e .",
+        ":a :contact :b . :b :email :e ; :phone :p .",
+        ":a :contact :b . :b :phone :p .",
+    )?;
+    enforce(
         POLICY,
         r#":a :n "0"^^xsd:byte ; :copy "0"^^xsd:byte ."#,
         r#":a :n "128"^^xsd:byte ; :copy "0"^^xsd:byte ; :blocked "128"^^xsd:byte ; :bad :x ."#,

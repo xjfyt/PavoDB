@@ -88,6 +88,11 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     | "targetObjectsOf"
                     | "targetClass"
                     | "property"
+                    | "node"
+                    | "not"
+                    | "and"
+                    | "or"
+                    | "xone"
                     | "class"
                     | "hasValue"
                     | "equals"
@@ -128,6 +133,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     links.push(v.to_owned());
                     continue;
                 }
+                "node" | "not" => Test::Reference(vec![v.to_owned()]),
+                "and" | "or" | "xone" => Test::Reference(g.ordered_list(v, b)?),
                 "closed" => {
                     closed = Some(types::boolean(v)?);
                     continue;
@@ -222,7 +229,6 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
     }
     if (typed_node && property.is_some())
         || (typed_property && property.is_none())
-        || (property.is_some() && !links.is_empty())
         || (property.is_none()
             && constraints.iter().any(|c| {
                 matches!(
@@ -270,6 +276,54 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
     })
 }
 
+// Bound both compiler and evaluator stack depth. Cache the longest suffix,
+// not just a visited flag: a shared suffix can also be reached by a longer path.
+const MAX_DEPTH: usize = 16;
+
+fn check_depth<'a>(
+    shape: &'a Shape,
+    items: &'a BTreeMap<String, Shape>,
+    heights: &mut BTreeMap<&'a str, Option<usize>>,
+    depth: usize,
+    budget: &Budget,
+) -> Result<usize> {
+    budget.tick(1)?;
+    if depth >= MAX_DEPTH {
+        return Err(invalid("SHACL shape nesting exceeds 16 shapes"));
+    }
+    if let Some(height) = heights.get(shape.id.as_str()) {
+        return height.ok_or_else(|| invalid("cyclic SHACL shape reference"));
+    }
+    budget.charge(80)?;
+    heights.insert(&shape.id, None);
+    let mut height = 1;
+    for link in &shape.links {
+        let child = items
+            .get(link)
+            .filter(|s| s.property.is_some())
+            .ok_or_else(|| invalid("missing or invalid sh:property shape"))?;
+        height = height.max(1 + check_depth(child, items, heights, depth + 1, budget)?);
+    }
+    for c in &shape.constraints {
+        if let Test::Reference(ids) = &c.test {
+            for id in ids {
+                let child = items
+                    .get(id)
+                    .ok_or_else(|| invalid("missing SHACL shape reference"))?;
+                if c.field == "node" && child.property.is_some() {
+                    return Err(invalid("sh:node requires a node shape"));
+                }
+                height = height.max(1 + check_depth(child, items, heights, depth + 1, budget)?);
+            }
+        }
+    }
+    if height > MAX_DEPTH {
+        return Err(invalid("SHACL shape nesting exceeds 16 shapes"));
+    }
+    heights.insert(&shape.id, Some(height));
+    Ok(height)
+}
+
 impl Shapes {
     pub fn compile<'a>(facts: impl IntoIterator<Item = &'a Fact>, budget: &Budget) -> Result<Self> {
         budget.check()?;
@@ -287,19 +341,21 @@ impl Shapes {
         if compiled.is_empty() {
             return Err(invalid("no SHACL shapes found"));
         }
+        let mut heights = BTreeMap::new();
+        let mut nested = false;
         for shape in compiled.values() {
-            for target in &shape.links {
-                budget.tick(1)?;
-                if compiled
-                    .get(target)
-                    .is_none_or(|child| child.property.is_none())
-                {
-                    return Err(invalid("missing or invalid sh:property shape"));
-                }
-            }
+            check_depth(shape, &compiled, &mut heights, 0, budget)?;
+            nested |= (shape.property.is_some() && !shape.links.is_empty())
+                || shape
+                    .constraints
+                    .iter()
+                    .any(|c| matches!(c.test, Test::Reference(_)));
         }
         budget.check()?;
-        Ok(Self { items: compiled })
+        Ok(Self {
+            items: compiled,
+            nested,
+        })
     }
 }
 
