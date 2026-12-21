@@ -2,7 +2,7 @@
 
 > **对应代码** — [入口](../../tools/acceptance/run_core.py) · [冻结清单](../../tools/acceptance/core-v1.json) · [来源复核](../../tools/acceptance/registry.py)
 > **维护提示** — 新增验收项或调整固定预期时单独评审版本、来源与分母。报告保留在隔离目录
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 ## 一、固定范围
 
@@ -50,7 +50,9 @@ M01 至 M05 共享每个原版的同一次往返。检查点在运行中依次�
 
 清单独立存储输入与预期的联合 SHA-256，编号和标题不参与内容去重。复用测试另锁定断言文件的摘要，文本仅统一 CRLF 与 LF。执行时复核总清单摘要、编号顺序、固定分母、唯一性和来源。需要扩展或替换时，保留旧版清单、预期与实测报告，单列新的版本、变化缘由及独立复核证据。验收器不按候选输出更新预期。不同操作系统、构建或候选摘要的结果分别记录。全部通过只说明本清单的具体覆盖，其他方言、最低系统版本、真实断电和发布放行仍需各自证据。
 
-## 四、Windows 管道编码复验
+## 四、Windows 进程编码复验
+
+### 1、HTTP 管道编码
 
 中文 Windows 上 Python 3.11.13 的默认管道编码为 `cp936` 时，Rust 输出的本地化 UTF-8 错误曾导致 [HTTP 进程验证](../../crates/pavodb-server/tests/smoke.py)在检查拒绝打开缺失库时解码失败。该脚本显式以 UTF-8 读取服务输出。H23、H24、H25 共用此脚本。修复时仅更新其来源摘要及清单摘要，清单 SHA-256 从 `3a9276f6618e…` 变为 `322140b8426c…`。后续客户端测试文件也更新了来源摘要，见下一节。
 
@@ -60,6 +62,26 @@ M01 至 M05 共享每个原版的同一次往返。检查点在运行中依次�
 python -c "import locale, os, sys; print(locale.getpreferredencoding(False), sys.flags.utf8_mode, os.getenv('PYTHONUTF8'))"
 python crates/pavodb-server/tests/smoke.py target/debug/pavodb-server.exe
 ```
+
+### 2、原版迁移夹具路径
+
+M01 至 M05 的每次连接只打开一个合成文件。在 Windows 上，[原版启动器](../../tools/acceptance/reference_worker.py)将非 ASCII 绝对路径拆成父目录和固定文件名（`source`、`snapshot` 或 `graph`），仅在独立的原版子进程内进入父目录，把同一个文件的相对名交给[冻结驱动](../../tools/conformance/reference.py)。原版进程只尝试一次。ASCII 路径原样发送。候选程序、迁移主进程、其他平台及真实迁移工具的路径约定不变。两个原版在同一观察点均有差异时，记录双方各自的脱敏诊断。
+
+Windows 11 x64、Python 3.11.13、Kuzu 0.11.1、Ladybug 0.21.2 和候选 `53da8d5` 的对照结果如下。各环境单独创建临时目录。每格为每个原版通过的观察点数，两个原版结果相同。
+
+| 临时目录示例 | 直接传绝对路径 | 原版启动器 |
+|---|---:|---:|
+| `abc`、`abc def` | 各 5/5 | 各 5/5 |
+| `中文`、`中文 样本` | 各 0/5 | 各 5/5 |
+| `🦚` | 0/5 | 0/5 |
+
+单独对原版发送 `open` 可复现中文绝对路径打开失败。上述验证覆盖在中文临时目录内读写合成夹具，不能推及原版直接打开任意 Unicode 路径。含 `🦚` 的工作目录仍触发原版字符映射错误。若需单独复验，保留原报告，在新进程中把 `TMPDIR` 指向已有的可写 ASCII 绝对目录，再用新报告名执行下列命令。该设置只供隔离诊断。新结果只证明所选临时目录下的往返。
+
+```bash
+python tools/acceptance/run_core.py --bin-dir target/release --group M --report core-migration.json
+```
+
+迁移组独立复验中，ASCII 与带空格的中文目录各 20/20，含 `🦚` 的目录 15/20，单独指定 ASCII `TMPDIR` 后 20/20。其余 180 项均未选中。上述路径错误发生在 C32 之前，无法解释[首次 Ladybug 验收记录](../08-progress/10-platform-evidence.md)中已通过 C32 的场景。
 
 ## 五、客户端故障专项
 

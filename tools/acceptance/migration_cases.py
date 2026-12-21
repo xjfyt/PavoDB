@@ -66,10 +66,17 @@ def failure_detail(stderr):
         if kind in ("ValueError", "AssertionError") and message in assertions:
             return f"{kind} ({message})"
         if kind == "RuntimeError":
+            if message == ("open/storage: No mapping for the Unicode character exists "
+                           "in the target multi-byte code page."):
+                return "RuntimeError (open/storage, code page mapping)"
             stage = re.match(r"(open|close|execute|fetch)/(storage|protocol|constraint|parse|"
                              r"bind|execute|budget|transaction|unsupported):", message)
             if stage:
                 return f"{kind} ({stage[1]}/{stage[2]})"
+        if kind in ("ValueError", "TimeoutError"):
+            failure = re.fullmatch(r"runner (closed|timed out) at (open|close|execute|fetch)", message)
+            if failure:
+                return f"{kind} (runner {failure[1]} at {failure[2]})"
         if kind in ("PermissionError", "FileNotFoundError", "OSError", "FileExistsError"):
             code = re.match(r"\[(WinError|Errno) ([0-9]{1,5})\]", message)
             if code:
@@ -80,7 +87,9 @@ def failure_detail(stderr):
 
 def roundtrip(runner, name, version, diagnostics):
     require_package(name, version)
-    source = shlex.join([sys.executable, str(ROOT / "tools/conformance/reference.py"), name])
+    worker = ("tools/acceptance/reference_worker.py" if sys.platform == "win32"
+              else "tools/conformance/reference.py")
+    source = shlex.join([sys.executable, str(ROOT / worker), name])
     result = invoke(["tools/migration/roundtrip.py", "--source-runner", source,
                      "--runner", shlex.join([str(runner)])], timeout=240)
     if result.returncode not in (0, 1):
@@ -123,6 +132,8 @@ class RoundTrips:
                 detail = self.diagnostics.get(engine, "no classified diagnostic")
                 problem[engine] = Difference(f"{engine} {point} failed or not reached ({detail})")
         if problem:
+            if all(isinstance(error, Difference) for error in problem.values()):
+                raise Difference(", ".join(str(error) for error in problem.values()))
             for error in problem.values():
                 if not isinstance(error, Blocked):
                     raise error
