@@ -90,7 +90,7 @@ impl Session {
             budget.check()?;
             let mut writer = self.store.begin()?;
             let ids = ingest(&mut writer, nodes, edges, budget)?;
-            writer.commit()?;
+            super::import::user_commit(&self.store, writer)?;
             Ok(ids)
         }
     }
@@ -145,7 +145,13 @@ fn insert_rows<T>(
     }
 }
 
-fn charge(graph: &Graph, label: &str, props: &Params, node: bool, budget: &Budget) -> Result<()> {
+pub(super) fn charge(
+    graph: &Graph,
+    label: &str,
+    props: &Params,
+    node: bool,
+    budget: &Budget,
+) -> Result<()> {
     let schema = graph
         .tables
         .get(label)

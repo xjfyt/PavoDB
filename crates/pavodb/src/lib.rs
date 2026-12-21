@@ -15,7 +15,9 @@ mod index;
 #[cfg(feature = "analytics")]
 pub use index::SearchIndex;
 mod bulk;
+mod import;
 pub use bulk::{BulkEdge, BulkIds, BulkNode};
+pub use import::{ImportMode, ImportRejection, ImportReport, ImportStatus};
 mod disk_query;
 pub use disk_query::{DiskQuery, SnapshotQuery};
 mod explain;
@@ -257,7 +259,7 @@ impl Session {
             .ok_or_else(|| transaction("no active transaction"))?
         {
             Transaction::Read(_) => Ok(()),
-            Transaction::Write(tx) => tx.commit(),
+            Transaction::Write(tx) => import::user_commit(&self.store, tx),
         }
     }
     pub fn rollback(&mut self) -> Result<()> {
@@ -361,7 +363,7 @@ impl Session {
             (None, true) => {
                 let mut tx = self.store.begin()?;
                 let output = write(&mut tx)?;
-                tx.commit()?;
+                import::user_commit(&self.store, tx)?;
                 Ok(output)
             }
         }

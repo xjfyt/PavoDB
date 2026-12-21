@@ -179,6 +179,7 @@ impl Database {
             nodes,
             edges,
         )?);
+        super::import::protect(&source, &candidate)?;
         let mut indexes = Vec::new();
         for (table, field) in self.0.active_property_indexes()? {
             budget.tick(1)?;
