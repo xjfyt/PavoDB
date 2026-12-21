@@ -2,7 +2,7 @@
 
 > **对应代码** — [Rust 入口](src/disk_query.rs) · [节点执行器](../../prototypes/execution/src/scan/stream.rs) · [回归](tests/disk_query.rs) · [命令行](../../docs/11-hosts/00-overview.md)
 > **维护提示** — 扩展磁盘算子时同步差分样本、可接受的语句形状和预算口径
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 ## 一、打开和查询
 
@@ -40,6 +40,32 @@ fn inspect(path: &Path) -> Result<()> {
 单节点优先主键，其次选择已显式维护的[属性等值索引](../../prototypes/storage/INDEX.md)。只接受明确标签和同类型的非空等值条件。模式属性与安全的最左侧 `WHERE` 等式可作为候选。多个可用属性按非空数除以不同值数向上取整，优先选较小者，同值时按字段名选。零值列估计为零。分布不均会影响估计，仍按实际键定位、逐条校验完整过滤条件和重数。范围、混合浮点比较、仅含 `OR` 的过滤及未维护属性等情况按记录扫描。
 
 例如 `MATCH (n:V) WHERE n.title=$title RETURN n.id` 在配置标题索引后首步为 `PropertySeek`。无该索引时为 `NodeScan`。可定位的主键与邻接分别为 `PrimaryKeySeek` 和 `AdjacencySeek`，旧文件需扫描时为 `PrimaryKeyScan` 和 `EdgeScan`。分页上限为零时显示 `Empty`。该选择只在已显式打开的磁盘只读入口生效。
+
+### 2、在点写期间查询固定快照
+
+[按需写者](../../prototypes/storage/TRANSACTIONS.md)独占文件时，使用 `DiskQuery::from_snapshot(&snapshot)` 借用一次 `PointWriter::snapshot()` 得到的已发布视图。返回的 `SnapshotQuery` 不再打开文件、不重新审计索引，也不申请写者名额。它与独立打开的 `DiskQuery` 共用 `explain`、`execute` 和 `execute_batches` 的查询范围、计划选择和资源限制。只能读取该次快照，不能执行写语句。
+
+下面假定已有表 `V(id INT64 PRIMARY KEY, score INT64)` 及两条记录，主键 2、3 的分值分别为 20、30。调用方已按点写条件打开索引有效的 v2 文件。
+
+```rust
+use pavodb::{Budget, DiskQuery, Params, PointWriter, Result, json};
+
+fn compare(writer: &PointWriter) -> Result<()> {
+    let before = writer.snapshot()?;
+    let old = DiskQuery::from_snapshot(&before);
+    writer.set_i64_batch(
+        "V", "score", &[(json!(2), 21), (json!(3), 31)], &Budget::default(),
+    )?;
+    let after = writer.snapshot()?;
+    let new = DiskQuery::from_snapshot(&after);
+    let q = "MATCH (v:V {id:2}) RETURN v.score AS score";
+    assert_eq!(old.execute(q, Params::new(), &Budget::default())?.rows[0][0], 20);
+    assert_eq!(new.execute(q, Params::new(), &Budget::default())?.rows[0][0], 21);
+    Ok(())
+}
+```
+
+已有视图不会随提交刷新。[并发回归](tests/snapshot_query.rs)在第一批输出后另起线程提交，验证剩余批次仍读取旧值，新快照只见完整提交。快照借用写者，查询视图借用快照。长时间保留旧快照会推迟磁盘页回收，完成读取后应及时释放。
 
 ## 二、语句范围
 
@@ -114,5 +140,5 @@ fn consume(reader: &DiskQuery, budget: &Budget) -> Result<usize> {
 用共享预算的 `cancel()` 请求取消，或让回调直接返回错误。每批交付前后均检查取消。回调失败后不会请求下一批。取消、超限和读取失败均可发生在已输出部分行之后，须检查最终返回值并丢弃不完整结果。预算、快照和语句在批次之间不重置。
 
 ```bash
-cargo test --locked -p pavodb --test disk_query --test disk_plans --test disk_batches --test filtered_scans
+cargo test --locked -p pavodb --test disk_query --test disk_plans --test disk_batches --test filtered_scans --test snapshot_query
 ```

@@ -1,4 +1,7 @@
-use crate::{Budget, Error, Output, Params, RecordKind, RecordReader, Result, StoreOptions, Value};
+use crate::{
+    Budget, Error, Output, Params, PointSnapshot, RecordKind, RecordReader, Result, StoreOptions,
+    Value,
+};
 use pavodb_contracts::Direction;
 use pavodb_execution::{StreamAccess, StreamMatch};
 use pavodb_language::Parsed;
@@ -19,6 +22,44 @@ impl DiskQuery {
         Ok(Self(RecordReader::open_with_options(path, options)?))
     }
 
+    /// Read a pinned [PointSnapshot] in place without opening the file again
+    /// or acquiring a writer lease. The view stays on this revision even when
+    /// the owner commits changes. Acquire a fresh snapshot to see them.
+    pub fn from_snapshot<'a>(snapshot: &'a PointSnapshot<'_>) -> SnapshotQuery<'a> {
+        SnapshotQuery(snapshot)
+    }
+
+    /// Show the physical disk plan without visiting entities.
+    pub fn explain(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
+        SnapshotQuery(&self.0).explain(query, params, budget)
+    }
+
+    /// Execute a read-only single-node or rooted one/two-hop MATCH.
+    /// See [SnapshotQuery::execute] for limits and budget accounting.
+    pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
+        SnapshotQuery(&self.0).execute(query, params, budget)
+    }
+
+    /// Stream bounded batches. As with [SnapshotQuery::execute_batches],
+    /// output is provisional until the entire call succeeds.
+    pub fn execute_batches(
+        &self,
+        query: &str,
+        params: Params,
+        budget: &Budget,
+        batch_rows: usize,
+        consume: impl FnMut(Output) -> Result<()>,
+    ) -> Result<()> {
+        SnapshotQuery(&self.0).execute_batches(query, params, budget, batch_rows, consume)
+    }
+}
+
+/// Borrowed read-only Cypher view from [DiskQuery::from_snapshot].
+/// The view cannot outlive the snapshot or its owner. Keeping the snapshot
+/// pinned prevents reuse of superseded pages until the last reader drops it.
+pub struct SnapshotQuery<'a>(&'a RecordReader);
+
+impl SnapshotQuery<'_> {
     // Bind, compile and consume the plan within one statement. A reused
     // caller budget shares counters and cancellation, never a stale clock.
     fn with_plan<T>(

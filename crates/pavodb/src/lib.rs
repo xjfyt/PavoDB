@@ -17,7 +17,7 @@ pub use index::SearchIndex;
 mod bulk;
 pub use bulk::{BulkEdge, BulkIds, BulkNode};
 mod disk_query;
-pub use disk_query::DiskQuery;
+pub use disk_query::{DiskQuery, SnapshotQuery};
 mod explain;
 mod migration;
 pub use migration::{
