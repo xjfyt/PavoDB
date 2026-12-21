@@ -99,6 +99,16 @@ fn index_audit_matches_every_uncached_work_and_byte_boundary() -> Result<()> {
         let want = bill(&r, uncached, work, materialized);
         assert_eq!(want.0.is_ok(), work >= steps && materialized >= bytes);
         assert_eq!(
+            bill(
+                &r,
+                |reader, budget| reader.verify_batched(budget, 3),
+                work,
+                materialized
+            ),
+            want,
+            "batched work={work}, bytes={materialized}"
+        );
+        assert_eq!(
             bill(&r, RecordReader::verify_indexes, work, materialized),
             want,
             "work={work}, bytes={materialized}"

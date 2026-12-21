@@ -43,12 +43,17 @@ impl RecordReader {
     /// Validate every entity, endpoint, primary key and both adjacency indexes.
     /// Unindexed v2 files require an explicit rebuild first. Never repairs data.
     pub fn verify_indexes(&self, budget: &Budget) -> Result<()> {
+        self.verify_batched(budget, index::REBUILD_ROWS)
+    }
+
+    fn verify_batched(&self, budget: &Budget, rows: usize) -> Result<()> {
         budget.check()?;
         let tables = self
             .indexes
             .as_ref()
             .ok_or_else(|| storage("v2 indexes unavailable"))?;
-        let mut audit = index::Audit::new(tables, &self.catalogue, budget);
+        let mut audit =
+            index::Audit::new(tables, &self.catalogue, budget).batched(self.info.edges, rows);
         self.walk(budget, |kind, id, row| {
             audit.check(kind == RecordKind::Node, id, row)
         })?;

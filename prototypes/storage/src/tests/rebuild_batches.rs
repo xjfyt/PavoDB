@@ -177,3 +177,50 @@ fn rebuild_batches_reject_missing_endpoint_even_in_a_same_size_final_row() -> Re
     set_source(HIGH)?;
     verify(&f)
 }
+
+#[test]
+fn audit_batches_cover_tail_sparse_ids_and_each_direction() -> Result<()> {
+    for (name, endpoint, column) in [("ix1_in", 4, "_dst"), ("ix1_out", HIGH, "_src")] {
+        let f = fixture()?;
+        rebuild(&f, Some(&[("V", "city")]), &Budget::default(), 2)?;
+        {
+            let r = RecordReader::open(&f.0)?;
+            for rows in [0, 1, 2, 3, 4, 6, 7, 8] {
+                r.verify_batched(&Budget::default(), rows)?;
+                let b = Budget::default();
+                b.cancel();
+                assert_eq!(r.verify_batched(&b, rows).unwrap_err().stage, "cancelled");
+                assert_eq!(
+                    r.verify_batched(&Budget::new(9, 8192), rows)
+                        .unwrap_err()
+                        .stage,
+                    "budget"
+                );
+            }
+        }
+        // Keep the count identical, the row valid and the seal unchanged.
+        // Only the last relationship has a wrong key in one direction.
+        {
+            let db = disk::open_maintenance(&f.0)?;
+            let tx = db.begin_write().map_err(storage)?;
+            {
+                let mut table = tx
+                    .open_table(redb::TableDefinition::<(u64, u64), ()>::new(name))
+                    .map_err(storage)?;
+                table
+                    .remove((endpoint, u64::MAX))
+                    .map_err(storage)?
+                    .unwrap();
+                table.insert((1, u64::MAX), ()).map_err(storage)?;
+            }
+            tx.commit().map_err(storage)?;
+        }
+        let r = RecordReader::open(&f.0)?;
+        for rows in [0, 1, 2, 3, 4, 6, 7, 8] {
+            let e = r.verify_batched(&Budget::default(), rows).unwrap_err();
+            assert_eq!(e.stage, "storage");
+            assert!(e.message.contains(column) && e.message.contains(&u64::MAX.to_string()));
+        }
+    }
+    Ok(())
+}
