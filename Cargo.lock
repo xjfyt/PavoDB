@@ -637,6 +637,7 @@ dependencies = [
  "pavodb-execution",
  "pavodb-language",
  "pavodb-storage",
+ "sha2",
 ]
 
 [[package]]

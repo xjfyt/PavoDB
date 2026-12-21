@@ -12,7 +12,7 @@ Rust 工具链固定为 1.98.1，edition 2024，resolver 3。工作区成员继�
 
 `pavodb` 与 `pavodb-runner` 的 `temporal` 特性默认关闭。需要时对所用包显式启用，例如 `cargo build --locked -p pavodb-runner --features temporal`。它启用[时态查询值](../../prototypes/execution/TEMPORAL.md)和内置时区数据，不会添加可持久化的日期列类型。验证最小依赖时单独选择所用的包，避免其他工作区成员统一启用可选特性。
 
-[知识图谱扩展](../../crates/pavodb-knowledge/Cargo.toml)是单独的工作区成员 `pavodb-knowledge`。用 `-p pavodb-knowledge` 选择。类型和词项校验使用 OxRDF 0.3.6，交换使用 oxttl 0.2.6，提交摘要使用 sha2 0.10.9。均为 Rust 依赖，许可证可选 MIT 或 Apache-2.0，关闭默认特性。常规 `cargo build -p pavodb` 不包含这些依赖。扩展只用于可信进程的独立库。
+[知识图谱扩展](../../crates/pavodb-knowledge/Cargo.toml)是单独的工作区成员 `pavodb-knowledge`。用 `-p pavodb-knowledge` 选择。类型和词项校验使用 OxRDF 0.3.6，交换使用 oxttl 0.2.6，提交摘要使用 sha2 0.10.9。均为 Rust 依赖，许可证可选 MIT 或 Apache-2.0，关闭默认特性。普通图也使用同一版本的 sha2 计算导入收据，不依赖 OxRDF 或 oxttl。扩展只用于可信进程的独立库。
 
 ## 二、数据边界
 
