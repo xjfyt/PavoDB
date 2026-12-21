@@ -52,6 +52,9 @@ impl Knowledge {
     /// Advisory preview at one head. append always validates again.
     pub fn preview(&self, batch: &Batch, budget: &Budget) -> Result<Preview> {
         budget.check()?;
+        if batch.id.starts_with(import::PREFIX) && !self.positions.contains_key(&batch.id) {
+            return Err(invalid("reserved import event ID"));
+        }
         let text = body(batch)?;
         budget.charge(text.len())?;
         let state = if let Some(&i) = self.positions.get(&batch.id) {

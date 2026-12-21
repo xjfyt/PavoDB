@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+mod import;
 mod validation;
 pub use validation::{Checked, Preview};
 mod state;
@@ -125,6 +126,15 @@ impl Knowledge {
     pub fn open_existing(path: impl AsRef<Path>, budget: &Budget) -> Result<Self> {
         budget.check()?;
         Self::load(Database::open_existing(path)?, budget)
+    }
+    /// Open the existing journal with an explicit v2 logical capacity policy.
+    pub fn open_existing_with_options(
+        path: impl AsRef<Path>,
+        options: pavodb::StoreOptions,
+        budget: &Budget,
+    ) -> Result<Self> {
+        budget.check()?;
+        Self::load(Database::open_existing_with_options(path, options)?, budget)
     }
     pub fn open_read_only(path: impl AsRef<Path>, budget: &Budget) -> Result<Self> {
         budget.check()?;
@@ -269,13 +279,19 @@ impl Knowledge {
         if next(self.head(), &body(&change.batch)?)? != change.checkpoint {
             return Err(Error::new("gap", "missing, reordered or altered change"));
         }
-        let receipt = self.append(change.batch.clone(), budget)?;
+        let receipt = self.append_verified(change.batch.clone(), budget)?;
         if !receipt.written || receipt.checkpoint != change.checkpoint {
             return Err(invalid("replayed event has no effect"));
         }
         Ok(receipt)
     }
     pub fn append(&mut self, batch: Batch, budget: &Budget) -> Result<Receipt> {
+        if batch.id.starts_with(import::PREFIX) && !self.positions.contains_key(&batch.id) {
+            return Err(invalid("reserved import event ID"));
+        }
+        self.append_verified(batch, budget)
+    }
+    fn append_verified(&mut self, batch: Batch, budget: &Budget) -> Result<Receipt> {
         budget.check()?;
         let text = body(&batch)?;
         budget.charge(text.len())?;
@@ -302,6 +318,15 @@ impl Knowledge {
                 "batch failed enforced shapes; use preview for details",
             ));
         }
+        self.publish(batch, text, state, budget)
+    }
+    fn publish(
+        &mut self,
+        batch: Batch,
+        text: String,
+        state: State,
+        budget: &Budget,
+    ) -> Result<Receipt> {
         let validation = state.outcome(budget)?;
         let checkpoint = next(self.head(), &text)?;
         let mut s = self.db.session();

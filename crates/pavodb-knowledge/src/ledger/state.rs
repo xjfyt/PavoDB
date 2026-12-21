@@ -201,3 +201,34 @@ impl Knowledge {
         self.validate_stage(batch, state, changed, budget)
     }
 }
+
+impl State {
+    pub(super) fn count_import(
+        &self,
+        batch: &Batch,
+        commit: usize,
+        report: &mut pavodb::ImportReport,
+    ) {
+        let mut record = |index: usize, revision: u64| {
+            if index != commit {
+                report.unchanged += 1;
+            } else if revision == 1 {
+                report.inserted += 1;
+            } else {
+                report.updated += 1;
+            }
+        };
+        for i in &batch.identities {
+            record(self.entities[&i.id].0, i.revision);
+        }
+        for r in &batch.revisions {
+            record(self.history[&r.origin].last().unwrap().0, r.revision);
+        }
+        for a in &batch.access {
+            record(self.access[&a.origin].0, a.revision);
+        }
+        if let Some(v) = &batch.validation {
+            record(self.policy.unwrap(), v.revision);
+        }
+    }
+}

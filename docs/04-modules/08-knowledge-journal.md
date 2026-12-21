@@ -2,13 +2,15 @@
 
 > **对应代码** — [契约](../../crates/pavodb-knowledge/src/model.rs) · [事务与重放](../../crates/pavodb-knowledge/src/ledger.rs) · [回归](../../crates/pavodb-knowledge/tests/journal.rs)
 > **维护提示** — 身份、可见性、证据版本、游标或格式变化时复核读写和回退
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 ## 一、选择扩展
 
 `pavodb-knowledge` 适合需要审核来源修订的小型本地库。只在可信进程中使用，调用方负责鉴别身份。用 `Knowledge::memory(stream)` 或 `Knowledge::create_new(path, stream)` 建账本，流名由调用方指定，跨库重放必须一致。用 `open_existing` 或 `open_read_only` 按预算校验后重开。执行 `cargo test --locked -p pavodb-knowledge` 复核。本扩展不进入普通嵌入库的默认依赖图。
 
 专属库使用 PavoDB v2 的两张有约束节点表。格式 1 的 `PavoKnowledgeMeta` 保留流名、格式、位置和末次摘要，`PavoKnowledgeCommit` 按序保留规范化 JSON 批次、事件名与链式摘要。每批只提交一次，先校验身份、证据、授权和已启用的[形状策略](11-validation.md)，再把事件与位置同步写入同一个数据库事务。单批 JSON 上限 3 MiB，仍受 v2 单记录和总容量约束。该版本保留全部历史并在打开时逐项重放。重开时在未发布的私有状态中逐批建立位置索引，出现错误则整体放弃。授权索引引用当前有效的事件位置，避免在每次追加时复制所有授权名单。正常写入仍在独立的暂存索引上验证，只有提交成功才替换当前视图。按需磁盘查询的低内存结论不能直接用于该扩展。
+
+按来源预览、记录拒绝项、续传和复核事件名见[可恢复导入](../10-developer-api/02-resumable-import.md)。
 
 ## 二、身份与陈述
 
