@@ -22,6 +22,8 @@
 
 ## 二、执行
 
+离线复验前，在联网准备阶段运行 `cargo fetch --locked`，也可按实际目标指定 `--target`。例如 Ubuntu x86_64 使用 `cargo fetch --locked --target x86_64-unknown-linux-gnu`。只编译默认特性未必缓存了 C30 需要的时态依赖。若该场景报 `worker exit 101`，可运行 `cargo test --offline --locked --release -p pavodb --features temporal --test temporal` 区分构建缺项与断言失败，随后重新执行完整清单。
+
 在仓库根目录操作。先按[平台检查](02-platform-validation.md)准备本机 Rust 工具链、C11 编译器及可写的临时空间。Windows 使用 x64 MSVC 开发者控制台并保留共享控制台供服务接收退出事件。Linux 准备 `cc` 与 `nm`。使用 Node.js 24 和装有三个指定包的同一个 Python 解释器。Windows 全量复验使用 Python 3.11.13。优先安装到独立虚拟环境。
 
 ```bash
