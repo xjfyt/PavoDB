@@ -1,5 +1,5 @@
 //! Narrow v2 point updates. An exclusive owner verifies the file once. A
-//! mutation changes exactly one unindexed scalar and preserves the byte count.
+//! mutation changes one unindexed scalar per node and preserves every row length.
 use super::{RecordReader, inconsistent};
 use crate::{CommitStats, StoreOptions, disk, index, publish_after_commit, records, storage};
 use pavodb_contracts::{Budget, Error, Result, Value};
@@ -196,11 +196,45 @@ impl PointWriter {
         value: i64,
         budget: &Budget,
     ) -> Result<CommitStats> {
+        self.apply(label, field, std::iter::once((key, value)), budget)
+    }
+
+    /// Maximum number of input keys per atomic integer batch, including no-ops.
+    pub const MAX_BATCH_ROWS: usize = 4096;
+
+    /// Change one unindexed, non-key INT64 property on distinct nodes of
+    /// the same label in a single synchronous commit. Each pair is a typed
+    /// primary key and its new value, with the same restrictions as set_i64.
+    /// Empty batches, repeated targets and inputs larger than MAX_BATCH_ROWS
+    /// are rejected. No-ops are checked but excluded from the returned stats.
+    /// All rows share one budget. No pre-commit failure publishes a prefix.
+    pub fn set_i64_batch(
+        &self,
+        label: &str,
+        field: &str,
+        updates: &[(Value, i64)],
+        budget: &Budget,
+    ) -> Result<CommitStats> {
+        self.apply(
+            label,
+            field,
+            updates.iter().map(|(key, value)| (key, *value)),
+            budget,
+        )
+    }
+
+    fn apply<'a>(
+        &self,
+        label: &str,
+        field: &str,
+        updates: impl ExactSizeIterator<Item = (&'a Value, i64)>,
+        budget: &Budget,
+    ) -> Result<CommitStats> {
         let _lease = self.writer.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => Error::new("transaction", "another writer is active"),
             TryLockError::Poisoned(_) => storage("point writer failed; reopen the store"),
         })?;
-        let Some((tx, stats)) = self.stage(label, key, field, value, budget)? else {
+        let Some((tx, stats)) = self.stage(label, field, updates, budget)? else {
             return Ok(CommitStats::default());
         };
         let previous = self.snapshot()?;
@@ -212,15 +246,21 @@ impl PointWriter {
         Ok(stats)
     }
 
-    fn stage(
+    fn stage<'a>(
         &self,
         label: &str,
-        key: &Value,
         field: &str,
-        value: i64,
+        updates: impl ExactSizeIterator<Item = (&'a Value, i64)>,
         budget: &Budget,
     ) -> Result<Option<(WriteTransaction, CommitStats)>> {
         budget.tick(1)?;
+        let count = updates.len();
+        if count == 0 || count > Self::MAX_BATCH_ROWS {
+            return Err(Error::new(
+                "bind",
+                format!("expected 1..={} point updates", Self::MAX_BATCH_ROWS),
+            ));
+        }
         let reader = self.snapshot()?;
         let schema = reader
             .catalogue
@@ -241,66 +281,79 @@ impl PointWriter {
                 "expected a non-key, unindexed INT64 node field",
             ));
         }
-        let mut row = reader
-            .get_by_primary_key(label, key, budget)?
-            .ok_or_else(|| Error::new("bind", "no matching typed primary key"))?;
-        let id = row["_id"].as_u64().ok_or_else(inconsistent)?;
-        let old = row[field]
-            .as_i64()
-            .ok_or_else(|| unsupported("point update requires a non-null INT64"))?;
-        if old.to_string().len() != value.to_string().len() {
-            return Err(unsupported("point update changes encoded record length"));
+        // Track physical IDs, not JSON representations of typed keys.
+        let mut seen = std::collections::HashSet::new();
+        if count > 1 {
+            budget.charge(count * size_of::<u64>())?;
+            seen.try_reserve(count).map_err(storage)?;
         }
-        let raw = reader
-            .nodes
-            .get(id)
-            .map_err(storage)?
-            .ok_or_else(inconsistent)?;
-        let len = raw.value().len();
-        budget.charge(len)?;
-        let mut encoded = Vec::with_capacity(len);
-        serde_json::to_writer(&mut encoded, &row).map_err(storage)?;
-        if encoded != raw.value() {
-            return Err(unsupported(
-                "point update requires canonical record encoding",
-            ));
-        }
-        if value == old {
-            budget.check()?;
-            return Ok(None);
-        }
+        let mut pending = None;
+        let mut stats = CommitStats::default();
+        let mut encoded = Vec::new();
+        for (key, value) in updates {
+            let mut row = reader
+                .get_by_primary_key(label, key, budget)?
+                .ok_or_else(|| Error::new("bind", "no matching typed primary key"))?;
+            let id = row["_id"].as_u64().ok_or_else(inconsistent)?;
+            if count > 1 && !seen.insert(id) {
+                return Err(Error::new("bind", "duplicate target in point update batch"));
+            }
+            let old = row[field]
+                .as_i64()
+                .ok_or_else(|| unsupported("point update requires a non-null INT64"))?;
+            if old.to_string().len() != value.to_string().len() {
+                return Err(unsupported("point update changes encoded record length"));
+            }
+            let raw = reader
+                .nodes
+                .get(id)
+                .map_err(storage)?
+                .ok_or_else(inconsistent)?;
+            let len = raw.value().len();
+            budget.charge(len)?;
+            encoded.clear();
+            encoded.try_reserve(len).map_err(storage)?;
+            serde_json::to_writer(&mut encoded, &row).map_err(storage)?;
+            if encoded != raw.value() {
+                return Err(unsupported(
+                    "point update requires canonical record encoding",
+                ));
+            }
+            if value == old {
+                budget.check()?;
+                continue;
+            }
 
-        row[field] = Value::from(value);
-        reader
-            .catalogue
-            .check_record(true, id, &row)
-            .map_err(storage)?;
-        budget.charge(len)?;
-        encoded.clear();
-        serde_json::to_writer(&mut encoded, &row).map_err(storage)?;
-        if encoded.len() != len {
-            return Err(unsupported("point update changes encoded record length"));
-        }
+            row[field] = Value::from(value);
+            reader
+                .catalogue
+                .check_record(true, id, &row)
+                .map_err(storage)?;
+            budget.charge(len)?;
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, &row).map_err(storage)?;
+            if encoded.len() != len {
+                return Err(unsupported("point update changes encoded record length"));
+            }
 
-        // Identity, primary and indexed properties, endpoints and record
-        // length are unchanged. Every index and both seals remain exact.
-        budget.tick(1)?;
-        let mut tx = self.db.begin_write().map_err(storage)?;
-        tx.set_durability(Durability::Immediate).map_err(storage)?;
-        let mut nodes = tx.open_table(records::NODES).map_err(storage)?;
-        let previous = nodes.insert(id, encoded.as_slice()).map_err(storage)?;
-        if previous.as_ref().map(|v| v.value()) != Some(raw.value()) {
-            return Err(inconsistent());
+            // Identity, primary and indexed properties, endpoints and record
+            // length are unchanged. Every index and both seals remain exact.
+            budget.tick(1)?;
+            if pending.is_none() {
+                let mut tx = self.db.begin_write().map_err(storage)?;
+                tx.set_durability(Durability::Immediate).map_err(storage)?;
+                pending = Some(tx);
+            }
+            let tx = pending.as_ref().ok_or_else(inconsistent)?;
+            let mut nodes = tx.open_table(records::NODES).map_err(storage)?;
+            let previous = nodes.insert(id, encoded.as_slice()).map_err(storage)?;
+            if previous.as_ref().map(|v| v.value()) != Some(raw.value()) {
+                return Err(inconsistent());
+            }
+            stats.changed_records += 1;
+            stats.encoded_bytes += len;
         }
-        drop(previous);
-        drop(nodes);
-        Ok(Some((
-            tx,
-            CommitStats {
-                changed_records: 1,
-                encoded_bytes: len,
-            },
-        )))
+        Ok(pending.map(|tx| (tx, stats)))
     }
 }
 

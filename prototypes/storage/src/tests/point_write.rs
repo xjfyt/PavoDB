@@ -219,7 +219,9 @@ fn exclusive_lease_and_lost_ack_pin_old_reads_but_seal_new_ones() -> Result<()> 
     let writer = PointWriter::open(&f.0, &b)?;
     let old = writer.snapshot()?;
     let lease = writer.writer.lock().unwrap();
-    let (tx, _) = writer.stage("V", &json!("b"), "score", 21, &b)?.unwrap();
+    let (tx, _) = writer
+        .stage("V", "score", std::iter::once((&json!("b"), 21)), &b)?
+        .unwrap();
     let err = publish_after_commit(&writer.current, || {
         tx.commit().map_err(storage)?;
         std::thread::scope(|scope| {
@@ -355,14 +357,26 @@ fn point_process_exit_before_or_after_durable_commit_recovers_whole_record() -> 
         seed(path, false)?;
         let b = Budget::default();
         let writer = PointWriter::open(path, &b)?;
-        let (tx, _) = writer.stage("V", &json!("b"), "score", 21, &b)?.unwrap();
-        if mode == "before" {
+        let mode = mode.to_string_lossy();
+        let mut updates = vec![(json!("b"), 21)];
+        if mode.starts_with("batch-") {
+            updates.push((json!("根"), 11));
+        }
+        let (tx, _) = writer
+            .stage("V", "score", updates.iter().map(|(k, v)| (k, *v)), &b)?
+            .unwrap();
+        if mode.ends_with("before") {
             process::exit(73);
         }
         tx.commit().map_err(storage)?;
         process::exit(74);
     }
-    for (mode, exit, expected) in [("before", 73, 20), ("after", 74, 21)] {
+    for (mode, exit, expected, first) in [
+        ("before", 73, 20, 10),
+        ("after", 74, 21, 10),
+        ("batch-before", 73, 20, 10),
+        ("batch-after", 74, 21, 11),
+    ] {
         let f = Fixture::new();
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("point_process_exit_before_or_after_durable_commit_recovers_whole_record")
@@ -373,6 +387,7 @@ fn point_process_exit_before_or_after_durable_commit_recovers_whole_record() -> 
         assert_eq!(status.code(), Some(exit));
         let recovered = PointWriter::open(&f.0, &Budget::default())?;
         assert_eq!(score(&*recovered.snapshot()?, "b")?, expected);
+        assert_eq!(score(&*recovered.snapshot()?, "根")?, first);
         drop(recovered);
         reopen(&f.0, expected)?;
     }
@@ -562,5 +577,110 @@ fn ambiguous_and_nested_entity_fields_fail_on_full_and_deferred_paths() -> Resul
         assert!(PointWriter::open(&f.0, &b).is_err());
         assert!(RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &b).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn atomic_batches_keep_old_versions_and_count_only_actual_changes() -> Result<()> {
+    let file = fixture()?;
+    let b = Budget::default();
+    let writer = PointWriter::open(&file.0, &b)?;
+    let old = writer.snapshot()?;
+    let updates = [(json!("根"), 11), (json!("b"), 22)];
+    let changed = writer.set_i64_batch("V", "score", &updates, &b)?;
+    let now = writer.snapshot()?;
+    assert_eq!(changed.changed_records, 2);
+    let bytes: usize = (1..=2)
+        .map(|id| now.nodes.get(id).unwrap().unwrap().value().len())
+        .sum();
+    assert_eq!(changed.encoded_bytes, bytes);
+    assert_eq!(score(&old, "根")?, 10);
+    assert_eq!(score(&old, "b")?, 20);
+    assert_eq!(score(&now, "根")?, 11);
+    assert_eq!(score(&now, "b")?, 22);
+    assert_eq!(
+        writer.set_i64_batch("V", "score", &updates, &b)?,
+        CommitStats::default()
+    );
+    assert!(Arc::ptr_eq(&now.version, &writer.snapshot()?.version));
+    let mixed = [(json!("根"), 11), (json!("b"), -9)];
+    assert_eq!(
+        writer
+            .set_i64_batch("V", "score", &mixed, &b)?
+            .changed_records,
+        1
+    );
+    assert_eq!(score(&now, "b")?, 22);
+    writer.snapshot()?.verify_indexes(&b)?;
+    drop((old, now));
+    drop(writer);
+    reopen(&file.0, -9)?;
+    assert_eq!(score(&RecordReader::open(&file.0)?, "根")?, 11);
+    Ok(())
+}
+
+#[test]
+fn invalid_tail_or_exhaustion_never_publishes_a_batch_prefix() -> Result<()> {
+    let f = fixture()?;
+    let writer = PointWriter::open(&f.0, &Budget::default())?;
+    let initial = writer.snapshot()?;
+    let apply =
+        |updates: &[(Value, i64)], b: &Budget| writer.set_i64_batch("V", "score", updates, b);
+    let b = Budget::default();
+    assert_eq!(apply(&[], &b).unwrap_err().stage, "bind");
+    assert_eq!(
+        apply(&vec![(json!("b"), 21); PointWriter::MAX_BATCH_ROWS + 1], &b)
+            .unwrap_err()
+            .stage,
+        "bind"
+    );
+    for (tail, stage) in [
+        ((json!("missing"), 22), "bind"),
+        ((json!("根"), 10), "bind"),
+        ((json!("x"), 12), "unsupported"),
+        ((json!("b"), 100), "unsupported"),
+        ((json!(2), 11), "bind"),
+    ] {
+        assert_eq!(
+            apply(&[(json!("根"), 11), tail], &b).unwrap_err().stage,
+            stage
+        );
+    }
+    assert_eq!(
+        apply(&[(json!("根"), 10), (json!("根"), 11)], &b)
+            .unwrap_err()
+            .stage,
+        "bind"
+    );
+    let updates = [(json!("根"), 11), (json!("b"), 21)];
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    assert_eq!(apply(&updates, &cancelled).unwrap_err().stage, "cancelled");
+    for steps in 0..8 {
+        assert_eq!(
+            apply(&updates, &Budget::new(steps, 8192))
+                .unwrap_err()
+                .stage,
+            "budget"
+        );
+    }
+    assert_eq!(
+        apply(&updates, &Budget::new(100, 1)).unwrap_err().stage,
+        "budget"
+    );
+    assert!(Arc::ptr_eq(&initial.version, &writer.snapshot()?.version));
+    assert_eq!(score(&initial, "根")?, 10);
+    assert_eq!(score(&initial, "b")?, 20);
+    drop(initial);
+    drop(writer);
+    reopen(&f.0, 20)?;
+    let writer = PointWriter::open(&f.0, &b)?;
+    assert_eq!(score(&*writer.snapshot()?, "根")?, 10);
+    assert_eq!(
+        writer
+            .set_i64_batch("V", "score", &updates, &b)?
+            .changed_records,
+        2
+    );
     Ok(())
 }
