@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from threading import Thread
 from urllib.parse import urlsplit
 
@@ -76,6 +77,26 @@ def request(addr, path, token, payload=None, expected=200, **headers):
         conn.close()
 
 
+def check_split_rejection(addr):
+    # A normal client can send the request body in a later TCP segment. The
+    # early response must survive this last write even if no more HTTP work
+    # can be accepted on this connection.
+    for delay in (0, 0.001, 0.003, 0.01):
+        conn = HTTPConnection(*addr, timeout=5)
+        try:
+            conn.putrequest("POST", "/v1/query")
+            conn.putheader("Origin", "https://example.org")
+            conn.putheader("Content-Length", "2")
+            conn.endheaders()
+            time.sleep(delay)
+            conn.send(b"{}")
+            response = conn.getresponse()
+            assert response.status == 403
+            assert json.loads(response.read())["stage"] == "forbidden"
+        finally:
+            conn.close()
+
+
 def check_framing(addr, token):
     for header, value, status in [
             ("Content-Length", str(2 * 1024 * 1024 + 1), 413),
@@ -129,6 +150,7 @@ def check(binary, root):
         request(addr, "/healthz", None, {}, 405)
         request(addr, "/v1/status", read, {}, 405)
         request(addr, query, read, expected=405)
+        check_split_rejection(addr)
         check_framing(addr, read)
         request(addr, "/v1/status", None, expected=401)
         request(addr, query, "bad", count, 401)

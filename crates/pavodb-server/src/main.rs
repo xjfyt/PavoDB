@@ -250,6 +250,30 @@ fn stop() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+// Hyper has flushed its response and shut down the write half. Closing a
+// Windows socket with unread request data can reset it before the client
+// reads a header-only rejection. Discard a bounded tail without parsing it
+// or dispatching another request. Revocation and cancellation bypass this.
+async fn finish_connection(stream: &tokio::net::TcpStream) {
+    let drain = async {
+        let mut buf = [0; 8192];
+        let mut remaining = MAX_BODY;
+        while remaining > 0 {
+            if stream.readable().await.is_err() {
+                return;
+            }
+            let limit = remaining.min(buf.len());
+            match stream.try_read(&mut buf[..limit]) {
+                Ok(0) => return,
+                Ok(n) => remaining -= n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            }
+        }
+    };
+    let _ = timeout(Duration::from_millis(250), drain).await;
+}
+
 async fn serve(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(config.listen)
         .await
@@ -291,7 +315,7 @@ async fn serve(config: Config) -> Result<(), String> {
             _=monitor.tick(), if active=>active=state.config.current(),
             Some(_)=tasks.join_next(), if !tasks.is_empty()=>{},
             accepted=listener.accept(), if tasks.len()<128=>{
-                let (stream,_)=accepted.map_err(|e|e.to_string())?;
+                let (mut stream,_)=accepted.map_err(|e|e.to_string())?;
                 let shared=state.clone();
                 let mut stopping=rx.clone();
                 let mut revoked=state.config.revoked();
@@ -300,27 +324,31 @@ async fn serve(config: Config) -> Result<(), String> {
                         let state=shared.clone();
                         async move{Ok::<_,Infallible>(run(req,state).await)}
                     });
-                    let conn=hyper::server::conn::http1::Builder::new()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(5))
-                        .max_buf_size(32768)
-                        .serve_connection(TokioIo::new(stream),handler);
-                    tokio::pin!(conn);
-                    tokio::select!{
-                        biased;
-                        // Drop active requests (including slow clients),
-                        // cancelling their budgets and private transactions.
-                        _=revoked.changed()=>{},
-                        _=&mut conn=>{},
-                        _=tokio::time::sleep(Duration::from_secs(300))=>{},
-                        _=stopping.changed()=>{
-                            conn.as_mut().graceful_shutdown();
-                            tokio::select! {
-                                _=revoked.changed()=>{},
-                                _=timeout(Duration::from_secs(10),conn)=>{},
+                    {
+                        let conn=hyper::server::conn::http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(5))
+                            .max_buf_size(32768)
+                            .serve_connection(TokioIo::new(&mut stream),handler);
+                        tokio::pin!(conn);
+                        tokio::select!{
+                            biased;
+                            // Drop active requests (including slow clients),
+                            // cancelling their budgets and private transactions.
+                            _=revoked.changed()=>return,
+                            result=&mut conn=>if result.is_err(){return},
+                            _=tokio::time::sleep(Duration::from_secs(300))=>return,
+                            _=stopping.changed()=>{
+                                conn.as_mut().graceful_shutdown();
+                                tokio::select! {
+                                    _=revoked.changed()=>{},
+                                    _=timeout(Duration::from_secs(10),conn)=>{},
+                                }
+                                return;
                             }
                         }
                     }
+                    finish_connection(&stream).await;
                 });
             }
         }
