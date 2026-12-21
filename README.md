@@ -1,7 +1,7 @@
 # PavoDB
 
 > **维护提示** — 当前能力、限制和运行命令变化时更新
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or a local HTTP or Bolt 5.4 server.
 
@@ -9,9 +9,13 @@ PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预�
 
 [文档中心](docs/README.md) · [K0 至 K8 实施结果](docs/08-progress/09-knowledge-roadmap.md) · [Windows 与 Linux 验证](docs/08-progress/10-platform-evidence.md) · [大图与检索实测](docs/08-progress/11-workload-results.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
 
+[预览包与校验值](https://github.com/xjfyt/PavoDB/releases) · [常驻按需会话](docs/11-hosts/03-disk-session.md) · [可恢复导入](docs/10-developer-api/02-resumable-import.md) · [检索与撤权](docs/04-modules/12-knowledge-search.md) · [Python 与只读查看器](tools/python/README.md) · [TypeScript](tools/typescript/README.md) · [升级与回退](docs/05-maintenance/02-recovery.md)
+
 ## 一、运行一个图
 
-安装 Rust 1.98.1。第一个示例返回两点环的三条路径终点 `[[1],[2],[2]]`。第二个示例建立一张包含文章、主题和证据的图。
+使用预览包时，先核对 SHA256SUMS，解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
+
+从源码构建时安装 Rust 1.98.1。第一个示例返回两点环的三条路径终点 `[[1],[2],[2]]`。第二个示例建立一张包含文章、主题和证据的图。
 
 ```bash
 cargo run --locked --example cycle
@@ -73,4 +77,4 @@ fi
 - 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值默认总计 256 MiB，64 位进程可显式设置至 4 GiB。常规查询仍需载入全图。按需读取 v2 文件可用 [RecordReader](docs/10-developer-api/00-overview.md)、`pavo --records` 或上表的 `--disk-query` 子集。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
 - [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，HTTP 与 Bolt 为两种独立启动模式，均只用于可信本地验证，暂不提供生产部署和集群保证。
-- 版本 `0.0.0` 尚未发行。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。
+- 版本 `0.1.0-preview.1` 面向开发试用。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。

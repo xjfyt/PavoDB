@@ -19,6 +19,6 @@
 
 ## 二、规划与设计的阅读顺序
 
-下一轮建议见[大图交互、导入恢复与检索更新](09-archive/plans/2026-12-21-next-stage.md)，其中列出了优先级、限制和验收条件。
+本轮实现见[按需查询](11-hosts/03-disk-session.md)、[可恢复导入](10-developer-api/02-resumable-import.md)、[检索刷新](04-modules/12-knowledge-search.md)、[双客户端](../tools/python/README.md)和[格式与恢复](05-maintenance/02-recovery.md)。验收依据见[大图交互、导入恢复与检索更新](09-archive/plans/2026-12-21-next-stage.md)，其中列出了优先级、限制和验收条件。
 
 先看[内核设计](09-archive/specs/2026-12-19-engine-design.md)和[兼容规则](09-archive/specs/2026-12-19-compatibility-design.md)，再读[里程碑](09-archive/plans/2026-12-19-roadmap.md)与[职责分工](09-archive/plans/2026-12-19-agent-work-packages.md)。具体任务以实施台账记录的前置条件为准。
