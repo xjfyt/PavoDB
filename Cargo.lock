@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "pavo-relate"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "relate",
  "relate-parser",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "pavodb-analytics",
  "pavodb-binder",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-analytics"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "pavodb-contracts",
  "serde",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-binder"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "pavodb-contracts",
  "pavodb-language",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-contracts"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-execution"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "jiff",
  "pavodb-binder",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-ffi"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "pavodb",
  "serde_json",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-knowledge"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -697,14 +697,14 @@ dependencies = [
 
 [[package]]
 name = "pavodb-language"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "pavodb-contracts",
 ]
 
 [[package]]
 name = "pavodb-runner"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "pavodb",
  "serde",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-server"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "pavodb-storage"
-version = "0.0.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "libc",
  "pavodb-contracts",

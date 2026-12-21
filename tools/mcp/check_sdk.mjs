@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const dir = await mkdtemp(join(tmpdir(), "pavo-mcp-"));
 const file = join(dir, "offline.pavo");
-const client = new Client({ name: "pavodb-check", version: "0.0.0" });
+const client = new Client({ name: "pavodb-check", version: "0.1.0-preview.1" });
 const windows = process.platform === "win32";
 const binDir = resolve(process.env.PAVO_BIN_DIR || "target/debug");
 const binary = name => join(binDir, windows ? `${name}.exe` : name);
