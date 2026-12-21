@@ -1,7 +1,7 @@
 # PavoDB 文档中心
 
 > **维护提示** — 新增主题、实现状态或决策变更时调整导航
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-21
 
 ## 一、从任务进入
 
@@ -18,5 +18,7 @@
 | 查看落地 | [里程碑](08-progress/01-status.md) · [K0 至 K8 结果](08-progress/09-knowledge-roadmap.md) · [Windows 与 Linux](08-progress/10-platform-evidence.md) · [负载与恢复实测](08-progress/11-workload-results.md) · [M2 应用接入](08-progress/04-m2-integration.md) · [M2 首轮验证](08-progress/03-m2-results.md) · [M1 实测](08-progress/02-m1-results.md) · [开发者接口](10-developer-api/00-overview.md) · [宿主与可视化](11-hosts/00-overview.md) |
 
 ## 二、规划与设计的阅读顺序
+
+下一轮建议见[大图交互、导入恢复与检索更新](09-archive/plans/2026-12-21-next-stage.md)，其中列出了优先级、限制和验收条件。
 
 先看[内核设计](09-archive/specs/2026-12-19-engine-design.md)和[兼容规则](09-archive/specs/2026-12-19-compatibility-design.md)，再读[里程碑](09-archive/plans/2026-12-19-roadmap.md)与[职责分工](09-archive/plans/2026-12-19-agent-work-packages.md)。具体任务以实施台账记录的前置条件为准。
