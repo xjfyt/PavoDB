@@ -76,3 +76,17 @@ python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 ## 三、范围
 
 文档检查覆盖根入口、开发指引、正式目录、原型、crate 和工具 README 的本地链接和编号，不能验证外网链接和行为。另有[浏览器交互脚本](../../prototypes/hosts/README.md)、[较大合成图基准](../../tools/bench/README.md)与[跨库往返](../../tools/migration/README.md)。本地测试不代表其他平台、远程 CI 或发行二进制已通过。
+
+## 四、首个预览包
+
+[Preview build](../../.github/workflows/preview.yml) 仅手动触发，在 Windows x64 与 Ubuntu x86_64 上跑默认工作区、双客户端、恢复及短测，随后上传 CI 构建产物。任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本从固定上游提交取得 MIT 文本并校验 SHA-256。
+
+```bash
+cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge
+python3 tools/python/check_disk_clients.py --cli target/release/pavo
+python3 scripts/package-preview.py --revision "$(git rev-parse HEAD)"
+```
+
+[打包脚本](../../scripts/package-preview.py)只接受当前架构的默认 release 配置。使用已复核的干净源码，保持仓库版本、源码提交、锁文件和实际二进制一致。另跑核心与知识验收、千万边按需会话以及[连续恢复](../05-maintenance/02-recovery.md)，分别记录平台、运行时长和差异。工作区测试会重新编译部分可执行文件，先冻结候选，再以副本验收。Windows 程序使用 `.exe`，Linux 另核对实际引用的 glibc 符号。
+
+发布前解开归档，逐个核对 `manifest.json`、程序摘要、动态库、头文件和客户端，运行版本、查询、双客户端和恢复测试。明确预览限制并生成外层 SHA256SUMS。仅在授权后为相同源码提交创建 GitHub 预发布，上传两端包和摘要，下载后再核验一次。CI 重编译和本地实测包按摘要区分。

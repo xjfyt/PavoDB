@@ -1,0 +1,128 @@
+"""Build one native, tested archive from a locked release directory. Python 3.11+."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGES = ["pavodb", "pavodb-knowledge", "pavodb-server", "pavodb-ffi", "pavodb-runner"]
+WINDOWS = sys.platform == "win32"
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, timeout=120).decode().strip()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def notices():
+    packages = [arg for package in PACKAGES for arg in ("-p", package)]
+    tree = command("cargo", "tree", "--locked", "--prefix", "none", "--format", "{p}",
+                   "-e", "normal,build", *packages)
+    external = {line.removesuffix(" (*)") for line in tree.splitlines() if line and " (" not in line.removesuffix(" (*)")}
+    target = re.search(r"host: (\S+)", command("rustc", "-vV")).group(1)
+    metadata = json.loads(command("cargo", "metadata", "--locked", "--format-version", "1",
+                                  "--filter-platform", target))
+    texts = {}
+    for package in metadata["packages"]:
+        name = package["name"] + " v" + package["version"]
+        if name not in external or not package["source"]:
+            continue
+        root = Path(package["manifest_path"]).parent
+        docs = {f.name: f.read_bytes() for f in root.iterdir()
+                if f.is_file() and f.name.lower().startswith(("license", "copying", "notice"))}
+        if not docs and package["name"] in ("oxrdf", "oxttl"):
+            # Both locked crates omit the repository's dual license in their archives.
+            vcs = json.loads((root / ".cargo_vcs_info.json").read_text())["git"]["sha1"]
+            if vcs != "7b54ff749c51baa729f7a733a2f02917823ff4a9":
+                raise ValueError("review Oxigraph license for this revision")
+            with urlopen("https://raw.githubusercontent.com/oxigraph/oxigraph/" + vcs +
+                         "/LICENSE-MIT", timeout=30) as response:
+                content = response.read()
+            if sha(content) != "1f4f6736adc52ebfda18bb84947e0ef492bd86a408c0e83872efb75ed5e02838":
+                raise ValueError("license digest mismatch")
+            docs["LICENSE-MIT"] = content
+        if not docs:
+            raise ValueError("missing third-party license for " + name)
+        texts[name] = name + " (" + package["license"] + ")\n" + "\n".join(
+            file + "\n" + content.decode() for file, content in sorted(docs.items()))
+    if not external or external != texts.keys():
+        raise ValueError("incomplete dependency list " + str(external - texts.keys()))
+    return "\n\n".join(texts[key] for key in sorted(texts)).encode()
+
+
+def package(directory, out, revision):
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("provide the exact source commit")
+    if platform.machine().lower() not in ("x86_64", "amd64") or sys.platform not in ("win32", "linux"):
+        raise ValueError("unsupported target")
+    target = "windows-x86_64" if WINDOWS else "linux-x86_64-gnu"
+    stem = f"pavodb-{VERSION}-{target}"
+    programs = [name + (".exe" if WINDOWS else "") for name in
+                ("pavo", "pavo-runner", "pavo-knowledge", "pavodb-server")]
+    programs.append("pavodb_ffi.dll" if WINDOWS else "libpavodb_ffi.so")
+    files = {"bin/" + name: (directory / name).read_bytes() for name in programs}
+    if command((directory / programs[0]).resolve(), "--version") != "pavo " + VERSION:
+        raise ValueError("wrong CLI version")
+    files["include/pavodb.h"] = (ROOT / "crates/pavodb-ffi/include/pavodb.h").read_bytes()
+    for path in ["python/pavodb.py", "python/inspect_disk.py", "typescript/pavodb.ts",
+                 "typescript/disk.ts", "typescript/wire.ts", "typescript/package.json"]:
+        files["clients/" + path] = (ROOT / "tools" / path).read_bytes()
+    files["THIRD-PARTY-NOTICES.txt"] = notices()
+    files["README.txt"] = f"""PavoDB {VERSION} · {target}
+Source and documentation: https://github.com/xjfyt/PavoDB/tree/{revision}
+Run from this directory: bin/pavo --version
+Query: bin/pavo :memory: -c "RETURN 42 AS answer"
+Experimental local use only. Back up original data. Do not expose services publicly.
+开发预览版。请在可信本地副本上验证，保留原件。按需会话使用已有索引的 v2 图。
+Python 客户端见 clients/python，TypeScript 客户端需要 Node.js 24 或更新版本。
+""".encode()
+    manifest = dict(version=VERSION, target=target, source=revision, rustc=command("rustc", "-V"),
+                    profile="release", features="default", packages=PACKAGES,
+                    lockSha256=sha((ROOT / "Cargo.lock").read_bytes().replace(b"\r\n", b"\n")),
+                    files={name: sha(data) for name, data in files.items()})
+    files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    out.mkdir(parents=True, exist_ok=True)
+    archive = out / (stem + (".zip" if WINDOWS else ".tar.gz"))
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp) / stem
+        for name, data in files.items():
+            path = base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            if name.startswith("bin/"):
+                path.chmod(0o755)
+        if WINDOWS:
+            with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as z:
+                for name in files:
+                    z.write(base / name, stem + "/" + name)
+        else:
+            with tarfile.open(archive, "x:gz") as tar:
+                for name in files:
+                    item = tar.gettarinfo(base / name, arcname=stem + "/" + name)
+                    item.uid = item.gid = 0
+                    item.uname = item.gname = ""
+                    with (base / name).open("rb") as reader:
+                        tar.addfile(item, reader)
+    print(sha(archive.read_bytes()), archive.name)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--revision", required=True)
+    p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
+    p.add_argument("--out", type=Path, default=ROOT / "dist")
+    args = p.parse_args()
+    package(args.bin_dir, args.out, args.revision)

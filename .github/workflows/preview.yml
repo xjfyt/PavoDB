@@ -1,0 +1,46 @@
+name: Preview build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            cli: target/release/pavo.exe
+          - os: ubuntu-24.04
+            cli: target/release/pavo
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: rustup show active-toolchain
+      - run: python scripts/check-docs.py
+      - run: cargo fmt --all --check
+      - run: cargo test --locked --workspace --no-fail-fast
+      - run: cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge
+      - run: python tools/python/check_disk_clients.py --cli ${{ matrix.cli }}
+      - run: python tools/bench/recovery_drill.py --bin-dir target/release --report drill.json
+      - run: python tools/bench/soak.py --cli ${{ matrix.cli }} --seconds 30 --pause 1 --report soak.jsonl
+      - run: python scripts/package-preview.py --revision ${{ github.sha }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-${{ matrix.os }}-${{ github.sha }}
+          if-no-files-found: error
+          path: dist/
+          retention-days: 14
