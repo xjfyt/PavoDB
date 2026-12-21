@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::time::Instant;
 
 const FRAME: usize = 1024 * 1024;
+const RESPONSE: usize = 16 * 1024 * 1024;
 const STEPS: usize = 2_000_000;
 const BYTES: usize = 128 * 1024 * 1024;
 const MAX_ROWS: usize = 4096;
@@ -59,6 +60,20 @@ fn budget(map: &mut Params) -> Result<Budget> {
     ))
 }
 
+// Serialize into bounded scratch space before writing any part of a frame.
+// A caller may lower batchRows and restart after an oversized response.
+struct Frame(String);
+
+impl std::fmt::Write for Frame {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if value.len() > RESPONSE - self.0.len() {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
+
 struct Channel<R, W> {
     input: R,
     output: W,
@@ -66,7 +81,13 @@ struct Channel<R, W> {
 
 impl<R: BufRead, W: Write> Channel<R, W> {
     fn send(&mut self, frame: Value) -> Result<()> {
-        writeln!(self.output, "{frame}").map_err(transport)?;
+        let mut bytes = Frame(String::new());
+        std::fmt::write(&mut bytes, format_args!("{frame}"))
+            .map_err(|_| Error::new("budget", "response frame exceeds 16 MiB"))?;
+        self.output
+            .write_all(bytes.0.as_bytes())
+            .map_err(transport)?;
+        self.output.write_all(b"\n").map_err(transport)?;
         self.output.flush().map_err(transport)
     }
 
@@ -160,7 +181,7 @@ impl Session<'_> {
             "logicalBytes":info.logical_bytes,"writable":matches!(self.owner,Owner::Write(_)),
             "hasIndexes":reader.has_indexes(),"propertyIndexes":properties,
             "openMs":self.open_ms,"audits":1,
-            "limits":{"maxGraphBytes":self.options.max_graph_bytes(),"frameBytes":FRAME,
+            "limits":{"maxGraphBytes":self.options.max_graph_bytes(),"frameBytes":FRAME,"responseBytes":RESPONSE,
                 "defaultSteps":STEPS,"defaultBytes":BYTES,"maxBatchRows":MAX_ROWS,
                 "maxUpdates":PointWriter::MAX_BATCH_ROWS,"maxPins":1,
                 "write":"same-width non-null unindexed non-key INT64 on distinct existing nodes"}
@@ -274,10 +295,17 @@ impl Session<'_> {
                 Ok(Some(request)) => self.request(request, &mut io),
                 Err(err) => Err(err),
             };
-            match reply {
-                Ok(frame) => io.send(frame)?,
-                Err(e) if e.stage == "io" => return Err(e),
-                Err(e) => io.send(json!({"type":"error","code":e.stage,"message":e.message}))?,
+            if let Err(e) = reply.and_then(|frame| io.send(frame)) {
+                if e.stage == "io" {
+                    return Err(e);
+                }
+                // Leave room for worst-case JSON escaping in diagnostics.
+                let message = if e.message.len() > RESPONSE / 8 {
+                    "diagnostic exceeds size limit"
+                } else {
+                    &e.message
+                };
+                io.send(json!({"type":"error","code":e.stage,"message":message}))?;
             }
         }
         Ok(())
@@ -329,4 +357,31 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
         output: BufWriter::new(io::stdout().lock()),
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_escaped_frame_emits_no_prefix_and_consumes_no_ack() {
+        let mut io = Channel {
+            input: br#"{"op":"info"}
+"#
+            .as_slice(),
+            output: Vec::new(),
+        };
+        let batch = Output {
+            columns: vec!["value".into()],
+            rows: vec![vec![Value::String("\0".repeat(RESPONSE / 6 + 1))]],
+        };
+        assert_eq!(
+            io.deliver(batch, &Budget::default()).unwrap_err().stage,
+            "budget"
+        );
+        assert!(io.output.is_empty());
+        assert_eq!(io.receive().unwrap().unwrap()["op"], "info");
+        io.send(json!({"type":"done","revision":0})).unwrap();
+        assert_eq!(io.output.last(), Some(&b'\n'));
+    }
 }
