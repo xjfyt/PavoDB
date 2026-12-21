@@ -112,3 +112,16 @@ python3 tools/bench/workload_matrix.py --track point --report point.json point-i
 Windows PowerShell 中用 `$files = (Get-ChildItem -File baseline-input/*.json).FullName` 后在命令末尾传 `@files`。点写一组同理。汇总复验各阶段的文件身份、成功和失败次数、首行、原始时延分布与最近秩分位数，保留进程 I/O、峰值内存、退出状态和原始报告摘要。缺阶段、混入其他构建、阶段重复或原始样本与统计不一致、未完成报告返回 2。可验证的失败返回 1 并保留报告。进程在提交采样结果前退出时，所有未报请求仍计入未成功。全部通过返回 0。基线固定为 54,000 次，按需点写固定为 12,000 次，禁止相互填补。
 
 矩阵用已核实的中图 p95 重算两项暂定目标，点查不超过 2 毫秒、两跳不超过 30 毫秒。实测高于目标时相应标志为 `false`，仍可得到完整的正确性测量。原始目标标志与分位数矛盾、无关阶段携带目标或逻辑大小比较与本阶段声明的限额矛盾时，拒绝汇总。比较超内存读取时，还须把同一输入的 `verify` 逻辑大小与 `read` 的限额另行对照。
+
+## 七、原子批次对照
+
+使用已完成 `prepare` 的合成工作目录。[驱动](point_batch.py)检查夹具和程序的摘要，在 128 MiB 进程限额下由[独立测量程序](../../crates/pavodb/examples/point_batch.rs)对源文件加共享锁，复制到新建的临时文件后才写入。源目录需要可用空间。命令中的报告文件必须尚不存在。
+
+```bash
+cargo build --release --locked -p pavodb --example point_batch
+python3 tools/bench/point_batch.py --workspace graph-big --scale large --distribution long-tail --report batch.json
+```
+
+本对照独立于 `concurrent` 和 `point`。按单行、每 64 行一批、每 64 行一批、单行顺序，每轮对相同 1,024 个主键递增整数，分别同步提交 1,024、16、16、1 次。另一个线程查询旧快照。轮次计时为写入循环的墙钟耗时，不含复制、打开审计、读者汇合和事后复核。不同提交次数意味着不同的原子边界。必须逐笔确认时不能直接换算成批量吞吐。
+
+最后验证第 4,096 项非法时无部分更新，随后提交合法的 4,096 行。核对旧版与当前值，关闭重开复核每个目标、元数据和全量索引。进程 I/O 与峰值内存包含副本和审计。失败时保留非零退出及当前阶段的可用记录，不将其计入成功轮次。
