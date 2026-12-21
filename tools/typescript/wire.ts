@@ -56,8 +56,8 @@ export function parameters(value: Params): unknown {
   return encode(value);
 }
 
-function decode(bytes: Buffer, id: number, inTransaction: boolean): Page {
-  const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+export function parseFrame(bytes: Buffer) {
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     (_: string, value: unknown, context?: { source?: string }) => {
       if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
         const token = context?.source;
@@ -66,6 +66,10 @@ function decode(bytes: Buffer, id: number, inTransaction: boolean): Page {
       }
       return value;
     });
+}
+
+function decode(bytes: Buffer, id: number, inTransaction: boolean): Page {
+  const data = parseFrame(bytes);
   if (data?.id !== id || typeof data.ok !== "boolean") throw new Error("invalid response");
   if (!data.ok) {
     if (typeof data.stage !== "string" || typeof data.error !== "string") throw new Error("invalid error");
@@ -91,9 +95,9 @@ export class Wire {
   #exited: Promise<void>;
   #closed = false;
 
-  constructor(runner: string, timeout: number) {
+  constructor(runner: string, timeout: number, args: string[] = []) {
     this.#timeout = timeout;
-    const proc = this.#proc = spawn(runner, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const proc = this.#proc = spawn(runner, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     this.#exited = new Promise(resolve => proc.once("close", () => {
       this.#closed = true;
       this.#reject?.(new Error("runner exited"));
@@ -122,9 +126,9 @@ export class Wire {
     return this.#exited;
   }
 
-  async close(): Promise<void> {
+  async close(eof = false): Promise<void> {
     if (this.closed) return this.#exited;
-    await this.rpc("close");
+    if (!eof) await this.rpc("close");
     this.#proc.stdin.end();
     const timer = setTimeout(() => this.abort(), 2000);
     try { await this.#exited; } finally { clearTimeout(timer); }
@@ -137,6 +141,12 @@ export class Wire {
     const line = JSON.stringify({ ...fields, id, op }) + "\n";
     if (Buffer.byteLength(line) > 4 * MiB) throw new RangeError("request exceeds 4 MiB");
 
+    return this.exchange(op, line, bytes => decode(bytes, id, inTransaction));
+  }
+
+  async exchange<T>(op: string, line: string, read: (bytes: Buffer) => T): Promise<T> {
+    if (this.closed) throw new PavoError("transport", "session closed");
+    if (this.#receive) throw new PavoError("transaction", "request in progress");
     let expired = false;
     const timer = setTimeout(() => {
       expired = true;
@@ -162,12 +172,13 @@ export class Wire {
         };
         this.#proc.stdin.write(line);
       });
-      return decode(bytes, id, inTransaction);
+      return read(bytes);
     } catch (error) {
       if (error instanceof PavoError) throw error;
       await this.abort();
-      const hint = op === "commit" ? " Check persisted data before retrying." : "";
-      throw new PavoError(expired ? "timeout" : "transport", op + " failed." + hint, op === "commit");
+      const uncertain = op === "commit" || op === "set";
+      const hint = uncertain ? " Check persisted data before retrying." : "";
+      throw new PavoError(expired ? "timeout" : "transport", op + " failed." + hint, uncertain);
     } finally {
       clearTimeout(timer);
       this.#reject = this.#receive = undefined;

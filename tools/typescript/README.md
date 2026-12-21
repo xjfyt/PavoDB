@@ -2,7 +2,7 @@
 
 > **对应代码** — [会话与事务](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts)
 > **维护提示** — 变更运行器版本、文件打开、整数、事务、分页或子进程语义时同步更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-21
 
 ## 一、运行示例
 
@@ -62,3 +62,20 @@ try {
 `PavoError.stage` 保留引擎错误阶段。参数类型、范围与文件预检失败也可能抛出 JavaScript 原生异常。`timeoutMs` 默认 30000，按单次通信往返计算，分页涉及多次往返。超时或协议失步时终止进程并报告 `timeout` 或 `transport`。若 `commitUnknown` 为真，关闭后重新打开数据库，按业务主键核查提交结果，避免直接重试。
 
 超时、响应编号错误和提交应答丢失用例通过 `rustc` 临时编译[故障测试程序](../acceptance/fixtures/fault_runner.rs)，Windows 与 Linux 使用同一流程。运行客户端本身无需编译器。
+
+## 五、按需会话
+
+在 Node.js 24+ 上使用同版本 `pavo` 打开已有索引的 v2 文件。每次请求默认超时 120 秒。一次只允许一个请求，提前退出迭代时等待取消应答。写失败且 `commitUnknown` 为真时，需要重开并核对实际值。
+
+```ts
+import { DiskSession } from "./pavodb.ts";
+const db = await DiskSession.open({cli: "target/release/pavo", path: "graph.pavo"});
+try {
+  for await (const page of db.pages("MATCH (v:V) RETURN v.id", {}, {pageSize: 32})) {
+    console.log(page.rows);
+    break;
+  }
+} finally { await db.close(); }
+```
+
+默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、取消后再查、预算耗尽、执行计划、快照和持久化重开。

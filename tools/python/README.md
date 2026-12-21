@@ -2,7 +2,7 @@
 
 > **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)与[集成用例](test_pavodb.py)
 > **维护提示** — 修改进程协议、事务、错误或过程参数时更新
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-21
 
 ## 一、启动与接入
 
@@ -57,4 +57,27 @@ python3 -m unittest discover -s tools/python
 
 ```bash
 python3 tools/python/compare_networkx.py --runner target/debug/pavo-runner
+```
+
+## 五、按需访问与本地查看
+
+已有索引的 v2 文件可通过同版本 `pavo` 打开。默认只读，`write=True` 仅启用受限批写。会话和正在迭代的分页只能由打开它的线程使用。每次请求默认超时 120 秒，包括首次审计。超时或断连后关闭子进程，写操作先重开核对结果再决定是否重放。
+
+```python
+from pavodb import DiskSession
+with DiskSession("graph.pavo", cli="target/release/pavo") as db:
+    print(db.info())
+    with db.pages("MATCH (v:V) RETURN v.id", page_size=32) as pages:
+        for page in pages:
+            print(page.rows)
+            break  # 离开上下文时取消后续批次
+```
+
+`query` 收集所有批次。加 `explain=True` 查看计划。写会话可用 `pin()`、`set("V", "score", [{"key": 1, "value": 42}])`、`query(..., pinned=True)` 和 `unpin()` 核对前后值。快照只在当前进程有效。
+
+[客户端对照](check_disk_clients.py)使用合成目录和 Node 24，逐项核对查询、计划、参数、分页、取消、写后读与错误恢复。下列[查看器](inspect_disk.py)把查询文本、结果和可折叠执行计划保存在本地 HTML，默认截取前 100 行。文件包含真实数据，保留在可信目录中。Windows 给程序名加 `.exe`。
+
+```bash
+python3 tools/python/check_disk_clients.py --cli target/release/pavo
+python3 tools/python/inspect_disk.py graph.pavo --cli target/release/pavo --query 'MATCH (v:V) RETURN v.id' --output snapshot.html
 ```

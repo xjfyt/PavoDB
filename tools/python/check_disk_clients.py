@@ -1,0 +1,89 @@
+"""Read, page, cancel, recover and reprice on two identical disposable catalogs."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from inspect_disk import inspect, table
+from pavodb import DiskSession, PavoError
+
+ALL = "MATCH (n:V) RETURN n.id AS id,n.name AS name,n.score AS score,n.active AS active"
+POINT = "MATCH (n:V {id:$id}) RETURN n.score AS score"
+SEED = """CREATE NODE TABLE V(id INT64 PRIMARY KEY, name STRING, score INT64, active BOOLEAN);
+CREATE (:V {id:1,name:'甲🦚',score:9223372036854775807,active:true}),
+(:V {id:2,name:'B',score:42,active:false}),(:V {id:3,name:'C',score:30});"""
+TS = Path(__file__).resolve().parents[1] / "typescript/disk_consumer.ts"
+
+
+def seed(cli, file):
+    subprocess.run([cli, "--create", file, "--script", "--atomic"], input=SEED.encode(),
+                   check=True, timeout=30, stdout=subprocess.DEVNULL)
+
+
+def rejected(fn, *args, **options):
+    try:
+        fn(*args, **options)
+    except PavoError as e:
+        return e.stage
+    raise RuntimeError("request unexpectedly succeeded")
+
+
+def catalog(cli, path):
+    updates = [{"key": 1, "value": 2**63 - 2}]
+    with DiskSession(path, cli=cli) as read:
+        page = inspect(read, ALL, {}, 1)
+        if "已截断" not in page or "甲🦚" not in page or "<script>" in table(["<script>"], [["<script>"]]):
+            raise RuntimeError("unsafe or unbounded snapshot")
+        result = dict(scan=vars(read.query(ALL)), denied=rejected(read.set, "V", "score", updates),
+                      missing=rejected(read.query, POINT))
+        with read.pages(ALL, page_size=1) as pages:
+            result["pages"] = [page.rows for page in pages]
+        with read.pages(ALL, page_size=1) as pages:
+            result["first"] = next(pages).rows
+        result.update(after=vars(read.query(POINT, {"id": 1})),
+                      budget=rejected(read.query, ALL, steps=1),
+                      recovered=vars(read.query(POINT, {"id": 2})),
+                      plan=vars(read.query(POINT, {"id": 1}, explain=True)))
+    with DiskSession(path, cli=cli, write=True) as writer:
+        writer.pin()
+        receipt = writer.set("V", "score", updates)
+        result.update(revision=receipt["revision"], changed=receipt["changed"],
+                      before=vars(writer.query(POINT, {"id": 1}, pinned=True)),
+                      now=vars(writer.query(POINT, {"id": 1})), audits=writer.info()["audits"])
+        writer.unpin()
+    return result
+
+
+def check(cli):
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = [Path(tmp) / (s + "图🦚.pavo") for s in ("py", "ts")]
+        seed(cli, a)
+        shutil.copyfile(a, b)
+        py = catalog(cli, a)
+        raw = subprocess.check_output(["node", TS, cli, b], timeout=90,
+                                      input=json.dumps(dict(all=ALL, point=POINT)).encode())
+        ts = json.loads(raw, object_hook=lambda o: int(o["i64"]) if list(o) == ["i64"] else o)
+        # Exact JSON type comparison (Python considers true == 1).
+        if json.dumps(py, sort_keys=True) != json.dumps(ts, sort_keys=True):
+            raise RuntimeError((py, ts))
+        rows = [[1, "甲🦚", 2**63 - 1, True], [2, "B", 42, False], [3, "C", 30, None]]
+        if not (py["scan"]["rows"] == rows and py["pages"] == [[row] for row in rows]
+                and py["first"] == [rows[0]] and py["after"] == py["before"]
+                and py["before"]["rows"] == [[2**63-1]] and py["now"]["rows"] == [[2**63-2]]
+                and py["recovered"]["rows"] == [[42]] and py["plan"]["rows"]
+                and py["revision"] == py["changed"] == py["audits"] == 1
+                and (py["denied"], py["missing"], py["budget"]) == ("transaction", "bind", "budget")):
+            raise RuntimeError(py)
+        for path in (a, b):
+            with DiskSession(path, cli=cli) as db:
+                if vars(db.query(POINT, {"id": 1})) != py["now"]:
+                    raise RuntimeError("reopen mismatch")
+        return py
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", type=Path, required=True)
+    print(json.dumps(check(parser.parse_args().cli.resolve()), sort_keys=True))

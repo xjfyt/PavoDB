@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional, Union
 
-__all__ = ["PavoError", "Prepared", "Result", "Session"]
+__all__ = ["DiskSession", "PavoError", "Prepared", "Result", "Session"]
 PathLike = Union[str, os.PathLike]
 Options = Optional[dict[str, Any]]
 _MAX_REQUEST = 4 * 1024 * 1024
@@ -106,7 +106,73 @@ def _decode(frame: bytes, token: int, in_tx: bool) -> dict:
     return data
 
 
-class Session:
+class _Child:
+    """One blocking JSONL connection. Retire both ends on transport failure."""
+
+    def _check_owner(self) -> None:
+        if threading.current_thread() is not self._owner or self._pid != os.getpid():
+            raise RuntimeError("a session cannot be shared across threads or processes")
+
+    def _dispose(self) -> None:
+        self._check_owner()
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        # Close stdin first so a healthy idle runner exits via EOF. Never flush a
+        # broken frame after a timeout or interruption.
+        try:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        finally:
+            proc.stdout.close()
+
+    def _exchange(self, op, data, decode):
+        proc = self._proc
+        if proc is None:
+            raise RuntimeError("session is closed")
+        # A stalled write can also block the caller, so guard both pipe directions.
+        expired = threading.Event()
+
+        def interrupt():
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(self._timeout, interrupt)
+        timer.daemon = True
+        uncertain = " Commit outcome unknown; reopen and check before retrying." if op in ("commit", "set") else ""
+        try:
+            timer.start()
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                frame = proc.stdout.readline(_MAX_FRAME + 1)
+            finally:
+                timer.cancel()
+                timer.join()
+            if expired.is_set():
+                raise TimeoutError()
+            return decode(frame)
+        except (ValueError, RecursionError, OSError) as error:
+            proc.kill()
+            self._dispose()
+            if expired.is_set():
+                raise PavoError("timeout", f"{op} timed out.{uncertain}") from error
+            raise PavoError("transport", f"{op} failed.{uncertain}") from error
+        except PavoError:
+            raise
+        except BaseException:
+            proc.kill()
+            self._dispose()
+            raise
+
+class Session(_Child):
     """One runner, file owner and thread. Use as a context manager.
 
     Queries are read-only unless wrapped in transaction(read_only=False).
@@ -167,10 +233,6 @@ class Session:
             self._dispose()
             raise
 
-    def _check_owner(self) -> None:
-        if threading.current_thread() is not self._owner or self._pid != os.getpid():
-            raise RuntimeError("a session cannot be shared across threads or processes")
-
     def _ready(self) -> None:
         self._check_owner()
         if self._proc is None:
@@ -187,26 +249,6 @@ class Session:
             self.close()
         else:
             self._dispose()
-
-    def _dispose(self) -> None:
-        self._check_owner()
-        proc, self._proc = self._proc, None
-        if proc is None:
-            return
-        # Close stdin first so a healthy idle runner exits via EOF. Never flush a
-        # broken frame after a timeout or interruption.
-        try:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        finally:
-            proc.stdout.close()
 
     def close(self) -> None:
         """Release the runner. Dropping an outstanding transaction rolls it back."""
@@ -226,41 +268,8 @@ class Session:
                           separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
         if len(data) > _MAX_REQUEST:
             raise ValueError("request exceeds 4 MiB")
-        # A stalled write can also block the caller, so guard both pipe directions.
-        expired = threading.Event()
-
-        def interrupt():
-            expired.set()
-            proc.kill()
-
-        timer = threading.Timer(self._timeout, interrupt)
-        timer.daemon = True
-        uncertain = " Commit outcome unknown; reopen and check before retrying." if op == "commit" else ""
-        try:
-            timer.start()
-            try:
-                proc.stdin.write(data)
-                proc.stdin.flush()
-                frame = proc.stdout.readline(_MAX_FRAME + 1)
-            finally:
-                timer.cancel()
-                timer.join()
-            if expired.is_set():
-                raise TimeoutError()
-            expected = op == "begin" or (self._in_tx and op not in ("close", "commit", "rollback"))
-            return _decode(frame, self._seq, expected)
-        except (ValueError, RecursionError, OSError) as error:
-            proc.kill()
-            self._dispose()
-            if expired.is_set():
-                raise PavoError("timeout", f"{op} timed out.{uncertain}") from error
-            raise PavoError("transport", f"{op} failed.{uncertain}") from error
-        except PavoError:
-            raise
-        except BaseException:
-            proc.kill()
-            self._dispose()
-            raise
+        expected = op == "begin" or (self._in_tx and op not in ("close", "commit", "rollback"))
+        return self._exchange(op, data, lambda frame: _decode(frame, self._seq, expected))
 
     @contextmanager
     def transaction(self, *, read_only: bool = True) -> Iterator[Session]:
@@ -349,3 +358,142 @@ class Session:
         except BaseException:
             self._failed = self._in_tx
             raise
+
+
+def _disk_frame(raw: bytes) -> dict:
+    if not raw.endswith(b"\n") or len(raw) > _MAX_FRAME:
+        raise ValueError("invalid disk frame")
+    frame = json.loads(raw.decode("utf-8"))
+    if not isinstance(frame, dict):
+        raise ValueError("invalid disk response")
+    kind = frame.get("type")
+    if kind == "error" and isinstance(frame.get("code"), str) and isinstance(frame.get("message"), str):
+        raise PavoError(frame["code"], frame["message"])
+    if kind == "done" and type(frame.get("revision")) is int:
+        return frame
+    if kind == "batch":
+        columns, rows = frame.get("columns"), frame.get("rows")
+        if (isinstance(columns, list) and all(isinstance(c, str) for c in columns)
+                and isinstance(rows, list)
+                and all(isinstance(r, list) and len(r) == len(columns) for r in rows)):
+            return frame
+    raise ValueError("invalid disk response")
+
+
+class DiskSession(_Child):
+    """One trusted indexed v2 file. Reads use a single audited handle."""
+
+    def __init__(self, path: PathLike, *, cli: PathLike, write: bool = False,
+                 max_graph_bytes: Optional[int] = None, timeout: float = 120):
+        db = Path(path).absolute()
+        if db.is_symlink() or not db.is_file():
+            raise ValueError("expected an existing regular database file")
+        if type(write) is not bool or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("invalid write or timeout")
+        args = [str(Path(cli).absolute()), "--disk-session", str(db)]
+        if write:
+            args.append("--write")
+        if max_graph_bytes is not None:
+            if type(max_graph_bytes) is not int or not 1 <= max_graph_bytes <= 2**32:
+                raise ValueError("invalid graph capacity")
+            args.extend(["--max-graph-bytes", str(max_graph_bytes)])
+        self._owner = threading.current_thread()
+        self._pid, self._timeout, self._busy = os.getpid(), timeout, False
+        self._proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+        try:
+            self.info()
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self) -> DiskSession:
+        self._available()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._dispose()
+
+    def _available(self):
+        self._check_owner()
+        if self._proc is None or self._busy:
+            raise RuntimeError("session closed or already streaming")
+
+    def _send(self, op, **fields):
+        self._check_owner()
+        _value(fields)
+        line = json.dumps(dict(fields, op=op), ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        if len(line) > 1024 * 1024:
+            raise ValueError("request exceeds 1 MiB")
+        return self._exchange(op, line, _disk_frame)
+
+    def _done(self, op, **fields):
+        self._available()
+        result = self._send(op, **fields)
+        if result["type"] != "done":
+            self.close()
+            raise PavoError("transport", "expected completion")
+        return result
+
+    def info(self):
+        return self._done("info")
+
+    def pin(self):
+        return self._done("pin")
+
+    def unpin(self):
+        return self._done("unpin")
+
+    def set(self, label: str, field: str, updates: list[dict]):
+        return self._done("set", label=label, field=field, updates=updates)
+
+    @contextmanager
+    def pages(self, query: str, params: Options = None, *, page_size: int = 256,
+              pinned: bool = False, explain: bool = False, steps: Optional[int] = None,
+              byte_limit: Optional[int] = None) -> Iterator[Iterator[Result]]:
+        """Closing the context cancels a pending batch and consumes its reply."""
+        self._available()
+        fields = dict(query=query, params=_params(params), batchRows=page_size, pinned=pinned)
+        if steps is not None:
+            fields["steps"] = steps
+        if byte_limit is not None:
+            fields["bytes"] = byte_limit
+
+        def stream():
+            frame = self._send("explain" if explain else "query", **fields)
+            while frame["type"] == "batch":
+                try:
+                    yield Result(frame["columns"], frame["rows"])
+                except GeneratorExit:
+                    if self._proc is not None:
+                        try:
+                            self._send("cancel")
+                        except PavoError as error:
+                            if error.stage != "cancelled":
+                                raise
+                        else:
+                            self.close()
+                            raise PavoError("transport", "missing cancellation")
+                    raise
+                frame = self._send("next")
+
+        it = stream()
+        self._busy = True
+        try:
+            yield it
+        finally:
+            try:
+                it.close()
+            finally:
+                self._busy = False
+
+    def query(self, query: str, params: Options = None, **options) -> Result:
+        result = Result([], [])
+        with self.pages(query, params, **options) as pages:
+            for page in pages:
+                result.columns = page.columns
+                result.rows.extend(page.rows)
+        return result
