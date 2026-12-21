@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 mod communities;
+mod refresh;
 mod saved;
 pub use communities::Community;
+pub use refresh::{RefreshIndex, RefreshPhase, RefreshStatus, SearchScope};
 const FORMAT: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +237,24 @@ impl Projection {
     }
 }
 
+impl Coverage {
+    fn complete(owner: &Knowledge, view: &View, rules: &RuleSet, projection: &Projection) -> Self {
+        let seq = owner.head().seq;
+        Self {
+            format: FORMAT,
+            view: view.clone(),
+            checkpoint: owner.head().clone(),
+            rules: rules.clone(),
+            lexical: seq,
+            vector: seq,
+            reasoning: seq,
+            communities: seq,
+            dimension: projection.dimension,
+            documents: projection.documents.len(),
+        }
+    }
+}
+
 impl Knowledge {
     /// Exact, current-scope fallback. No HNSW, rule or community materialization.
     pub fn search_exact(
@@ -269,19 +289,7 @@ impl Knowledge {
     ) -> Result<(KnowledgeIndex, ProofRefresh)> {
         rules.check()?;
         let projection = Projection::new(self, view, b)?;
-        let seq = self.head().seq;
-        let coverage = Coverage {
-            format: FORMAT,
-            view: view.clone(),
-            checkpoint: self.head().clone(),
-            rules: rules.clone(),
-            lexical: seq,
-            vector: seq,
-            reasoning: seq,
-            communities: seq,
-            dimension: projection.dimension,
-            documents: projection.documents.len(),
-        };
+        let coverage = Coverage::complete(self, view, rules, &projection);
         let s = projection.db.session();
         let search = match path {
             Some(dir) => saved::open(dir, &s, &coverage, b)?,
