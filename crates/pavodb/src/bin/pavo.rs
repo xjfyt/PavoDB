@@ -1,4 +1,6 @@
 //! PavoDB's local CLI. The legacy stdin protocol still uses one statement per line.
+#[path = "pavo/disk_session.rs"]
+mod disk_session;
 #[path = "pavo/format.rs"]
 mod format;
 #[path = "pavo/indexes.rs"]
@@ -17,6 +19,7 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] [--max-open-records N] --copy SOURCE NEW_DIRECTORY
+pavo --disk-session DATABASE [--write] [--max-graph-bytes N]
 pavo --disk-query DATABASE -c QUERY [--explain | --batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
@@ -25,6 +28,8 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --create             Create a new database, failing if the path exists
   --existing           Open an existing database, never create on a typo
   --read-only          Open an existing database without writing or recovery
+  --version            Print package version and exit
+  --disk-session       Audited local v2 JSONL session, read-only unless --write
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
   --explain            Show the disk plan without visiting records
   --batch-rows N       Emit JSON batches followed by a completion record on success
@@ -433,6 +438,13 @@ fn run() -> Result<()> {
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
         return Ok(());
+    }
+    if matches!(args.as_slice(), [flag] if flag == "--version") {
+        println!("pavo {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "--disk-session") {
+        return disk_session::run(&args[1..]);
     }
     if args.first().is_some_and(|s| s == "--records") {
         return records::run(&args[1..]);

@@ -1,0 +1,48 @@
+# 按需磁盘会话
+
+> **对应代码** — [命令行](../../crates/pavodb/src/bin/pavo/disk_session.rs) · [回归用例](../../crates/pavodb/tests/disk_session.rs)
+> **维护提示** — 修改帧、快照、审计或写入规则时同步客户端与进程验证
+> **最后验证** — 2026-12-21
+
+## 一、打开与关闭
+
+`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。用 `pavo --version` 查看程序版本。不要向网络开放，也不要与其他写者共享目录。
+
+默认只读，按 [RecordReader](../../prototypes/storage/README.md) 打开，不能创建或修复。显式 `--write` 由 [PointWriter](../../prototypes/storage/TRANSACTIONS.md) 独占现有文件。两种模式均在首条请求前完整校验一次实体、端点和索引，失败在标准错误报告并以非零状态退出。旧 v2 缺少索引时，先在关闭的副本上执行 `pavo --indexes rebuild DATABASE`。不切换整图加载。写模式还要求目录不含额外约束，至多 1,024 张表和 1 MiB 表定义。
+
+默认逻辑值容量为 256 MiB。64 位系统可显式增至 4 GiB。打开审计不使用单次请求的步数或解码预算，可能持续数十秒。内存上限须另用操作系统控制。
+
+## 二、逐行交换
+
+标准输入与输出均为 UTF-8 JSON，每帧以 LF 结束。输入行最多 1 MiB，不计 LF。串行处理，无启动帧。先发 `info` 确认就绪。在两次请求之间关闭输入即正常退出。以下示例假定表 `V` 有整数主键 `id` 和非索引字段 `score`，节点 1 当前分数为 10。
+
+```jsonl
+{"op":"info"}
+{"op":"pin"}
+{"op":"set","label":"V","field":"score","updates":[{"key":1,"value":11}]}
+{"op":"query","query":"MATCH (v:V {id:$id}) RETURN v.score AS score","params":{"id":1},"pinned":true}
+{"op":"next"}
+{"op":"query","query":"MATCH (v:V {id:$id}) RETURN v.score AS score","params":{"id":1}}
+{"op":"next"}
+{"op":"unpin"}
+```
+
+实际客户端应等上一个回应再发下一帧。每个操作以 `{"type":"done","revision":0}` 或 `{"type":"error","code":"bind","message":"..."}` 结束。额外字段由操作决定。整数按 JSON 数字原样传输，调用方应支持有符号 64 位整数。
+
+- `info` 返回 `format`、`epoch`、`nodes`、`edges`、`logicalBytes`、`writable`、`hasIndexes`、`propertyIndexes`、`openMs`（打开及完整审计合计）、`audits`、`pinnedRevision`（未固定时为 null）及 `limits`。打开后不再次执行全图审计。
+- `revision` 是进程内版本，打开从 0 开始。每次实际修改一个或多个节点的成功批次加一。只读或无变化不递增。不能跨重开比较，也不能替代持久提交凭证。
+- `pin` 固定当前版本，重复固定报错。`unpin` 释放。固定将延迟旧磁盘页复用，读取后应尽快释放。示例中的两次查询分别返回 10 和 11，对应版本 0 与 1。
+- `set` 仅在写模式可用。`updates` 每次 1 至 4096 项，按表主键的实际类型给出互异的 `key`。只能更新同一标签下已存在节点的同一个非空、非主键、无索引 INT64 属性，前后 JSON 字节宽度须相同。整批一次同步提交，返回 `changed`（实际变化行数）和 `encodedBytes`。提交前检查失败不公布前缀。若提交阶段存储报错、进程异常退出或应答丢失，关闭并重开核对目标行，禁止按缺少应答推定未提交。
+
+## 三、批次与错误恢复
+
+`query` 和 `explain` 传 `query` 字符串，可选 `params` 对象与 `pinned` 布尔值。默认读最新版本。语句范围见[磁盘 Cypher](../../crates/pavodb/DISK_QUERY.md)。Rust 调用方可用 `DiskQuery::from_reader` 借用已有读取器，审计由调用方负责。
+
+每批输出 `{"type":"batch","columns":["score"],"rows":[[10]]}`。空集也有列头。查询 `batchRows` 默认 256，范围 1 至 4096。解释计划始终一批，列为 `operator`、`detail` 和 `estimatedReads`。每批包括最后一批都必须回复以下之一。
+
+- `{"op":"next"}` 继续下批或接收终态。
+- `{"op":"cancel"}` 取消当前读取并接收 `cancelled` 错误。无法中断正在计算的首批、打开审计或同步写入。
+
+到达 `done` 前全部结果暂定。中途遇到错误须丢弃已收批次。除传输故障外，错误后可继续发新请求。缺参为 `bind`，只读写入为 `transaction`，不支持的查询形状为 `unsupported`，错误帧和错误应答为 `protocol`。错误应答会被消费，不作为下一请求。
+
+`query`、`explain` 和 `set` 各可设 `steps` 与 `bytes`，默认 200 万步和 128 MiB 累计计费字节。超限返回 `budget`。同一操作内跨批共享计数，下一个请求重新计费。预算无法限制缓冲区实际分配、标准输出阻塞、固定快照的磁盘增长或操作系统缓存。

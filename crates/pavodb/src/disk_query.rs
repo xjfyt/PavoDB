@@ -22,6 +22,11 @@ impl DiskQuery {
         Ok(Self(RecordReader::open_with_options(path, options)?))
     }
 
+    /// Query an existing reader, for example after auditing its indexes.
+    pub fn from_reader(reader: &RecordReader) -> SnapshotQuery<'_> {
+        SnapshotQuery(reader)
+    }
+
     /// Read a pinned [PointSnapshot] in place without opening the file again
     /// or acquiring a writer lease. The view stays on this revision even when
     /// the owner commits changes. Acquire a fresh snapshot to see them.

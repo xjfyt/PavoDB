@@ -1,0 +1,332 @@
+//! Interactive, half-duplex JSONL over a single local v2 file owner.
+//! A batch is provisional until its consumer acknowledges it and sees done.
+use pavodb::{
+    Budget, DiskQuery, Error, Output, Params, PointSnapshot, PointWriter, RecordReader, Result,
+    StoreOptions, Value, json,
+};
+use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::time::Instant;
+
+const FRAME: usize = 1024 * 1024;
+const STEPS: usize = 2_000_000;
+const BYTES: usize = 128 * 1024 * 1024;
+const MAX_ROWS: usize = 4096;
+
+fn protocol(message: &str) -> Error {
+    Error::new("protocol", message)
+}
+
+fn transport(err: io::Error) -> Error {
+    Error::new("io", err.to_string())
+}
+
+fn object(value: Value) -> Result<Params> {
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(protocol("expected a JSON object")),
+    }
+}
+
+fn string(map: &mut Params, name: &str) -> Result<String> {
+    match map.remove(name) {
+        Some(Value::String(value)) => Ok(value),
+        _ => Err(protocol(&format!("expected string {name}"))),
+    }
+}
+
+fn number(map: &mut Params, name: &str, default: usize) -> Result<usize> {
+    match map.remove(name) {
+        None => Ok(default),
+        Some(n) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| protocol(&format!("expected nonnegative integer {name}"))),
+    }
+}
+
+fn complete(map: &Params) -> Result<()> {
+    if map.is_empty() {
+        Ok(())
+    } else {
+        Err(protocol("unexpected field"))
+    }
+}
+
+fn budget(map: &mut Params) -> Result<Budget> {
+    Ok(Budget::new(
+        number(map, "steps", STEPS)?,
+        number(map, "bytes", BYTES)?,
+    ))
+}
+
+struct Channel<R, W> {
+    input: R,
+    output: W,
+}
+
+impl<R: BufRead, W: Write> Channel<R, W> {
+    fn send(&mut self, frame: Value) -> Result<()> {
+        writeln!(self.output, "{frame}").map_err(transport)?;
+        self.output.flush().map_err(transport)
+    }
+
+    fn receive(&mut self) -> Result<Option<Params>> {
+        let mut raw = Vec::new();
+        let len = (&mut self.input)
+            .take((FRAME + 1) as u64)
+            .read_until(b'\n', &mut raw)
+            .map_err(transport)?;
+        if len == 0 {
+            return Ok(None);
+        }
+        // Never treat a truncated final write as an accepted request.
+        if raw.pop() != Some(b'\n') {
+            self.input.skip_until(b'\n').map_err(transport)?;
+            return Err(protocol("expected a newline-terminated frame up to 1 MiB"));
+        }
+        let json = std::str::from_utf8(&raw).map_err(|_| protocol("expected UTF-8"))?;
+        object(json.parse().map_err(|_| protocol("invalid JSON"))?).map(Some)
+    }
+
+    fn deliver(&mut self, batch: Output, budget: &Budget) -> Result<()> {
+        // Move each cell into the reply, avoiding an extra copy of a full batch.
+        let mut frame = json!({"type":"batch","columns":batch.columns});
+        frame["rows"] = Value::Array(batch.rows.into_iter().map(Value::Array).collect());
+        self.send(frame)?;
+        let mut ack = self
+            .receive()?
+            .ok_or_else(|| Error::new("io", "disconnected before acknowledgement"))?;
+        let op = string(&mut ack, "op")?;
+        complete(&ack)?;
+        match op.as_str() {
+            "next" => Ok(()),
+            "cancel" => {
+                budget.cancel();
+                budget.check()
+            }
+            _ => Err(protocol("expected next or cancel after each batch")),
+        }
+    }
+}
+
+enum Owner<'a> {
+    Read(&'a RecordReader),
+    Write(&'a PointWriter),
+}
+
+enum View<'a> {
+    Read(&'a RecordReader),
+    Snapshot(PointSnapshot<'a>),
+}
+
+impl View<'_> {
+    fn reader(&self) -> &RecordReader {
+        match self {
+            Self::Read(reader) => reader,
+            Self::Snapshot(snapshot) => snapshot,
+        }
+    }
+}
+
+impl<'a> Owner<'a> {
+    fn current(&self) -> Result<View<'a>> {
+        match self {
+            Self::Read(reader) => Ok(View::Read(reader)),
+            Self::Write(writer) => writer.snapshot().map(View::Snapshot),
+        }
+    }
+}
+
+struct Session<'a> {
+    owner: Owner<'a>,
+    // Redb holds superseded pages until unpin. Keep at most one old view.
+    pinned: Option<(u64, View<'a>)>,
+    revision: u64,
+    open_ms: f64,
+    options: StoreOptions,
+}
+
+impl Session<'_> {
+    fn info(&self) -> Result<Value> {
+        let view = self.owner.current()?;
+        let reader = view.reader();
+        let info = reader.info();
+        let properties = reader.property_indexes().map(|(table,field,non_null,distinct)|
+            json!({"table":table,"field":field,"nonNull":non_null,"distinct":distinct})
+        ).collect::<Vec<_>>();
+        Ok(json!({
+            "type":"done","revision":self.revision,"pinnedRevision":self.pinned.as_ref().map(|p| p.0),
+            "format":2,"epoch":info.epoch,"nodes":info.nodes,"edges":info.edges,
+            "logicalBytes":info.logical_bytes,"writable":matches!(self.owner,Owner::Write(_)),
+            "hasIndexes":reader.has_indexes(),"propertyIndexes":properties,
+            "openMs":self.open_ms,"audits":1,
+            "limits":{"maxGraphBytes":self.options.max_graph_bytes(),"frameBytes":FRAME,
+                "defaultSteps":STEPS,"defaultBytes":BYTES,"maxBatchRows":MAX_ROWS,
+                "maxUpdates":PointWriter::MAX_BATCH_ROWS,"maxPins":1,
+                "write":"same-width non-null unindexed non-key INT64 on distinct existing nodes"}
+        }))
+    }
+
+    fn set(&mut self, mut request: Params) -> Result<Value> {
+        let Owner::Write(writer) = self.owner else {
+            return Err(Error::new("transaction", "read-only disk session"));
+        };
+        let label = string(&mut request, "label")?;
+        let field = string(&mut request, "field")?;
+        let budget = budget(&mut request)?;
+        let Some(Value::Array(rows)) = request.remove("updates") else {
+            return Err(protocol("expected updates array"));
+        };
+        complete(&request)?;
+        if !(1..=PointWriter::MAX_BATCH_ROWS).contains(&rows.len()) {
+            return Err(protocol("expected 1..4096 updates"));
+        }
+        let mut updates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut fields = object(row)?;
+            let key = fields
+                .remove("key")
+                .ok_or_else(|| protocol("missing key"))?;
+            let value = fields
+                .remove("value")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| protocol("expected INT64 value"))?;
+            complete(&fields)?;
+            updates.push((key, value));
+        }
+        let stats = writer.set_i64_batch(&label, &field, &updates, &budget)?;
+        self.revision += u64::from(stats.changed_records != 0);
+        Ok(json!({"type":"done","revision":self.revision,
+            "changed":stats.changed_records,"encodedBytes":stats.encoded_bytes}))
+    }
+
+    fn request(
+        &mut self,
+        mut request: Params,
+        io: &mut Channel<impl BufRead, impl Write>,
+    ) -> Result<Value> {
+        let op = string(&mut request, "op")?;
+        let mut revision = self.revision;
+        match op.as_str() {
+            "info" => {
+                complete(&request)?;
+                return self.info();
+            }
+            "pin" => {
+                complete(&request)?;
+                if self.pinned.is_some() {
+                    return Err(protocol("snapshot already pinned"));
+                }
+                self.pinned = Some((revision, self.owner.current()?));
+            }
+            "unpin" => {
+                complete(&request)?;
+                self.pinned = None;
+            }
+            "set" => return self.set(request),
+            "query" | "explain" => {
+                let query = string(&mut request, "query")?;
+                let params = request
+                    .remove("params")
+                    .map(object)
+                    .transpose()?
+                    .unwrap_or_default();
+                let batch = number(&mut request, "batchRows", 256)?;
+                if !(1..=MAX_ROWS).contains(&batch) {
+                    return Err(protocol("expected batchRows in 1..4096"));
+                }
+                let budget = budget(&mut request)?;
+                let current;
+                let view = match request.remove("pinned") {
+                    None | Some(Value::Bool(false)) => {
+                        current = self.owner.current()?;
+                        &current
+                    }
+                    Some(Value::Bool(true)) => {
+                        let (previous, snapshot) = self
+                            .pinned
+                            .as_ref()
+                            .ok_or_else(|| protocol("no pinned snapshot"))?;
+                        revision = *previous;
+                        snapshot
+                    }
+                    _ => return Err(protocol("expected boolean pinned")),
+                };
+                complete(&request)?;
+                let reader = DiskQuery::from_reader(view.reader());
+                if op == "explain" {
+                    io.deliver(reader.explain(&query, params, &budget)?, &budget)?;
+                } else {
+                    reader.execute_batches(&query, params, &budget, batch, |rows| {
+                        io.deliver(rows, &budget)
+                    })?;
+                }
+            }
+            _ => return Err(protocol("unknown operation")),
+        }
+        Ok(json!({"type":"done","revision":revision}))
+    }
+
+    fn serve(mut self, mut io: Channel<impl BufRead, impl Write>) -> Result<()> {
+        loop {
+            let reply = match io.receive() {
+                Ok(None) => break,
+                Ok(Some(request)) => self.request(request, &mut io),
+                Err(err) => Err(err),
+            };
+            match reply {
+                Ok(frame) => io.send(frame)?,
+                Err(e) if e.stage == "io" => return Err(e),
+                Err(e) => io.send(json!({"type":"error","code":e.stage,"message":e.message}))?,
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn run(args: &[String]) -> super::Result<()> {
+    let [path, flags @ ..] = args else {
+        return Err("--disk-session requires a database".into());
+    };
+    if path.is_empty() || path == ":memory:" || path.starts_with("--") {
+        return Err("expected an existing v2 database path".into());
+    }
+    let mut write = false;
+    let mut options = None;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--write" if !write => write = true,
+            "--max-graph-bytes" if options.is_none() => {
+                options = Some(StoreOptions::new(
+                    flags.next().ok_or("missing graph size limit")?.parse()?,
+                )?)
+            }
+            _ => return Err(format!("invalid or duplicate option: {flag}").into()),
+        }
+    }
+    let options = options.unwrap_or_default();
+    let budget = Budget::new(usize::MAX, usize::MAX);
+    let start = Instant::now();
+    let (reader, writer);
+    let owner = if write {
+        writer = PointWriter::open_with_options(path, options, &budget)?;
+        Owner::Write(&writer)
+    } else {
+        reader = RecordReader::open_with_options(path, options)?;
+        reader.verify_indexes(&budget)?;
+        Owner::Read(&reader)
+    };
+    Session {
+        owner,
+        pinned: None,
+        revision: 0,
+        open_ms: start.elapsed().as_secs_f64() * 1000.0,
+        options,
+    }
+    .serve(Channel {
+        input: io::stdin().lock(),
+        output: BufWriter::new(io::stdout().lock()),
+    })?;
+    Ok(())
+}
