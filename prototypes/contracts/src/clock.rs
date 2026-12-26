@@ -46,14 +46,17 @@ impl Budget {
     /// Embedded sessions supply their own transaction start at dispatch.
     #[doc(hidden)]
     pub fn for_statement(&self, transaction: Option<SystemTime>) -> Self {
-        Self(self.0.clone(), Times::start(transaction))
+        Self {
+            times: Times::start(transaction),
+            ..self.clone()
+        }
     }
 
     #[doc(hidden)]
     pub fn time(&self, source: TemporalClock) -> SystemTime {
         match source {
-            TemporalClock::Transaction => self.1.transaction,
-            TemporalClock::Statement => self.1.statement,
+            TemporalClock::Transaction => self.times.transaction,
+            TemporalClock::Statement => self.times.statement,
             TemporalClock::Realtime => SystemTime::now(),
         }
     }
@@ -74,6 +77,9 @@ fn attaching_time_does_not_renew_work_or_memory_or_detach_cancellation() {
     b.charge(120).unwrap();
     assert_eq!(b.tick(3).unwrap_err().stage, "budget");
     assert_eq!(a.charge(9).unwrap_err().stage, "budget");
+    let (scoped, usage) = outer.metered();
+    scoped.for_statement(None).tick(1).unwrap();
+    assert_eq!(usage.used(), (1, 0));
     outer.cancel();
     assert_eq!(a.check().unwrap_err().stage, "cancelled");
     assert_eq!(b.check().unwrap_err().stage, "cancelled");
