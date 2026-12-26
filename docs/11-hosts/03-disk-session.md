@@ -48,3 +48,29 @@
 到达 `done` 前全部结果暂定。中途遇到错误须丢弃已收批次。除传输故障或提交结果不明外，错误后可继续发新请求。缺参为 `bind`，只读写入为 `transaction`，不支持的查询形状为 `unsupported`，错误帧和错误应答为 `protocol`。错误应答会被消费，不作为下一请求。
 
 `query`、`explain` 和 `set` 各可设 `steps` 与 `bytes`，默认 200 万步和 128 MiB 累计计费字节。超限返回 `budget`。同一操作内跨批共享计数，下一个请求重新计费。预算无法限制缓冲区实际分配、标准输出阻塞、固定快照的磁盘增长或操作系统缓存。
+
+## 四、Linux 批写空间不足演练
+
+[演练程序](../../tools/python/check_disk_space.py)逐一验证 CLI 原始回执、Python 和 [TypeScript 客户端](../../tools/typescript/disk_space.ts)。每次在新库建立 1024 个节点，先固定快照，再耗尽专用内存盘的可用空间，尝试一次等宽整数批写。检查系统错误 28、提交状态不明和会话关闭。释放填充文件后，重开逐键核对。只接受全旧或全新，只有全旧才重试，最后再次重开确认。存储错误的诊断文本只用于本次故障确认，应用判断以提交状态字段为准。
+
+这是单独运行的演练。使用 Linux、Python 3.9 以上、Node.js 24 和本机编译的 `pavo`。在允许私有挂载命名空间的测试机上，以普通用户在仓库根目录运行。下例仅用特权建立临时挂载，实际测试切回原用户。挂载随命名空间退出而释放。不要指定现有数据目录。
+
+```bash
+(
+  set -eu
+  test "$(id -u)" -ne 0
+  cli=$(realpath target/release/pavo)
+  probe=$(realpath tools/python/check_disk_space.py)
+  py=$(command -v python3)
+  node=$(command -v node)
+  work=$(mktemp -d /var/tmp/pavo-session.XXXXXXXXXX)
+  trap 'rmdir -- "$work"' EXIT
+  sudo unshare --mount --propagation private sh -ec '
+    mount -t tmpfs -o "size=24m,uid=$1,gid=$2,mode=0700,nosuid,nodev,noexec" pavo-session-enospc "$4"
+    cd "$4"
+    exec runuser -u "$3" -- env PATH="$5:/usr/bin:/bin" TMPDIR="$4" "$6" -B "$7" --cli "$8"
+  ' _ "$(id -u)" "$(id -g)" "$(id -un)" "$work" "$(dirname "$node")" "$py" "$probe" "$cli"
+)
+```
+
+启动时检查测试用户、目录所有者和权限、空目录、挂载类型、来源名称及 24 MiB 容量。普通单元测试只验证[保护条件](../../tools/python/test_disk_space.py)，不会写满任何卷。该场景覆盖限定容量的内存文件系统，未模拟设备掉电。
