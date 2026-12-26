@@ -183,13 +183,41 @@ impl Packed {
         ] {
             budget.check()?;
             self.keys.sort_unstable();
-            for key in &mut self.keys {
+            let mut cursor = None;
+            let mut keys = self.keys.iter_mut().peekable();
+            while let Some(key) = keys.next() {
                 budget.check()?;
                 let node = *key >> Self::SHIFT;
                 let offset = (*key >> Self::NODE_BITS) & Self::OFFSET;
                 // push() obtained this offset by checked subtraction from
                 // an actual u64 ID. Reconstructing it cannot overflow.
-                check_key(table, name, (node, self.first + offset))?;
+                let expected = (node, self.first + offset);
+                let more = keys.peek().is_some_and(|k| **k >> Self::SHIFT == node);
+                // IDs in a batch increase even across holes. Seek once per run,
+                // stop at its last expected key and point-check singletons.
+                if more && cursor.is_none() {
+                    cursor = Some(
+                        table
+                            .lower_bound(std::ops::Bound::Included(expected))
+                            .map_err(storage)?,
+                    );
+                    budget.check()?;
+                }
+                if let Some(scan) = &mut cursor {
+                    let actual = scan.next().map_err(storage)?.map(|(k, _)| k.value());
+                    if actual != Some(expected) {
+                        // A stray key could precede a real one. Check the exact
+                        // key to preserve the missing-ID diagnostic and reseek.
+                        cursor = None;
+                        budget.check()?;
+                    }
+                }
+                if cursor.is_none() {
+                    check_key(table, name, expected)?;
+                }
+                if !more {
+                    cursor = None;
+                }
                 if out {
                     *key = (*key << Self::SHIFT) | (offset << Self::NODE_BITS) | node;
                 }

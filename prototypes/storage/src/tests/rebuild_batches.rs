@@ -404,3 +404,75 @@ fn profiled_audit_accounts_for_every_edge_and_charges_the_same_budget() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn packed_audit_matches_point_checks_across_pages_batches_and_endpoints() -> Result<()> {
+    // Two 768-edge batches and a five-edge tail. Every full batch has one
+    // outgoing and two incoming runs, each long enough to cross leaf pages.
+    const N: u64 = 1541;
+    let f = Fixture::new();
+    let mut schema = Graph::default();
+    let (a, b) = seed(&mut schema)?;
+    let id = |i: u64| u64::MAX - 2 * (N - 1 - i);
+    let dst = |i: u64| if i & 1 == 0 { a } else { b };
+    let edges = (0..N)
+        .map(|i| {
+            (
+                id(i),
+                json!({"_id":id(i),"_label":"E","_src":a,"_dst":dst(i)}),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut tx = Store::create_new(&f.0)?.begin()?;
+    *tx.graph() = Graph::from_records(schema.epoch, u64::MAX, schema.tables, schema.nodes, edges)?;
+    tx.commit()?;
+    {
+        let r = RecordReader::open(&f.0)?;
+        let (budget, reference) = Budget::default().metered();
+        r.verify_batched(&budget, 0)?;
+        let (steps, bytes) = reference.used();
+        let (budget, measured) = Budget::new(steps, bytes).metered();
+        let mut report = IndexAudit::default();
+        r.audit_with(&budget, 256, Some(&mut report))?;
+        assert_eq!(report.packed_edges, N);
+        assert_eq!(measured.used(), reference.used());
+        for rows in [0, 256] {
+            for limit in [Budget::new(steps - 1, bytes), Budget::new(steps, bytes - 1)] {
+                assert_eq!(r.verify_batched(&limit, rows).unwrap_err().stage, "budget");
+            }
+            let cancelled = Budget::default();
+            cancelled.cancel();
+            assert_eq!(
+                r.verify_batched(&cancelled, rows).unwrap_err().stage,
+                "cancelled"
+            );
+        }
+    }
+    for (name, column) in [("ix1_out", "_src"), ("ix1_in", "_dst")] {
+        for i in [767, 768, 1536, N - 1] {
+            let node = if column == "_src" { a } else { dst(i) };
+            let key = (node, id(i));
+            // An extra key early in the run must not obscure the later
+            // missing edge. Other substitutions keep the ID but move its node.
+            let wrong = if i == 767 {
+                (node, id(3) - 1)
+            } else {
+                (if node == a { b } else { a }, id(i))
+            };
+            substitute_key(&f, name, key, wrong)?;
+            let r = RecordReader::open(&f.0)?;
+            let expected = r.verify_batched(&Budget::default(), 0).unwrap_err();
+            assert_eq!(expected.stage, "storage");
+            assert!(
+                expected.message.contains(column) && expected.message.contains(&id(i).to_string())
+            );
+            assert_eq!(
+                r.verify_batched(&Budget::default(), 256).unwrap_err(),
+                expected
+            );
+            drop(r);
+            substitute_key(&f, name, wrong, key)?;
+        }
+    }
+    Ok(())
+}
