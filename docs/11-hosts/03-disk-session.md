@@ -67,7 +67,7 @@
 
 第一条查询得到两批临时结果，随后是 `code=cancelled` 且 `profile.complete=false` 的错误。必须丢弃这两批。第二条查询成功时，最后的 `done` 带该次读取的 `revision` 和 `profile.complete=true`。失败后仍可读取统计，无法识别的请求和传输中断可能没有终帧或统计。帧超出上限时，回调计数可能包含最后一批未发出的行。
 
-[统计字段](../../crates/pavodb/DISK_QUERY.md)与 Rust 一致。`timing=true` 时，`consumerNs` 包括输出和等待每次确认的时间，`firstRowNs` 是产出首行的时刻，观察时请另计传输时间。启动参数 `--profile-open` 仅控制 `info` 附带首次打开的 [`openAudit`](../../prototypes/storage/INDEX.md)，不改变每条请求的统计开关。提交后再次查询 `info` 也不会重新审计。
+[统计字段](../../crates/pavodb/DISK_QUERY.md)与 Rust 一致。`timing=true` 时，`consumerNs` 包括输出和等待每次确认的时间，`firstRowNs` 是产出首行的时刻，观察时请另计传输时间。启动参数 `--profile-open` 仅控制 `info` 附带首次打开的 [`openAudit`](../../prototypes/storage/INDEX.md)，不改变每条请求的统计开关。提交后再次查询 `info` 也不会重新审计。可用[离线报告](../../tools/bench/profile-report.md)核对完成状态和访问次数。
 
 ## 四、Linux 批写空间不足演练
 
