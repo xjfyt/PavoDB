@@ -151,3 +151,17 @@ python3 tools/bench/compare_sessions.py --workspace large-long-tail --scale larg
 每对先后顺序依次为 AB、BA，至少两对且总对数为偶数。不单独预热，不清系统页缓存。每次使用同一输入，旧程序和新程序都必须支持被测会话协议。驱动逐次核对程序与会话脚本摘要、夹具、请求流、初始信息中除耗时外的字段、审计次数、1,407 项工作量及计量来源。任意命令失败或输入不匹配立即终止，已经写出的单次报告保留，只有全数通过才写 `summary.json`。
 
 汇总给出每个版本打开毫秒数的中位数、两者之比（候选除以基线）、最大内存峰值，以及所有进程都有读取计数时的读取量中位数。逐轮保留总秒数，系统支持时另列存储层读取量。开库计时由 CLI 报告，进程计数覆盖全程。不能把全程字节量当作开库独占的物理读取量，也不能从这一对照推断其他规模或卷的冷启动时间。
+
+## 九、按需查询的统计开销
+
+[对照驱动](profile_sessions.py)每次启动独立的 [Rust 进程](../../crates/pavodb/examples/profile_sessions.rs)。输入为前述已验证、已建索引的工作目录。关闭所有写者。开始和结束都对照源文件、生成规则、标记和程序摘要。Windows 的示例路径末尾增加 `.exe`，也可用 `--worker` 指定已构建的文件。
+
+```bash
+cargo build --release --locked -p pavodb --example profile_sessions
+python3 tools/bench/profile_sessions.py --workspace large-long-tail --scale large \
+  --distribution long-tail --pairs 6 --samples 100 --report profile-large.json
+```
+
+每对先后顺序交替，先普通读取再采集计数，下一对反过来。另有一次独立逐行计时，不混入前两组。每进程限制 128 MiB，完整审计一次，计时范围见[磁盘索引](../../prototypes/storage/INDEX.md)。不清系统缓存。进程内复用一个不可变读取器。每项预热 5 次，默认再测 100 次，逐次核对页、顺序、错误阶段和统计稳定性。包括主键命中与未命中、热点两跳、单入边节点反向再正向两跳、第二页取消、预算拒绝、复用后读取。固定快照跨实际写入另由第八节验证。
+
+`latencyNs` 从调用前至返回，含收集各批，核对结果和编码报告不计入。`firstRowNs` 是驱动收到首个非空批次的时间，和 `profile.timing.firstRowNs` 的产出时刻不同。报告保留逐次数据，按最近秩汇总。开库每组仅六轮，p95 即最大值，不推断尾延迟。`reviewOver5Percent` 列出计数模式相对普通模式中位耗时增加超过 5% 的查询。此项提示复查，不改变正确性结论。比较不同程序的默认路径另用第八节驱动。

@@ -6,13 +6,14 @@ from bench import require
 
 SIZES = {"small": 10_000, "medium": 100_000, "large": 1_000_000}
 REQUESTS = {
+    "profile": {"hit", "miss", "hot", "sparse", "cancel", "budget", "reuse"},
     "reopen": {"reopen"},
     "read": {"point", "missing", "hubPage", "twoHop", "expectedBudgetError",
              "expectedCancellation"},
     "concurrent": {"pinnedRead", "shortWrite"},
     "point": {"pinnedRead", "shortWrite"},
 }
-FIRST_ROW = {"point", "twoHop", "hubPage", "pinnedRead"}
+FIRST_ROW = {"point", "twoHop", "hubPage", "pinnedRead", "hit", "hot", "sparse", "cancel", "reuse"}
 
 
 def signature(scale, distribution):
