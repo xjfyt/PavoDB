@@ -432,13 +432,15 @@ class Session(_Child):
             raise
 
 
-def _disk_frame(raw: bytes, op: str) -> dict:
+def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int) -> dict:
     if not raw.endswith(b"\n") or len(raw) > _MAX_FRAME:
         raise ValueError("invalid disk frame")
     frame = json.loads(raw.decode("utf-8"))
     if not isinstance(frame, dict):
         raise ValueError("invalid disk response")
     kind = frame.get("type")
+    if op == "cancel" and (kind != "error" or frame.get("code") != "cancelled"):
+        raise ValueError("invalid cancellation reply")
     storage_write = op == "set" and kind == "error" and frame.get("code") == "storage"
     if "commitUnknown" in frame and (not storage_write or type(frame["commitUnknown"]) is not bool):
         raise ValueError("invalid disk commit status")
@@ -449,14 +451,19 @@ def _disk_frame(raw: bytes, op: str) -> dict:
     if kind == "done" and type(frame.get("revision")) is int and frame["revision"] >= 0:
         if op == "set":
             changed, size = frame.get("changed"), frame.get("encodedBytes")
-            if (type(changed) is not int or not 0 <= changed <= 4096
+            if (revision is None or not 1 <= updates <= 4096
+                    or type(changed) is not int or not 0 <= changed <= updates
                     or type(size) is not int or size < 0 or (changed == 0) != (size == 0)):
                 raise ValueError("invalid disk write receipt")
+            revision += int(changed != 0)
+        # Even an empty read must deliver its column names before completion.
+        if op in ("query", "explain") or frame["revision"] != revision:
+            raise ValueError("unexpected disk completion")
         return frame
-    if kind == "batch" and op != "set":
+    if kind == "batch" and op in ("query", "explain", "next"):
         columns, rows = frame.get("columns"), frame.get("rows")
-        if (isinstance(columns, list) and all(isinstance(c, str) for c in columns)
-                and isinstance(rows, list)
+        if (isinstance(columns, list) and columns and all(isinstance(c, str) for c in columns)
+                and isinstance(rows, list) and (op != "next" or rows)
                 and all(isinstance(r, list) and len(r) == len(columns) for r in rows)):
             return frame
     raise ValueError("invalid disk response")
@@ -480,6 +487,8 @@ class DiskSession(_Child):
                 raise ValueError("invalid graph capacity")
             args.extend(["--max-graph-bytes", str(max_graph_bytes)])
         self._busy = False
+        self._revision = 0
+        self._pinned_revision = None
         self._launch(args, timeout)
         try:
             self.info()
@@ -502,20 +511,25 @@ class DiskSession(_Child):
         if self._proc is None or self._busy:
             raise RuntimeError("session closed or already streaming")
 
-    def _send(self, op, **fields):
+    def _send(self, op, *, snapshot=False, **fields):
         self._check_owner()
         _value(fields)
         line = json.dumps(dict(fields, op=op), ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
         if len(line) > 1024 * 1024:
             raise ValueError("request exceeds 1 MiB")
-        return self._exchange(op, line, lambda raw: _disk_frame(raw, op))
+        revision = self._pinned_revision if snapshot else self._revision
+        updates = fields.get("updates")
+        count = len(updates) if isinstance(updates, (list, tuple)) else 0
+        return self._exchange(op, line, lambda raw: _disk_frame(raw, op, revision, count))
 
     def _done(self, op, **fields):
         self._available()
         result = self._send(op, **fields)
-        if result["type"] != "done":
-            self.close()
-            raise PavoError("transport", "expected completion")
+        self._revision = result["revision"]
+        if op == "pin":
+            self._pinned_revision = self._revision
+        elif op == "unpin":
+            self._pinned_revision = None
         return result
 
     def info(self):
@@ -544,21 +558,27 @@ class DiskSession(_Child):
 
         def stream():
             frame = self._send("explain" if explain else "query", **fields)
+            # Keep the schema and whether the batch was empty independent
+            # of mutations to the lists handed to the caller.
+            columns = frame["columns"].copy()
+            last = False
             while frame["type"] == "batch":
+                rows = frame["rows"]
+                if (last or frame["columns"] != columns or (not explain and len(rows) > page_size)):
+                    self.close()
+                    raise PavoError("transport", "inconsistent disk batches")
+                last = explain or not rows
                 try:
-                    yield Result(frame["columns"], frame["rows"])
-                except GeneratorExit:
+                    yield Result(frame["columns"], rows)
+                except BaseException:
                     if self._proc is not None:
                         try:
                             self._send("cancel")
                         except PavoError as error:
                             if error.stage != "cancelled":
                                 raise
-                        else:
-                            self.close()
-                            raise PavoError("transport", "missing cancellation")
                     raise
-                frame = self._send("next")
+                frame = self._send("next", snapshot=pinned)
 
         it = stream()
         self._busy = True

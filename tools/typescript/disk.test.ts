@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import cp, { type ChildProcess, type SpawnOptions } from "node:child_process";
+import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -7,14 +8,21 @@ import { DiskSession, Session } from "./pavodb.ts";
 
 // Use real pipes and a scripted peer, without a test mode in the CLI or SDK.
 const peerSource = `
+const script = JSON.parse(process.argv[1]);
 const lines = require("node:readline").createInterface({input: process.stdin});
 lines.on("line", line => {
   const {op} = JSON.parse(line);
-  if (op === "info") console.log('{"type":"done","revision":0}');
-  else if (op === "set") {
-    if (process.argv[1] === "null") process.exit(0);
-    console.log(process.argv[1]);
-  } else process.exit(1);
+  if (op === "info") return console.log('{"type":"done","revision":0}');
+  let reply = script;
+  if (Array.isArray(script)) {
+    const [expected, frame] = script.shift();
+    if (op !== expected) process.exit(1);
+    reply = frame;
+  } else if (op !== "set") process.exit(1);
+  if (reply === null) process.exit(0);
+  const {exitAfter, repeat, ...frame} = reply;
+  if (repeat) frame.rows = Array(repeat).fill(frame.rows[0]);
+  process.stdout.write(JSON.stringify(frame) + "\\n", () => { if (exitAfter) process.exit(0); });
 });
 `;
 const commitSource = `
@@ -35,6 +43,10 @@ lines.on("line", line => {
 `;
 const storage = { type: "error", code: "storage", message: "write failed" };
 const updates = [{ key: 1, value: 20 }];
+const done = { type: "done", revision: 0 };
+const batch = { type: "batch", columns: ["id", "score"], rows: [[1, 2]] };
+const empty = { ...batch, rows: [] };
+const budget = { type: "error", code: "budget", message: "limit" };
 
 async function openPeer<T extends Session | DiskSession>(
   t: TestContext, source: string, arg: object | null, open: () => Promise<T>,
@@ -116,11 +128,100 @@ test("precommit rejections keep the session usable", async t => {
   }
 });
 
+test("invalid batches never return a merged result", async t => {
+  for (const frames of [[done], [{ ...batch, columns: [], rows: [] }], [{ ...batch, repeat: 2 }],
+    [batch, { ...batch, columns: ["score", "id"] }], [batch, empty], [empty, batch],
+    [batch, { ...done, revision: 1 }], [batch, null]]) {
+    const script = [["query", frames[0]], ...[...frames.slice(1), done].map(f => ["next", f])];
+    const { db, proc } = await peer(t, script);
+    await assert.rejects(db.query("q", {}, { pageSize: 1 }), { stage: "transport", commitUnknown: false });
+    assert.ok(proc.exitCode !== null || proc.signalCode !== null);
+    await assert.rejects(db.info(), /closed/);
+  }
+});
+
+test("cancellation needs an acknowledgment even if the peer has already exited", async t => {
+  for (const reply of [done, budget, null, "exit"]) {
+    const exitAfter = reply === "exit";
+    const { db, proc } = await peer(t, [["query", { ...batch, exitAfter }], ["cancel", reply]]);
+    const exited = exitAfter ? once(proc, "close", { signal: AbortSignal.timeout(5000) }) : undefined;
+    let delivered = false;
+    await assert.rejects(async () => {
+      for await (const page of db.pages("q")) {
+        assert.deepEqual(page.rows, batch.rows);
+        delivered = true;
+        if (exited) await exited;
+        break;
+      }
+    }, { stage: "transport", commitUnknown: false });
+    assert.ok(delivered);
+    assert.ok(proc.exitCode !== null || proc.signalCode !== null);
+    await assert.rejects(db.info(), /closed/);
+  }
+});
+
+test("valid cancellation and late budget errors keep the session usable", async t => {
+  const cancel = { type: "error", code: "cancelled", message: "cancelled" };
+  const { db } = await peer(t, [["query", batch], ["cancel", cancel],
+    ["query", batch], ["next", budget], ["query", empty], ["next", done]]);
+  for await (const page of db.pages("q")) {
+    assert.deepEqual(page.rows, batch.rows);
+    break;
+  }
+  await assert.rejects(db.query("q"), { stage: "budget" });
+  assert.deepEqual(await db.query("empty"), { columns: batch.columns, rows: [] });
+});
+
+test("pages isolate mutable headers and merge large batches in order", async t => {
+  const full = { ...batch, columns: ["x", "x"], rows: [[null, 1]], repeat: 4096 };
+  const plan = { ...batch, columns: ["operator", "detail", "estimatedReads"],
+    rows: [["Scan", "", 1]], repeat: 150000 };
+  const { db } = await peer(t, [["query", batch], ["next", batch], ["next", done],
+    ["query", full], ["next", { ...full, rows: [[2, 3]] }], ["next", done],
+    ["explain", plan], ["next", done],
+    ["explain", { ...plan, repeat: 1 }], ["next", { ...plan, repeat: 1 }], ["next", done]]);
+  let count = 0;
+  for await (const page of db.pages("q", {}, { pageSize: 1 })) {
+    assert.deepEqual(page.columns, batch.columns);
+    page.columns.reverse();
+    page.rows.length = 0;
+    count++;
+  }
+  assert.equal(count, 2);
+  const result = await db.query("big", {}, { pageSize: 4096 });
+  assert.deepEqual(result.columns, full.columns);
+  assert.deepEqual(result.rows, Array(4096).fill([null, 1]).concat(Array(4096).fill([2, 3])));
+  // A single explain response has a byte limit but no query batchRows limit.
+  const large = await db.query("plan", {}, { pageSize: 1, explain: true });
+  assert.equal(large.rows.length, plan.repeat);
+  assert.deepEqual(large.rows.at(-1), plan.rows[0]);
+  await assert.rejects(db.query("plan", {}, { explain: true }), { stage: "transport" });
+  await assert.rejects(db.info(), /closed/);
+});
+
+test("final revision matches the requested snapshot after a write and a no-op", async t => {
+  const current = { ...done, revision: 1 };
+  const { db } = await peer(t, [["pin", done], ["set", { ...current, changed: 1, encodedBytes: 32 }],
+    ["set", { ...current, changed: 0, encodedBytes: 0 }],
+    ["query", batch], ["next", done], ["query", batch], ["next", current],
+    ["query", batch], ["next", current]]);
+  await db.pin();
+  await db.set("V", "score", updates);
+  await db.set("V", "score", updates);
+  assert.deepEqual((await db.query("q", {}, { pinned: true })).rows, batch.rows);
+  assert.deepEqual((await db.query("q")).rows, batch.rows);
+  await assert.rejects(db.query("q", {}, { pinned: true }), { stage: "transport", commitUnknown: false });
+  await assert.rejects(db.info(), /closed/);
+});
+
 test("lost or malformed write replies leave the commit uncertain", async t => {
   for (const reply of [null, { ...storage, commitUnknown: 0 }, { ...storage, commitUnknown: "false" },
     { type: "done", revision: 1 },
     { type: "done", revision: 1, changed: true, encodedBytes: 32 },
     { type: "done", revision: 1, changed: 1, encodedBytes: 0 },
+    { type: "done", revision: 1, changed: 2, encodedBytes: 64 },
+    { type: "done", revision: 0, changed: 1, encodedBytes: 32 },
+    { type: "done", revision: 1, changed: 0, encodedBytes: 0 },
     { type: "batch", columns: [], rows: [] }]) {
     const { db } = await peer(t, reply);
     await assert.rejects(db.set("V", "score", updates), { stage: "transport", commitUnknown: true });

@@ -47,6 +47,8 @@
 
 到达 `done` 前全部结果暂定。中途遇到错误须丢弃已收批次。除传输故障或提交结果不明外，错误后可继续发新请求。缺参为 `bind`，只读写入为 `transaction`，不支持的查询形状为 `unsupported`，错误帧和错误应答为 `protocol`。错误应答会被消费，不作为下一请求。
 
+[Python](../../tools/python/README.md) 和 [TypeScript](../../tools/typescript/README.md) 客户端核对首批、每批列序、查询页长及完成帧的快照版本。空批只能作为空结果的唯一一批。提前结束读取也须收到 `cancelled`。违反这些规则会关闭会话并报告传输错误。写回执还须满足变更行数不超过请求数，且仅在实际写入时推进一个版本。写回执异常时按提交结果不明处理。[Python 回归](../../tools/python/test_disk_session.py)和 [TypeScript 回归](../../tools/typescript/disk.test.ts)用本地子进程模拟中途断开与错误帧。
+
 `query`、`explain` 和 `set` 各可设 `steps` 与 `bytes`，默认 200 万步和 128 MiB 累计计费字节。超限返回 `budget`。同一操作内跨批共享计数，下一个请求重新计费。预算无法限制缓冲区实际分配、标准输出阻塞、固定快照的磁盘增长或操作系统缓存。
 
 ## 四、Linux 批写空间不足演练

@@ -1,4 +1,4 @@
-"""Exercise ordinary commit errors and disk write errors over real pipes."""
+"""Exercise ordinary commits, disk batches and write receipts over real pipes."""
 import json
 import os
 from pathlib import Path
@@ -12,17 +12,33 @@ from pavodb import DiskSession, PavoError, Session
 
 PEER = """
 import json, sys
+script = json.loads(sys.argv[1])
 for line in sys.stdin:
     op = json.loads(line)["op"]
     if op == "info":
         print('{"type":"done","revision":0}')
+        continue
+    if isinstance(script, list):
+        expected, reply = script.pop(0)
+        if op != expected:
+            sys.exit(1)
     elif op == "set":
-        if sys.argv[1] == "null":
-            break
-        print(sys.argv[1])
+        reply = script
     else:
         sys.exit(1)
+    if reply is None:
+        break
+    if "repeat" in reply:
+        reply["rows"] *= reply.pop("repeat")
+    stop = reply.pop("exitAfter", False)
+    print(json.dumps(reply))
+    if stop:
+        break
 """
+DONE = {"type": "done", "revision": 0}
+BATCH = {"type": "batch", "columns": ["id", "score"], "rows": [[1, 2]]}
+EMPTY = dict(BATCH, rows=[])
+BUDGET = {"type": "error", "code": "budget", "message": "limit"}
 STORAGE = {"type": "error", "code": "storage", "message": "write failed"}
 RUNNER = os.environ.get("PAVO_RUNNER", Path(__file__).resolve().parents[2] / "target/debug" /
                         ("pavo-runner.exe" if os.name == "nt" else "pavo-runner"))
@@ -106,13 +122,13 @@ class RunnerCommitErrors(unittest.TestCase):
                         db.query("RETURN 1")
 
 
-class DiskWriteErrors(unittest.TestCase):
+class DiskPeer(unittest.TestCase):
     def peer(self, reply):
         spawn = subprocess.Popen
 
         def start(args, **kwargs):
             self.assertEqual(args[1], "--disk-session")
-            return spawn([sys.executable, "-u", "-c", PEER, json.dumps(reply)], **kwargs)
+            return spawn([sys.executable, "-I", "-S", "-u", "-c", PEER, json.dumps(reply)], **kwargs)
 
         # Only the SDK's ordinary file preflight touches this local test file.
         with patch("pavodb.subprocess.Popen", start):
@@ -120,6 +136,97 @@ class DiskWriteErrors(unittest.TestCase):
         self.addCleanup(db.close)
         return db
 
+
+class DiskReadPages(DiskPeer):
+    def assert_retired(self, db, proc, failure):
+        self.assertEqual(failure.exception.stage, "transport")
+        self.assertFalse(failure.exception.commit_unknown)
+        self.assertIsNotNone(proc.returncode)
+        self.assertFalse(db._watchdog.is_alive())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            db.info()
+
+    def test_invalid_batches_never_return_a_merged_result(self):
+        for frames in ([DONE], [dict(BATCH, columns=[], rows=[])], [dict(BATCH, repeat=2)],
+                       [BATCH, dict(BATCH, columns=["score", "id"])], [BATCH, EMPTY],
+                       [EMPTY, BATCH], [BATCH, dict(DONE, revision=1)], [BATCH, None]):
+            script = [("query", frames[0])] + [("next", f) for f in frames[1:] + [DONE]]
+            with self.subTest(frames=frames), self.peer(script) as db:
+                proc = db._proc
+                with self.assertRaises(PavoError) as failure:
+                    db.query("q", page_size=1)
+                self.assert_retired(db, proc, failure)
+
+    def test_cancel_needs_an_ack_even_if_the_peer_has_already_exited(self):
+        for reply in (DONE, BUDGET, None, "exit"):
+            script = [("query", dict(BATCH, exitAfter=reply == "exit")), ("cancel", reply)]
+            with self.subTest(reply=reply), self.peer(script) as db:
+                proc = db._proc
+                with self.assertRaises(PavoError) as failure:
+                    with db.pages("q") as pages:
+                        self.assertEqual(next(pages).rows, BATCH["rows"])
+                        if reply == "exit":
+                            proc.wait(timeout=5)
+                self.assert_retired(db, proc, failure)
+
+    def test_valid_cancel_and_late_budget_error_keep_session_usable(self):
+        cancel = {"type": "error", "code": "cancelled", "message": "cancelled"}
+        script = [("query", BATCH), ("cancel", cancel), ("query", BATCH), ("next", BUDGET),
+                  ("query", EMPTY), ("next", DONE)]
+        with self.peer(script) as db:
+            with db.pages("q") as pages:
+                next(pages)
+            with self.assertRaises(PavoError) as failure:
+                db.query("q")
+            self.assertEqual(failure.exception.stage, "budget")
+            result = db.query("empty")
+            self.assertEqual((result.columns, result.rows), (EMPTY["columns"], []))
+
+    def test_pages_do_not_share_mutable_schema_and_large_batches_preserve_order(self):
+        batch = dict(BATCH, columns=["x", "x"], rows=[[None, 1]], repeat=4096)
+        script = [("query", BATCH), ("next", BATCH), ("next", DONE),
+                  ("query", batch), ("next", dict(batch, rows=[[2, 3]])), ("next", DONE)]
+        with self.peer(script) as db:
+            with db.pages("q", page_size=1) as pages:
+                first = next(pages)
+                first.columns.reverse()
+                first.rows.clear()
+                self.assertEqual(next(pages).columns, BATCH["columns"])
+                self.assertIsNone(next(pages, None))
+            result = db.query("big", page_size=4096)
+            self.assertEqual(result.columns, ["x", "x"])
+            self.assertEqual(result.rows, [[None, 1]] * 4096 + [[2, 3]] * 4096)
+
+    def test_explain_is_one_batch_independent_of_query_page_size(self):
+        plan = dict(BATCH, columns=["operator", "detail", "estimatedReads"],
+                    rows=[["Scan", "", 1], ["Project", "", None]])
+        script = [("explain", plan), ("next", DONE), ("explain", plan), ("next", plan), ("next", DONE)]
+        with self.peer(script) as db:
+            proc = db._proc
+            self.assertEqual(db.query("q", explain=True, page_size=1).rows, plan["rows"])
+            with self.assertRaises(PavoError) as failure:
+                db.query("q", explain=True)
+            self.assert_retired(db, proc, failure)
+
+    def test_final_revision_matches_the_requested_snapshot_after_write_and_noop(self):
+        current = dict(DONE, revision=1)
+        script = [("pin", DONE), ("set", dict(current, changed=1, encodedBytes=32)),
+                  ("set", dict(current, changed=0, encodedBytes=0)),
+                  ("query", BATCH), ("next", DONE), ("query", BATCH), ("next", current),
+                  ("query", BATCH), ("next", current)]
+        with self.peer(script) as db:
+            proc = db._proc
+            db.pin()
+            for _ in range(2):
+                db.set("V", "score", [{"key": 1, "value": 20}])
+            self.assertEqual(db.query("q", pinned=True).rows, BATCH["rows"])
+            self.assertEqual(db.query("q").rows, BATCH["rows"])
+            with self.assertRaises(PavoError) as failure:
+                db.query("q", pinned=True)
+            self.assert_retired(db, proc, failure)
+
+
+class DiskWriteErrors(DiskPeer):
     def test_unknown_or_legacy_storage_error_closes_cleanly(self):
         for reply in (dict(STORAGE, commitUnknown=True), STORAGE):
             with self.subTest(reply=reply), self.peer(reply) as db:
@@ -147,6 +254,9 @@ class DiskWriteErrors(unittest.TestCase):
                       {"type": "done", "revision": 1},
                       {"type": "done", "revision": 1, "changed": True, "encodedBytes": 32},
                       {"type": "done", "revision": 1, "changed": 1, "encodedBytes": 0},
+                      {"type": "done", "revision": 1, "changed": 2, "encodedBytes": 64},
+                      {"type": "done", "revision": 0, "changed": 1, "encodedBytes": 32},
+                      {"type": "done", "revision": 1, "changed": 0, "encodedBytes": 0},
                       {"type": "batch", "columns": [], "rows": []}):
             with self.subTest(reply=reply), self.peer(reply) as db:
                 with self.assertRaises(PavoError) as failure:

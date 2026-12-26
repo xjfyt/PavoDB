@@ -1,6 +1,6 @@
 # Python 本地客户端
 
-> **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[磁盘批写故障用例](test_disk_session.py)与[分页及超时测试](test_watchdog.py)
+> **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[磁盘分页与提交故障用例](test_disk_session.py)和[超时测试](test_watchdog.py)
 > **维护提示** — 修改进程协议、事务、错误或过程参数时更新
 > **最后验证** — 2026-12-26
 
@@ -77,7 +77,11 @@ with DiskSession("graph.pavo", cli="target/release/pavo") as db:
             break  # 离开上下文时取消后续批次
 ```
 
-`query` 收集所有批次。加 `explain=True` 查看计划。写会话可用 `pin()`、`set("V", "score", [{"key": 1, "value": 42}])`、`query(..., pinned=True)` 和 `unpin()` 核对前后值。快照只在当前进程有效。
+`query` 收齐所有批次并核对结束帧后才返回。用 `pages` 逐批读取时，正常迭代结束前的行都是暂定结果。中途报错请丢弃已收批次。查询每页 1 至 4096 行，空集保留一批列头。`explain=True` 始终单批返回计划，不受查询页长限制。
+
+分页必须保持列名和顺序，结束帧的版本须匹配所读快照。缺少首批、列变化、批次越界、版本不符或提前退出时未收到有效取消确认，客户端报 `transport` 并关闭会话。请求超时仍报 `timeout`。正常取消和明确的 `budget` 错误后可以继续查询。
+
+写会话可用 `pin()`、`set("V", "score", [{"key": 1, "value": 42}])`、`query(..., pinned=True)` 和 `unpin()` 核对前后值。快照只在当前进程有效。写回执的变更数不得超过输入数，有实际变更时版本加一，无变化时版本保持不变。回执违反这些规则时按提交结果不明处理。
 
 `DiskSession.set` 失败时检查 `PavoError.commit_unknown`。为真表示写入可能已落盘，客户端已关闭会话。请重开文件，按主键核对整批实际值，再决定是否重试。提交阶段出错、提交后刷新快照失败、超时或应答丢失都按此处理。旧版 [CLI](../../docs/11-hosts/03-disk-session.md) 的 `set` 存储错误缺少 `commitUnknown` 时也按结果不明处理。明确标记为 `false` 的提交前存储错误及参数或权限拒绝允许继续使用会话。
 

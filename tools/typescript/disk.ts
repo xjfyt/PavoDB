@@ -18,8 +18,11 @@ export interface ReadOptions {
 }
 type Done = { type: "done"; revision: number } & Params;
 type Batch = { type: "batch" } & Result;
-function decode(bytes: Buffer, op: string): Done | Batch {
+function decode(bytes: Buffer, op: string, revision: number | null, updates: number): Done | Batch {
   const data = parseFrame(bytes);
+  if (op === "cancel" && (data?.type !== "error" || data.code !== "cancelled")) {
+    throw new Error("invalid cancellation reply");
+  }
   const storageWrite = op === "set" && data?.type === "error" && data.code === "storage";
   if (data?.commitUnknown !== undefined && (!storageWrite || typeof data.commitUnknown !== "boolean")) {
     throw new Error("invalid disk commit status");
@@ -31,15 +34,26 @@ function decode(bytes: Buffer, op: string): Done | Batch {
     throw new PavoError(data.code, data.message + hint, unknown);
   }
   if (data?.type === "done" && Number.isSafeInteger(data.revision) && data.revision >= 0) {
-    if (op === "set" && (!Number.isSafeInteger(data.changed) || data.changed < 0 || data.changed > 4096 ||
-        !Number.isSafeInteger(data.encodedBytes) || data.encodedBytes < 0 ||
-        (data.changed === 0) !== (data.encodedBytes === 0))) throw new Error("invalid disk write receipt");
+    if (op === "set") {
+      if (revision === null || updates < 1 || updates > 4096 ||
+          !Number.isSafeInteger(data.changed) || data.changed < 0 || data.changed > updates ||
+          !Number.isSafeInteger(data.encodedBytes) || data.encodedBytes < 0 ||
+          (data.changed === 0) !== (data.encodedBytes === 0)) throw new Error("invalid disk write receipt");
+      if (data.changed !== 0) revision++;
+    }
+    // Even an empty read must deliver its column names before completion.
+    if (op === "query" || op === "explain" || data.revision !== revision) {
+      throw new Error("unexpected disk completion");
+    }
     return data;
   }
-  if (op === "set" || data?.type !== "batch" || !Array.isArray(data.columns) ||
+  if (!["query", "explain", "next"].includes(op) || data?.type !== "batch" ||
+      !Array.isArray(data.columns) || data.columns.length === 0 ||
       !data.columns.every((c: unknown) => typeof c === "string") ||
-      !Array.isArray(data.rows) || !data.rows.every((row: unknown) =>
-        Array.isArray(row) && row.length === data.columns.length)) throw new Error("invalid disk response");
+      !Array.isArray(data.rows) || (op === "next" && data.rows.length === 0) ||
+      !data.rows.every((row: unknown) => Array.isArray(row) && row.length === data.columns.length)) {
+    throw new Error("invalid disk response");
+  }
   return data;
 }
 
@@ -47,6 +61,9 @@ function decode(bytes: Buffer, op: string): Done | Batch {
 export class DiskSession {
   #wire: Wire;
   #busy = false;
+  #closing = false;
+  #revision = 0;
+  #pinnedRevision: number | null = null;
 
   private constructor(wire: Wire) { this.#wire = wire; }
 
@@ -73,14 +90,17 @@ export class DiskSession {
   }
 
   async close() {
+    this.#closing = true;
     if (this.#busy) return this.#wire.abort();
     return this.#wire.close(true);
   }
 
-  #send(op: string, fields: Params = {}) {
+  #send(op: string, fields: Params = {}, snapshot = false) {
     const line = JSON.stringify(parameters({ ...fields, op })) + "\n";
     if (Buffer.byteLength(line) > 1024 * 1024) throw new RangeError("request exceeds 1 MiB");
-    return this.#wire.exchange(op, line, bytes => decode(bytes, op));
+    const revision = snapshot ? this.#pinnedRevision : this.#revision;
+    const count = Array.isArray(fields.updates) ? fields.updates.length : 0;
+    return this.#wire.exchange(op, line, bytes => decode(bytes, op, revision, count));
   }
 
   async #done(op: string, fields: Params = {}): Promise<Done> {
@@ -92,6 +112,9 @@ export class DiskSession {
         await this.#wire.abort();
         throw new PavoError("transport", "expected completion");
       }
+      this.#revision = frame.revision;
+      if (op === "pin") this.#pinnedRevision = frame.revision;
+      if (op === "unpin") this.#pinnedRevision = null;
       return frame;
     } catch (error) {
       if (error instanceof PavoError && error.commitUnknown) await this.#wire.close(true);
@@ -108,26 +131,38 @@ export class DiskSession {
 
   async *pages(query: string, params: Params = {}, options: ReadOptions = {}): AsyncGenerator<Result> {
     if (this.#busy) throw new PavoError("transaction", "session in use");
-    const fields: Params = { query, params, batchRows: options.pageSize ?? 256, pinned: options.pinned ?? false };
+    const pageSize = options.pageSize ?? 256;
+    const pinned = options.pinned ?? false;
+    const explain = options.explain ?? false;
+    const fields: Params = { query, params, batchRows: pageSize, pinned };
     if (options.bytes !== undefined) fields.bytes = options.bytes;
     if (options.steps !== undefined) fields.steps = options.steps;
     this.#busy = true;
     let pending = false;
     try {
-      let frame = await this.#send(options.explain ? "explain" : "query", fields);
+      let frame = await this.#send(explain ? "explain" : "query", fields);
+      // Do not let callers editing a yielded page change the expected schema.
+      let schema: string[] | undefined;
+      let last = false;
       while (frame.type === "batch") {
+        const { columns, rows } = frame;
+        schema ??= columns.slice();
+        if (last || columns.length !== schema.length || schema.some((c, i) => c !== columns[i]) ||
+            (!explain && rows.length > pageSize)) {
+          await this.#wire.abort();
+          throw new PavoError("transport", "inconsistent disk batches");
+        }
+        last = explain || rows.length === 0;
         pending = true;
-        yield { columns: frame.columns, rows: frame.rows };
+        yield { columns, rows };
         pending = false;
-        frame = await this.#send("next");
+        frame = await this.#send("next", {}, pinned);
       }
     } finally {
       try {
-        if (pending && !this.#wire.closed) {
+        if (pending && !this.#closing) {
           try {
             await this.#send("cancel");
-            await this.#wire.abort();
-            throw new PavoError("transport", "missing cancellation");
           } catch (e) {
             if (!(e instanceof PavoError && e.stage === "cancelled")) throw e;
           }
@@ -140,7 +175,7 @@ export class DiskSession {
     const result: Result = { columns: [], rows: [] };
     for await (const page of this.pages(query, params, options)) {
       result.columns = page.columns;
-      result.rows.push(...page.rows);
+      for (const row of page.rows) result.rows.push(row);
     }
     return result;
   }
