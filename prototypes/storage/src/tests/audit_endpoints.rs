@@ -101,12 +101,12 @@ fn index_audit_matches_every_uncached_work_and_byte_boundary() -> Result<()> {
         assert_eq!(
             bill(
                 &r,
-                |reader, budget| reader.verify_batched(budget, 3),
+                |reader, budget| reader.verify_batched(budget, 0),
                 work,
                 materialized
             ),
             want,
-            "batched work={work}, bytes={materialized}"
+            "direct work={work}, bytes={materialized}"
         );
         assert_eq!(
             bill(&r, RecordReader::verify_indexes, work, materialized),

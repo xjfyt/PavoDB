@@ -73,9 +73,13 @@ fn rebuild(f: &Fixture, fields: Option<&[(&str, &str)]>, b: &Budget, rows: usize
 
 fn limits(f: &Fixture) -> Result<(usize, usize)> {
     let r = RecordReader::open(&f.0)?;
-    let mut work = 3 + EDGES.len();
+    traversal_limits(&r, &EDGES.map(|(_, src, dst)| (src, dst)))
+}
+
+fn traversal_limits(r: &RecordReader, links: &[(u64, u64)]) -> Result<(usize, usize)> {
+    let mut work = r.info.nodes as usize + links.len();
     let mut bytes = r.entity_bytes as usize;
-    for (_, src, dst) in EDGES {
+    for &(src, dst) in links {
         for id in [Some(dst), (src != dst).then_some(src)]
             .into_iter()
             .flatten()
@@ -246,13 +250,8 @@ fn audit_batches_cover_tail_sparse_ids_and_each_direction() -> Result<()> {
 
 // A three-word batch ends after the first self-loop and two parallel edges.
 // With a six-word batch the wide endpoint or offset appears *before* flush.
-fn audit_fixture(ids: [u64; 7], other: u64) -> Result<Fixture> {
-    let f = Fixture::new();
-    let mut schema = Graph::default();
-    seed(&mut schema)?;
-    let nodes =
-        BTreeMap::from([1, SHORT, other].map(|id| (id, json!({"_id":id,"_label":"V","id":id}))));
-    let endpoints = [
+fn audit_endpoints(other: u64) -> [(u64, u64); 7] {
+    [
         (1, 1),
         (SHORT, 1),
         (SHORT, 1),
@@ -260,10 +259,18 @@ fn audit_fixture(ids: [u64; 7], other: u64) -> Result<Fixture> {
         (other, 1),
         (SHORT, SHORT),
         (1, SHORT),
-    ];
+    ]
+}
+
+fn audit_fixture(ids: [u64; 7], other: u64) -> Result<Fixture> {
+    let f = Fixture::new();
+    let mut schema = Graph::default();
+    seed(&mut schema)?;
+    let nodes =
+        BTreeMap::from([1, SHORT, other].map(|id| (id, json!({"_id":id,"_label":"V","id":id}))));
     let edges = ids
         .into_iter()
-        .zip(endpoints)
+        .zip(audit_endpoints(other))
         .map(|(id, (src, dst))| (id, json!({"_id":id,"_label":"E","_src":src,"_dst":dst})))
         .collect::<BTreeMap<_, _>>();
     let mut tx = Store::create_new(&f.0)?.begin()?;
@@ -300,15 +307,23 @@ fn audit_handles_compact_keys_including_wide_fallback_without_losing_the_tail() 
     let max = u64::MAX;
     let first = max - (1 << 20) - 3;
     let gaps = [first, first + 1, max - 4, max - 3, max - 2, max - 1, max];
-    for (ids, other) in [(DENSE, 2), (DENSE, WIDE), (gaps, 2)] {
+    // WIDE is the last dense watermark. WIDE + 1 forces packed keys
+    // to flush the first three entries before the fourth needs full width.
+    for (ids, other) in [(DENSE, 2), (DENSE, WIDE), (DENSE, WIDE + 1), (gaps, 2)] {
         for (name, column) in [("ix1_out", "_src"), ("ix1_in", "_dst")] {
             // Last representable offset, first overflow and final partial batch.
             for id in [ids[2], ids[3], ids[6]] {
                 let f = audit_fixture(ids, other)?;
                 let endpoint = {
                     let r = RecordReader::open(&f.0)?;
+                    let (steps, bytes) = traversal_limits(&r, &audit_endpoints(other))?;
+                    // Each integer primary key encodes a header, "V" and one i64.
+                    let bytes = bytes + 3 * (9 + 1 + 8);
                     for rows in [0, 1, 2, 3, index::REBUILD_ROWS] {
-                        r.verify_batched(&Budget::default(), rows)?;
+                        let budget = Budget::new(steps, bytes);
+                        r.verify_batched(&budget, rows)?;
+                        assert_eq!(budget.tick(1).unwrap_err().stage, "budget");
+                        assert_eq!(budget.charge(1).unwrap_err().stage, "budget");
                     }
                     r.get(RecordKind::Edge, id, &Budget::default())?.unwrap()[column]
                         .as_u64()
