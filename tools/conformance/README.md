@@ -65,6 +65,20 @@ python3 tools/conformance/run.py --runner target/debug/pavo-runner --reference l
 python3 tools/conformance/expressions.py --runner target/debug/pavo-runner --reference ladybug --report "$out/expressions.json"
 ```
 
+### 4、核对本机程序的整数边界
+
+[跨接口复验](check_json_boundaries.py)只用 Python 3.9 及以上标准库，从仓库根目录调用。传入同一组可信的默认构建产物，也可以指定已核对的[预览包](../../docs/06-build/01-local-checks.md)内的 `bin`。服务只在回环地址启动，在 Windows 保留共享控制台。所有写入都在内存库或合成临时库中完成。
+
+```bash
+python3 tools/conformance/check_json_boundaries.py --bin-dir target/release
+```
+
+- CLI 内联参数和参数文件都核对 INT64 两端、数字字符串和显式浮点数。小于 `-9223372036854775808` 或大于 `18446744073709551615` 的整数字面量应在分派前被拒。可解码但超出 INT64 的整数用于普通查询时按绑定错误处理。
+- JSONL 中的协议拒绝不得提交或撤销已开事务，绑定失败后写事务必须回滚。磁盘会话发生这两类错误后仍可查询。知识账本在请求解析时拒绝越界的批量上限。
+- C 接口和 HTTP 各测试两类错误。查验失败批次的先前写入均未落库，之后的新事务仍能提交。
+
+六组各输出一行 `PASS`，遇到首个失败即非零退出。此工具不加载 Kuzu、Ladybug 或 Neo4j 驱动，不计入原版差分或冻结验收。
+
 ## 三、结果边界
 
 - C01–22、C25–27 检查操作成败、负例阶段、查询列名与列序以及 JSON 值。无序行按含重复的多重集比较。保留原始回复。DDL 描述文本不参与比较。负例后的读操作检查副作用。C25 只覆盖同一进程关闭后再次打开。

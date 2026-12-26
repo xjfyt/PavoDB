@@ -79,13 +79,14 @@ python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 
 ## 四、首个预览包
 
-[Preview build](../../.github/workflows/preview.yml) 仅手动触发。Windows x64 与 Ubuntu x86_64 在编译前先运行[验收清单检查](../../tools/acceptance/test_registry.py)，核对固定断言来源。新增客户端用例应放在独立测试文件中，例如 [TypeScript 写入回归](../../tools/typescript/disk.test.ts)。清单检查通过后再跑默认工作区、双客户端单元与批写故障测试、恢复及短测，随后上传 CI 构建产物。完整 200 项核心验收另跑。
+[Preview build](../../.github/workflows/preview.yml) 仅手动触发。Windows x64 与 Ubuntu x86_64 在编译前先运行[验收清单检查](../../tools/acceptance/test_registry.py)，核对固定断言来源。新增客户端用例应放在独立测试文件中，例如 [TypeScript 写入回归](../../tools/typescript/disk.test.ts)。编译前还会核对合成归档及开库计量的回归用例。清单检查通过后再跑默认工作区、双客户端单元与批写故障测试、[六组整数边界复验](../../tools/conformance/check_json_boundaries.py)、恢复及短测，随后上传 CI 构建产物。完整 200 项核心验收另跑。
 
 任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本校验随仓保存的[固定上游 MIT 声明](../../scripts/Oxigraph-LICENSE-MIT.txt)及源提交，可离线打包。
 
 ```bash
 cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge
 python3 tools/python/check_disk_clients.py --cli target/release/pavo
+python3 tools/conformance/check_json_boundaries.py --bin-dir target/release
 python3 scripts/package-preview.py --revision "$(git rev-parse HEAD)"
 ```
 

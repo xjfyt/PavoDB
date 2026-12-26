@@ -2,7 +2,7 @@
 
 > **对应代码** — [入口](../../tools/acceptance/run_core.py) · [冻结清单](../../tools/acceptance/core-v1.json) · [来源复核](../../tools/acceptance/registry.py)
 > **维护提示** — 新增验收项或调整固定预期时单独评审版本、来源与分母。报告保留在隔离目录
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、固定范围
 
@@ -34,6 +34,15 @@ python tools/acceptance/run_core.py --bin-dir target/debug --report core-local.j
 ```
 
 报告路径必须位于可写的已有目录，文件不得已存在。将示例中的 `core-local.json` 替换为独立报告目录下的新文件，不要提交。默认构建需要分析能力，H25 指定的三项分析检查不可跳过。C29 和 C30 分别用默认配置和显式 `temporal` 特性执行 Rust 测试。若验证发布配置，先在构建命令中加入 `--release`，再传 `--bin-dir target/release`。当目录末级名为 `release` 时，脚本也为具名 Rust 测试启用发布配置。此类测试由当前工作区的 Cargo 测试目标执行。JSONL、服务及动态库检查使用给定目录的二进制。
+
+Linux 上先用同一个 Python 在两个独立进程中分别调用原版的原生接口。仅检查安装版本或导入顶层模块可能漏掉延迟加载的动态库。
+
+```bash
+python -c "from kuzu import Database; print(Database.get_version())"
+python -c "from ladybug import Database; print(Database.get_version())"
+```
+
+M01 至 M05 遇到原版启动时关闭，且 H17 也失败时，先按[加载顺序测试](../../crates/pavodb-ffi/tests/coexist.py)分别核对两份原版。向该脚本传入实测包的原生程序目录并追加 `--wheels`。在 AlmaLinux 8.10、CPython 3.11 的一次验证中，Ladybug 0.21.2 的原生模块依赖 `libssl.so.3` 和 `libcrypto.so.3`，基础环境仅有 1.1。PavoDB 这次构建的五个 ELF 都没有这两项依赖。对照所需库放在独立测试环境，保留首次结果，补齐后重新跑全表，不修改冻结分母。
 
 测试启动本机子进程和回环随机端口，仅对测试生成的数据库执行写入、破坏性夹具和中断。T21、T22、T25 会终止测试自己启动的进程。T25 比较发送前、发送后多个时间点、确认后三类结果，要求至少观察到一次未确认提交，重开后只能得到完整旧版或新版，再追加并只读复查。此项覆盖进程中断，断电和介质耗尽另行验证。
 
