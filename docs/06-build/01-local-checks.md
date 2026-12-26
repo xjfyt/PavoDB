@@ -49,6 +49,18 @@ git diff --cached --check
 
 [C 入口验证](../../crates/pavodb-ffi/README.md)需要 C11 编译器与 Python。服务验证使用临时令牌、文件与回环随机端口。另见[内核对照方法](../../tools/bench/README.md)和[实测边界](../08-progress/05-engine.md)。
 
+### 1、按需磁盘与知识检索的补充回归
+
+下列入口先验证精确预算、取消、重开、只读试导入和授权。大图复测另备[固定图工作目录](../../tools/bench/workload.md)，离线报告需[完整响应](../../tools/bench/profile-report.md)。供应商实验的两档输入与固定查询集见[检索回归](../04-modules/12-knowledge-search.md)。
+
+```bash
+cargo test --locked -p pavodb-storage maintenance::
+cargo test --locked -p pavodb --test disk_profile --test disk_profile_cli --test disk_import --test disk_import_cli
+cargo test --locked -p pavodb-knowledge --test validation_qualified --test validation_paths --test validation_datetime --test validation_pattern --test refresh_index
+cargo build --locked --release -p pavodb --example profile_sessions --example disk_import
+cargo build --locked --release -p pavodb-knowledge --example refresh_index
+```
+
 ## 二、原版与候选
 
 按[差分工具](../../tools/conformance/README.md)在隔离环境安装两个指定版本。依次运行以下矩阵。报告写入全新目录，不能提交到仓库。只要存在一个未通过的测试，该次命令就返回非零，请查看所有报告。当前已知差异见[实测记录](../08-progress/04-m2-integration.md)。
