@@ -2,7 +2,7 @@
 
 > **对应代码** — [平台检查](../../scripts/check-platform.py) · [脚本回归](../../scripts/test_check_platform.py) · [本地集中检查](01-local-checks.md)
 > **维护提示** — 更换系统基线、原生工具链、二进制名或恢复判据时，同步更新命令和记录模板
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 ## 一、换机后从这里开始
 
@@ -10,8 +10,8 @@
 
 | 环境 | 本轮状态 | 特别核对 |
 |---|---|---|
-| Windows x64 | [Windows 11 已验证](../08-progress/10-platform-evidence.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
-| Linux x86_64 | [Ubuntu 实机、Rocky 8 用户空间已验证](../08-progress/10-platform-evidence.md)，旧内核待测 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
+| Windows x64 | [Windows 11 已复验](../08-progress/13-write-validation.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
+| Linux x86_64 | [Ubuntu 已复验](../08-progress/13-write-validation.md)，[Rocky 8 用户空间](../08-progress/10-platform-evidence.md)仅有此前候选记录，旧内核待测 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
 | Linux arm64 | 待实机验证 | 原生构建、指针宽度与 ABI、同一随机种子的查询结果 |
 | macOS arm64 | 本地证据见[实施台账](../08-progress/01-status.md) | 安装名、运行路径、只读文件及进程退出 |
 | macOS Intel 或 macOS 12 最低目标 | 待实机验证 | 核对实际 CPU、系统版本和完整构建产物 |
