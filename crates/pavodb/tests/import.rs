@@ -136,6 +136,192 @@ fn rejection_list_and_no_partial_visibility() -> Result<()> {
 }
 
 #[test]
+fn full_star_import_and_correction_fit_one_scan_of_existing_edges() -> Result<()> {
+    let db = Database::memory();
+    let mut session = db.session();
+    session.execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())?;
+    session.execute(
+        "CREATE REL TABLE E(FROM V TO V, weight INT64)",
+        Params::new(),
+    )?;
+    let nodes = (0..=4096).map(|id| BulkNode {
+        label: "V",
+        properties: Params::from_iter([("id".into(), json!(id))]),
+    });
+    session.bulk_insert(nodes, [], &Budget::default())?;
+    let star = |offset: i64| {
+        (1..=4096)
+            .map(|i| BulkEdge {
+                source: ("V", json!(0)),
+                target: ("V", json!(i)),
+                ..edge(i + offset)
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = star(0);
+    for (mode, expected) in [(Preview, Ready), (Commit, Committed)] {
+        let r = db.import_batch("star", 1, &[], &first, mode, &Budget::default())?;
+        assert_eq!((r.status, r.inserted), (expected, 4096));
+    }
+    let mut second = star(100);
+    second.reverse();
+    // Two targets must share a single walk. Their matching state must fit
+    // without copying the other 4094 outgoing keys.
+    let probe = |steps| {
+        db.import_batch(
+            "star",
+            2,
+            &[],
+            &second[..2],
+            Preview,
+            &Budget::new(steps, 4096),
+        )
+    };
+    assert_eq!(probe(4000).unwrap_err().stage, "budget");
+    assert_eq!(probe(5000)?.updated, 2);
+    assert_eq!(db.import_position("star")?, 1);
+    let r = db.import_batch(
+        "star",
+        2,
+        &[],
+        &second,
+        Commit,
+        &Budget::new(50_000, 8 << 20),
+    )?;
+    assert_eq!((r.status, r.updated), (Committed, 4096));
+    assert_eq!(
+        db.import_batch("star", 2, &[], &second, Commit, &Budget::default())?
+            .status,
+        Duplicate
+    );
+    let rows = session
+        .execute(
+            "MATCH (:V {id:0})-[r:E]->(b:V) RETURN b.id,r.weight ORDER BY b.id",
+            Params::new(),
+        )?
+        .rows;
+    assert_eq!(rows.len(), 4096);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row, &[json!(i + 1), json!(i + 101)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn edge_import_preserves_input_order_and_rejects_only_requested_ambiguities() -> Result<()> {
+    let db = Database::memory();
+    let mut session = db.session();
+    for ddl in [
+        "CREATE NODE TABLE V(id INT64 PRIMARY KEY, value STRING)",
+        "CREATE NODE TABLE W(code STRING PRIMARY KEY)",
+        "CREATE REL TABLE E(FROM V TO V, FROM V TO W, weight INT64)",
+        "CREATE REL TABLE F(FROM V TO V, weight INT64)",
+    ] {
+        session.execute(ddl, Params::new())?;
+    }
+    let b = &Budget::default();
+    session.bulk_insert([node(1, "A"), node(2, "B")], [edge(1), edge(2)], b)?;
+    let other = BulkNode {
+        label: "W",
+        properties: Params::from_iter([("code".into(), json!("2"))]),
+    };
+    let rows = [
+        BulkEdge {
+            source: ("V", json!(2)),
+            target: ("V", json!(1)),
+            ..edge(3)
+        },
+        BulkEdge {
+            label: "F",
+            ..edge(4)
+        },
+        BulkEdge {
+            target: ("W", json!("2")),
+            ..edge(5)
+        },
+        BulkEdge {
+            target: ("V", json!(1)),
+            ..edge(6)
+        },
+    ];
+    let r = db.import_batch("x", 1, &[other], &rows, Commit, b)?;
+    assert_eq!((r.status, r.inserted), (Committed, 5));
+    let read_edges = || {
+        db.session()
+            .execute(
+                "MATCH (a:V)-[r]->() RETURN id(r),r.weight ORDER BY id(r)",
+                Params::new(),
+            )
+            .map(|out| out.rows)
+    };
+    let original = read_edges()?;
+    assert_eq!(original.len(), 6);
+    for (i, row) in original.iter().enumerate() {
+        assert_eq!(row[1], i + 1);
+    }
+    let new_loop = BulkEdge {
+        source: ("V", json!(2)),
+        ..edge(7)
+    };
+    let unseen = BulkEdge {
+        source: ("V", json!(2)),
+        target: ("W", json!("2")),
+        ..edge(11)
+    };
+    let invalid_weight = |e: BulkEdge<'static>| BulkEdge {
+        properties: Params::from_iter([("weight".into(), json!("invalid"))]),
+        ..e
+    };
+    let bad = [
+        rows[1].clone(),
+        edge(8),
+        new_loop.clone(),
+        rows[1].clone(),
+        BulkEdge {
+            target: ("V", json!("2")),
+            ..edge(9)
+        },
+        new_loop,
+        BulkEdge {
+            source: ("PavoImportV1", json!("format")),
+            ..edge(10)
+        },
+        invalid_weight(unseen.clone()),
+        unseen,
+        invalid_weight(rows[2].clone()),
+        rows[2].clone(),
+        edge(12),
+    ];
+    for mode in [Preview, Commit] {
+        let r = db.import_batch("x", 2, &[], &bad, mode, b)?;
+        assert_eq!(r.status, Rejected);
+        assert_eq!(
+            r.rejections
+                .iter()
+                .map(|e| (e.group, e.row, e.error.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("edge", Some(2), "ambiguous parallel edges"),
+                ("edge", Some(4), "duplicate business key in batch"),
+                ("edge", Some(5), "missing endpoint"),
+                ("edge", Some(6), "duplicate business key in batch"),
+                ("edge", Some(7), "reserved endpoint"),
+                ("edge", Some(8), "weight expects INT64"),
+                ("edge", Some(10), "weight expects INT64"),
+                ("edge", Some(11), "duplicate business key in batch"),
+                ("edge", Some(12), "ambiguous parallel edges"),
+            ]
+        );
+        assert_eq!(db.import_position("x")?, 1);
+        assert_eq!(read_edges()?, original);
+    }
+    let r = db.import_batch("x", 2, &[], &rows, Commit, b)?;
+    assert_eq!((r.status, r.unchanged), (Committed, 4));
+    assert_eq!(read_edges()?, original);
+    Ok(())
+}
+
+#[test]
 fn journal_cannot_be_modified_through_queries_or_bulk() -> Result<()> {
     let db = Database::memory();
     schema(&db)?;

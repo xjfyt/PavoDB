@@ -39,6 +39,13 @@ pub struct ImportReport {
     pub unchanged: usize,
     pub rejections: Vec<ImportRejection>,
 }
+
+enum RowChange {
+    Inserted,
+    Updated,
+    Unchanged,
+}
+
 impl ImportReport {
     pub fn new(position: u64) -> Self {
         Self {
@@ -60,6 +67,19 @@ impl ImportReport {
     fn batch_error(mut self, error: Error) -> Self {
         self.reject("batch", None, error);
         self
+    }
+    fn row(&mut self, group: &'static str, index: usize, result: Result<RowChange>) -> Result<()> {
+        match result {
+            Ok(_) if self.status == ImportStatus::Rejected => (),
+            Ok(RowChange::Inserted) => self.inserted += 1,
+            Ok(RowChange::Updated) => self.updated += 1,
+            Ok(RowChange::Unchanged) => self.unchanged += 1,
+            Err(e) if matches!(e.stage.as_str(), "import" | "constraint" | "bind") => {
+                self.reject(group, Some(index + 1), e)
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 }
 
@@ -212,20 +232,24 @@ fn fingerprint(
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn upsert(
-    g: &mut Graph,
-    label: &str,
-    props: &Params,
-    edge: Option<&BulkEdge>,
-    seen: &mut BTreeSet<u64>,
-    b: &Budget,
-) -> Result<(bool, bool)> {
-    if label == TABLE {
-        return Err(invalid("reserved import table"));
-    }
-    bulk::charge(g, label, props, edge.is_none(), b)?;
-    let pk = g.tables[label].primary_key.clone();
-    let id = if let Some(e) = edge {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeKey<'a> {
+    src: u64,
+    dst: u64,
+    label: &'a str,
+}
+
+enum EdgeMatch {
+    Missing,
+    One(u64),
+    Ambiguous,
+    Used,
+}
+
+type Target<'a> = (EdgeKey<'a>, EdgeMatch);
+
+impl<'a> EdgeKey<'a> {
+    fn resolve(g: &Graph, e: &BulkEdge<'a>) -> Result<Self> {
         let endpoint = |(name, key): &(&str, Value)| {
             if *name == TABLE {
                 return Err(invalid("reserved endpoint"));
@@ -233,42 +257,127 @@ fn upsert(
             g.lookup_id(name, key)
                 .ok_or_else(|| invalid("missing endpoint"))
         };
-        let src = endpoint(&e.source)?;
-        let dst = endpoint(&e.target)?;
-        let mut id = None;
+        Ok(Self {
+            src: endpoint(&e.source)?,
+            dst: endpoint(&e.target)?,
+            label: e.label,
+        })
+    }
+
+    fn find<'s>(&self, targets: &'s mut [Target<'_>]) -> Option<&'s mut EdgeMatch> {
+        let index = targets.binary_search_by(|(k, _)| k.cmp(self)).ok()?;
+        Some(&mut targets[index].1)
+    }
+}
+
+// Node upserts are complete, so typed endpoint IDs are stable. Keep only the
+// requested keys, even when one source has millions of unrelated neighbors.
+fn match_edges<'a>(g: &Graph, edges: &[BulkEdge<'a>], b: &Budget) -> Result<Vec<Target<'a>>> {
+    b.charge(edges.len() * size_of::<Target>())?;
+    let mut targets = Vec::with_capacity(edges.len());
+    for e in edges {
+        b.tick(1)?;
+        // Invalid rows are diagnosed in input order by upsert_edge.
+        if g.tables.get(e.label).is_some_and(|s| !s.is_node())
+            && let Ok(key) = EdgeKey::resolve(g, e)
+        {
+            targets.push((key, EdgeMatch::Missing));
+        }
+    }
+    targets.sort_unstable_by_key(|t| t.0);
+    targets.dedup_by_key(|t| t.0);
+    for group in targets.chunk_by_mut(|a, b| a.0.src == b.0.src) {
+        let src = group[0].0.src;
+        let mut remaining = group.len();
         for (rel, _) in g.neighbors(src, Direction::Out) {
             b.tick(1)?;
-            if rel["_label"] == label && rel["_dst"] == dst {
-                if id.is_some() {
-                    return Err(invalid("ambiguous parallel edges"));
+            let malformed = || invalid("malformed existing edge");
+            let key = EdgeKey {
+                src,
+                dst: rel["_dst"].as_u64().ok_or_else(malformed)?,
+                label: rel["_label"].as_str().ok_or_else(malformed)?,
+            };
+            let Some(found) = key.find(group) else {
+                continue;
+            };
+            if matches!(found, EdgeMatch::Missing) {
+                *found = EdgeMatch::One(rel["_id"].as_u64().ok_or_else(malformed)?);
+            } else if matches!(found, EdgeMatch::One(_)) {
+                *found = EdgeMatch::Ambiguous;
+                remaining -= 1;
+                // No later edge can resolve an ambiguity.
+                if remaining == 0 {
+                    break;
                 }
-                id = rel["_id"].as_u64();
             }
         }
-        match id {
-            Some(id) => id,
-            None => {
-                seen.insert(g.insert_edge_id(label, src, dst, props.clone())?);
-                return Ok((true, false));
-            }
-        }
-    } else {
-        let key = pk
-            .as_ref()
-            .and_then(|p| props.get(p))
-            .ok_or_else(|| invalid("missing primary key"))?;
-        match g.lookup_id(label, key) {
-            Some(id) => id,
-            None => {
-                seen.insert(g.insert_node_id(label, props.clone())?);
-                return Ok((true, false));
-            }
-        }
-    };
-    if !seen.insert(id) {
-        return Err(invalid("duplicate business key in batch"));
     }
-    let old = if edge.is_some() {
+    Ok(targets)
+}
+
+fn upsert_edge(
+    g: &mut Graph,
+    e: &BulkEdge,
+    targets: &mut [Target<'_>],
+    b: &Budget,
+) -> Result<RowChange> {
+    if e.label == TABLE {
+        return Err(invalid("reserved import table"));
+    }
+    bulk::charge(g, e.label, &e.properties, false, b)?;
+    let key = EdgeKey::resolve(g, e)?;
+    let found = key
+        .find(targets)
+        .ok_or_else(|| invalid("missing edge target"))?;
+    match *found {
+        EdgeMatch::Ambiguous => Err(invalid("ambiguous parallel edges")),
+        EdgeMatch::Used => Err(invalid("duplicate business key in batch")),
+        EdgeMatch::One(id) => {
+            *found = EdgeMatch::Used;
+            update(g, id, None, &e.properties, b)
+        }
+        EdgeMatch::Missing => {
+            g.insert_edge_id(e.label, key.src, key.dst, e.properties.clone())?;
+            // A failed insertion did not create a business key.
+            *found = EdgeMatch::Used;
+            Ok(RowChange::Inserted)
+        }
+    }
+}
+
+fn upsert_node(
+    g: &mut Graph,
+    node: &BulkNode,
+    seen: &mut BTreeSet<u64>,
+    b: &Budget,
+) -> Result<RowChange> {
+    if node.label == TABLE {
+        return Err(invalid("reserved import table"));
+    }
+    bulk::charge(g, node.label, &node.properties, true, b)?;
+    let pk = g.tables[node.label].primary_key.clone();
+    let key = pk
+        .as_ref()
+        .and_then(|p| node.properties.get(p))
+        .ok_or_else(|| invalid("missing primary key"))?;
+    if let Some(id) = g.lookup_id(node.label, key) {
+        if !seen.insert(id) {
+            return Err(invalid("duplicate business key in batch"));
+        }
+        return update(g, id, pk.as_deref(), &node.properties, b);
+    }
+    seen.insert(g.insert_node_id(node.label, node.properties.clone())?);
+    Ok(RowChange::Inserted)
+}
+
+fn update(
+    g: &mut Graph,
+    id: u64,
+    pk: Option<&str>,
+    props: &Params,
+    b: &Budget,
+) -> Result<RowChange> {
+    let old = if pk.is_none() {
         &g.edges[&id]
     } else {
         &g.nodes[&id]
@@ -281,16 +390,20 @@ fn upsert(
     }
     let old = old.clone();
     for (key, value) in props {
-        if Some(key) != pk.as_ref() {
+        if Some(key.as_str()) != pk {
             g.update(id, key, value.clone())?;
         }
     }
-    let new = if edge.is_some() {
+    let new = if pk.is_none() {
         &g.edges[&id]
     } else {
         &g.nodes[&id]
     };
-    Ok((false, !Graph::same_entity(&old, new)))
+    Ok(if Graph::same_entity(&old, new) {
+        RowChange::Unchanged
+    } else {
+        RowChange::Updated
+    })
 }
 
 impl Database {
@@ -350,27 +463,13 @@ impl Database {
             }
         };
         let mut seen = BTreeSet::new();
-        for (group, index, label, props, edge) in nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| ("node", i, n.label, &n.properties, None))
-            .chain(
-                edges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| ("edge", i, e.label, &e.properties, Some(e))),
-            )
-        {
-            match upsert(g, label, props, edge, &mut seen, budget) {
-                Ok(_) if report.status == ImportStatus::Rejected => (),
-                Ok((true, _)) => report.inserted += 1,
-                Ok((false, true)) => report.updated += 1,
-                Ok((false, false)) => report.unchanged += 1,
-                Err(e) if matches!(e.stage.as_str(), "import" | "constraint" | "bind") => {
-                    report.reject(group, Some(index + 1), e)
-                }
-                Err(e) => return Err(e),
-            }
+        for (index, node) in nodes.iter().enumerate() {
+            report.row("node", index, upsert_node(g, node, &mut seen, budget))?;
+        }
+        let mut targets = match_edges(g, edges, budget)?;
+        for (index, edge) in edges.iter().enumerate() {
+            let result = upsert_edge(g, edge, &mut targets, budget);
+            report.row("edge", index, result)?;
         }
         budget.check()?;
         if report.status == ImportStatus::Rejected {
