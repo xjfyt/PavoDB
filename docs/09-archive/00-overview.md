@@ -9,6 +9,7 @@
 
 | 日期 | 状态 | 阅读入口 |
 |---|---|---|
+| 2026-12-26 | DRAFT | [后续实验与验收次序](plans/2026-12-26-next-experiments.md) · [本轮实测入口](../08-progress/01-status.md) |
 | 2026-12-26 | DRAFT | [按需实耗、有界试导入与撤权后检索的下一阶段建议](plans/2026-12-26-verified-workloads.md) |
 | 2026-12-21 | DRAFT | [下一阶段开发建议与验收条件](plans/2026-12-21-next-stage.md) |
 | 2026-12-20 | ARCHIVED | [知识图谱与本体验收场景](plans/2026-12-20-knowledge-roadmap.md) · [实施结果](../08-progress/09-knowledge-roadmap.md) |

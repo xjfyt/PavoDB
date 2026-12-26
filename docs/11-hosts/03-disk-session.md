@@ -10,11 +10,15 @@
 
 默认只读，按 [RecordReader](../../prototypes/storage/README.md) 打开，不能创建或修复。显式 `--write` 由 [PointWriter](../../prototypes/storage/TRANSACTIONS.md) 独占现有文件。两种模式均在首条请求前完整校验一次实体、端点和索引，失败在标准错误报告并以非零状态退出。旧 v2 缺少索引时，先在关闭的副本上执行 `pavo --indexes rebuild DATABASE`。不切换整图加载。写模式还要求目录不含额外约束，至多 1,024 张表和 1 MiB 表定义。
 
+需要保持原件字节不变时，只用默认只读模式。`--write` 先独占打开现有 v2 写后端并允许正常恢复，再校验索引。即使因未建索引被拒，底层文件也可能变化，不能据此判定已执行 `set`。先在关闭的副本上验证和重建。[文件与客户端复核](../08-progress/19-integrated-preview.md)列出实际观察。
+
 默认逻辑值容量为 256 MiB。64 位系统可显式增至 4 GiB。打开审计不使用单次请求的步数或解码预算，可能持续数十秒。内存上限须另用操作系统控制。
 
 ## 二、逐行交换
 
 标准输入与输出均为无字节序标记的 UTF-8 JSON，每帧以 LF 结束。两个客户端要求响应中每个对象的字段名在解开转义后各不重复，拒绝非有限数和浮点溢出。输入行最多 1 MiB（`limits.frameBytes`），输出行最多 16 MiB（`limits.responseBytes`），均不计 LF。批次编码超限时直接返回 `budget`，不发送半帧或等待确认。可减小 `batchRows` 后从头重试。串行处理，无启动帧。先发 `info` 确认就绪。在两次请求之间关闭输入即正常退出。以下示例包含 `set`，启动会话时须加 `--write`，默认只读模式会拒绝写入。假定表 `V` 有整数主键 `id` 和非索引字段 `score`，节点 1 当前分数为 10。
+
+可先在 Bash 运行[独立命令行示例](00-overview.md)建立含三行 `V` 数据的临时库。回到同一终端执行 `target/debug/pavo --disk-session "$dir/demo.pavo" --write --profile-open`，逐行输入下列请求。写入会将分数改为 11，复跑时请新建示例库。首页的文章图没有 `V` 表。
 
 ```jsonl
 {"op":"info"}

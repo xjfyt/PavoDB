@@ -169,7 +169,7 @@ fn measured(reader: &DiskQuery) -> Result<Output> {
 | JSON 字段 | 计量口径 |
 |---|---|
 | `operators` | 依次列出与 `explain` 一致的 `operator`、`detail`、`estimatedReads`。估计为单次访问的候选读取量，未知为 `null` |
-| `calls`、`actualReads` | 本次执行实际开启该层访问的次数，以及这些访问累计探测的主键、遍历的属性或邻接项、扫描的实体数。已建索引时，有效主键探测未命中记一次，属性或邻接范围为空记零次。不可能命中的错误类型可提前返回。`Empty` 两项均为零 |
+| `calls`、`actualReads` | `calls` 统计进入该层访问的次数，含在读取前因超限、取消或键类型而停止的调用。`actualReads` 累计探测的主键、遍历的属性或邻接项、扫描的实体数。已建索引时，有效主键探测未命中记一次，属性或邻接范围为空记零次。不可能命中的错误类型可提前返回。例如[统计样例](examples/profile_sessions.rs)的单步预算在主键定位前耗尽，首个算子 `calls=1`、`actualReads=0`。`Empty` 两项均为零 |
 | `nodeRecords`、`edgeRecords` | 成功解码的节点、边记录。含端点核对和重复解码。端点复用时不重复计数。非访问算子的四项访问统计均为 `null` |
 | `matchedRows` | 到达末端且通过模式和过滤的行数，在跳过、取页、聚合和 `count(字段)` 排空值之前。无序 `LIMIT` 可能提前停止 |
 | `rows`、`batches` | 已交给消费回调的行数和批数，含消费失败的最后一批。成功的空结果为零行一批 |
