@@ -2,7 +2,7 @@
 
 > **对应代码** — [驱动](workload.py) · [报告复核](workload_report.py) · [进程计数](workload_process.py) · [生成规则](workload_graph.rs) · [进程内测量](../../crates/pavodb/examples/workload.rs) · [旧版夹具](../../prototypes/storage/examples/workload_seed.rs)
 > **维护提示** — 修改生成规则、测量分母、查询形状或计费时同步更新版本、语义核对和命令
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、在本机复验
 
@@ -136,3 +136,18 @@ python3 tools/bench/disk_session.py --workspace large-long-tail --scale large --
 ```
 
 自动安装 128 MiB 单进程限制，在同一个 `pavo --disk-session --write` 子进程内执行 1,000 次主键点查、100 次两跳、100 次双行原子更新，逐批对照固定版本与最新版本。每次两跳核对 4 批共 100 行的路径顺序和重复边。另校验批间取消、超限后的合法读取、释放固定版本和首尾两次审计信息。报告有 1,407 项操作，批次确认帧不另计。错误前核实的操作计入 `verified`，失败和未检部分保留在 `remaining`。输入帧由脚本预生成，只测全程及打开耗时，不代表实时客户端往返延迟。硬限制口径见[平台说明](LIMITS.md)。
+
+### 1、交替比较两份 CLI
+
+[开库对照驱动](compare_sessions.py)依次启动原会话驱动，每次独立限额、建立副本并校验全部请求。使用同一系统的两个 release 程序，源码提交必须通过构建记录另行核实。以下环境变量分别指向程序和对应完整 Git 提交，输出目录须不存在。
+
+```bash
+python3 -m unittest discover -s tools/bench -p test_compare_sessions.py
+python3 tools/bench/compare_sessions.py --workspace large-long-tail --scale large --distribution long-tail \
+  --baseline "$OLD_CLI" --baseline-revision "$OLD_REV" \
+  --candidate "$NEW_CLI" --candidate-revision "$NEW_REV" --pairs 4 --out session-pairs
+```
+
+每对先后顺序依次为 AB、BA，至少两对且总对数为偶数。不单独预热，不清系统页缓存。每次使用同一输入，旧程序和新程序都必须支持被测会话协议。驱动逐次核对程序与会话脚本摘要、夹具、请求流、初始信息中除耗时外的字段、审计次数、1,407 项工作量及计量来源。任意命令失败或输入不匹配立即终止，已经写出的单次报告保留，只有全数通过才写 `summary.json`。
+
+汇总给出每个版本打开毫秒数的中位数、两者之比（候选除以基线）、最大内存峰值，以及所有进程都有读取计数时的读取量中位数。逐轮保留总秒数，系统支持时另列存储层读取量。开库计时由 CLI 报告，进程计数覆盖全程。不能把全程字节量当作开库独占的物理读取量，也不能从这一对照推断其他规模或卷的冷启动时间。
