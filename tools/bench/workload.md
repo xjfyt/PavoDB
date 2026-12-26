@@ -165,3 +165,15 @@ python3 tools/bench/profile_sessions.py --workspace large-long-tail --scale larg
 每对先后顺序交替，先普通读取再采集计数，下一对反过来。另有一次独立逐行计时，不混入前两组。每进程限制 128 MiB，完整审计一次，计时范围见[磁盘索引](../../prototypes/storage/INDEX.md)。不清系统缓存。进程内复用一个不可变读取器。每项预热 5 次，默认再测 100 次，逐次核对页、顺序、错误阶段和统计稳定性。包括主键命中与未命中、热点两跳、单入边节点反向再正向两跳、第二页取消、预算拒绝、复用后读取。固定快照跨实际写入另由第八节验证。
 
 `latencyNs` 从调用前至返回，含收集各批，核对结果和编码报告不计入。`firstRowNs` 是驱动收到首个非空批次的时间，和 `profile.timing.firstRowNs` 的产出时刻不同。报告保留逐次数据，按最近秩汇总。开库每组仅六轮，p95 即最大值，不推断尾延迟。`reviewOver5Percent` 列出计数模式相对普通模式中位耗时增加超过 5% 的查询。此项提示复查，不改变正确性结论。比较不同程序的默认路径另用第八节驱动。
+
+## 十、只读试导入
+
+[试导入驱动](import_preview.py)使用同一份已建索引的源文件，安装 512 MiB 单进程限制。每次进程只进行一次完整审计，在同一份只读快照上预览 12 个独立请求。包括 1、4095、4096、4097 行，批内新增端点、末行错误、重复键、平行边、自环、更正、预算拒绝和取消。
+
+```bash
+cargo build --release --locked -p pavodb --example disk_import
+python3 tools/bench/import_preview.py --workspace large-long-tail --scale large \
+  --distribution long-tail --report preview-large.json
+```
+
+[负载程序](../../crates/pavodb/examples/disk_import.rs)只读源文件，不创建临时图或批间状态。外层记录进程峰值、全程 I/O 和文件摘要，程序内分别记录审计和预览的时间、累计预算及首个错误位置。进程写入量包括标准输出，不能据此推算数据文件写入量。参见[输入格式与限制](../../docs/10-developer-api/02-resumable-import.md)。本实验不覆盖可恢复提交。

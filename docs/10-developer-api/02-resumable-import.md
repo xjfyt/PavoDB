@@ -124,4 +124,11 @@ pavo --disk-import-preview fixture.pavo --source crm --sequence 1 --input batch.
 
 结构有效时输出一行 JSON。`ready`、`duplicate` 成功退出。业务拒绝输出 `rejected` 及 `rejections` 后以非零状态退出。参数、输入结构、存储和预算错误只向标准错误报告，以非零状态退出。没有 `--write` 参数。
 
-用 `cargo test --locked -p pavodb --test import --test disk_import --test disk_import_cli` 复核常驻对照、收据、输入边界和副本字节不变性。
+用 `cargo test --locked -p pavodb --test import --test disk_import --test disk_import_cli` 复核常驻对照、收据、输入边界和副本字节不变性。另可对[合成负载](../../tools/bench/README.md)中已验证的 `splitmix64-spokes-v1` 副本运行[规模用例](../../crates/pavodb/examples/disk_import.rs)。
+
+```bash
+cargo build --locked --release -p pavodb --example disk_import
+target/release/examples/disk_import fixture.pavo
+```
+
+示例记录一次全审计和各批的状态、计数、首个拒绝位置及预算使用量。外层另行限制进程内存，采集 I/O、临时空间与内存峰值，并对照前后文件摘要。示例不创建数据库或临时工作文件。

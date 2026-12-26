@@ -444,3 +444,88 @@ fn constraints_and_reserved_sources_fail_closed() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn isolated_pairs_and_invalid_labels_skip_unrelated_hub_payloads() -> Result<()> {
+    let dir = Temp::new();
+    let path = dir.0.join("pairs.pavo");
+    let db = create(&path)?;
+    let b = Budget::default();
+    let mut wide = node(8);
+    wide.properties
+        .insert("note".into(), json!("x".repeat(1 << 20)));
+    let mut target = node(4);
+    target
+        .properties
+        .insert("note".into(), json!("y".repeat(64 * 1024)));
+    let other = |a, b| BulkEdge {
+        label: "F",
+        ..edge(a, b)
+    };
+    // Both a matching source and a matching destination have an unrelated
+    // neighbor whose payload alone exceeds the entire preview budget.
+    db.session().bulk_insert(
+        [node(1), node(2), node(3), target, wide, text("A")],
+        [
+            edge(1, 8),
+            edge(8, 2),
+            edge(1, 2),
+            edge(8, 3),
+            edge(8, 4),
+            edge(1, 4),
+            edge(3, 3),
+            edge(3, 3),
+            other(3, 3),
+            other(3, 3),
+        ],
+        &b,
+    )?;
+    let input = [
+        edge(1, 2),
+        BulkEdge {
+            label: "Absent",
+            ..edge(1, 2)
+        },
+        BulkEdge {
+            source: ("W", json!("A")),
+            ..edge(1, 2)
+        },
+        BulkEdge {
+            source: ("W", json!("missing")),
+            ..edge(1, 2)
+        },
+        BulkEdge {
+            label: "V",
+            ..edge(8, 2)
+        },
+    ];
+    let expected = db.import_batch("p", 1, &[], &input, Preview, &b)?;
+    assert_eq!(expected.rejections.len(), 4);
+    let mixed = [other(1, 4), edge(1, 4)];
+    let ready = db.import_batch("p", 1, &[], &mixed, Preview, &b)?;
+    assert_eq!(
+        (ready.status, ready.inserted, ready.unchanged),
+        (Ready, 1, 1)
+    );
+    let parallel = [other(3, 3), edge(3, 3)];
+    let rejected = db.import_batch("p", 1, &[], &parallel, Preview, &b)?;
+    assert_eq!(rejected.rejections.len(), 2);
+    drop(db);
+    let f = reader(&path)?;
+    let dry = DiskImport::new(&f, &b)?;
+    let small = || Budget::new(128, 64 * 1024);
+    assert_eq!(dry.preview_batch("p", 1, &[], &input, &small())?, expected);
+    // Reading and retaining node 4 and checking one intersecting edge
+    // charge its payload three times. A second cursor would charge it again.
+    let once = Budget::new(128, 224 * 1024);
+    assert_eq!(dry.preview_batch("p", 1, &[], &mixed, &once)?, ready);
+    assert_eq!(
+        dry.preview_batch("p", 1, &[], &parallel, &small())?,
+        rejected
+    );
+    let hit = dry.preview_batch("p", 1, &[], &[edge(1, 2)], &small())?;
+    assert_eq!((hit.status, hit.unchanged), (Ready, 1));
+    let miss = dry.preview_batch("p", 1, &[], &[edge(1, 3)], &small())?;
+    assert_eq!((miss.status, miss.inserted), (Ready, 1));
+    Ok(())
+}
