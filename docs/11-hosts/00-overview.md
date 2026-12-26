@@ -97,6 +97,10 @@ pavo --indexes verify graph.pavo
 
 在 `verify` 末尾增加 `--profile`，成功时附带 `openAudit`，各阶段的时间和计数见[审计口径](../../prototypes/storage/INDEX.md)。该开关不适用于 `rebuild`。
 
+### 5、只读试导入
+
+`pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json` 在已索引的 v2 副本上核对一批计划插入的节点与边。完整审计后按需读键，不写数据或推进收据。批次上限为 4 MiB、节点与边合计 4096 行。可选 `--max-graph-bytes`、`--query-steps` 和 `--query-bytes`。发生业务拒绝时输出带行号的报告并以非零状态退出。输入示例、预算、已提交批次重放及不支持更正等限制见[可恢复导入](../10-developer-api/02-resumable-import.md)。
+
 ## 二、浏览器
 
 [启动与协议](../../prototypes/hosts/README.md) 使用 Python 标准库。默认仅提供健康检查，显式选择 `--ui viewer` 后，从新建小图库的关闭副本加载只读查询结果。HTTP 请求只能使用固定模板，不能传 Cypher、路径或写操作。服务只监听本机，无登录和租户隔离，禁止将其暴露到公网。

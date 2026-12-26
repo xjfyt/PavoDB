@@ -99,3 +99,29 @@ assert_eq!(report.position, position);
 显式输入的节点表或关系表若含额外 `UNIQUE`，在查业务行前拒绝相应输入行。局部数据不足以证明全表唯一性。其余行复用常驻导入的类型、非空、端点、重复键和属性比较规则。省略属性保留旧值。提供属性后若规范化的记录发生变化，按行拒绝更正。`updated` 恒为 0。`Ready` 只表示本批在这份快照上可接受，没有预留磁盘空间。
 
 每次调用结束时丢弃工作图。预览不落收据，不推进来源，不向下一次预览暴露本批记录。4097 行不能自动拆成两个相互可见的批次。需要持续推进位置或更正时，另用第一节的常驻导入，在持有写者时重新校验。
+
+### 2、命令行与复核
+
+[命令行入口](../../crates/pavodb/src/bin/pavo/disk_import.rs)每次打开一个文件、审计一次、预览一批。假定合成图还有 `E(FROM V TO V)`，将输入保存为 UTF-8 的 `batch.json`。
+
+```json
+{
+  "nodes": [
+    {"label": "V", "properties": {"id": 1}},
+    {"label": "V", "properties": {"id": 2}}
+  ],
+  "edges": [
+    {"label": "E", "source": ["V", 1], "target": ["V", 2], "properties": {}}
+  ]
+}
+```
+
+```bash
+pavo --disk-import-preview fixture.pavo --source crm --sequence 1 --input batch.json
+```
+
+两组数组和每行的全部结构字段都必填。端点是标签和 INT64 或 STRING 主键组成的二元数组。重复字段、未知结构字段、输入超过 4 MiB 或合计超过 4096 行会在打开库前退出。`--max-graph-bytes` 限制已有库的逻辑字节。`--query-steps` 和 `--query-bytes` 默认分别为 2,000,000 步和 128 MiB，计入预览中的位置读取、输入摘要、索引读取及工作图估算。文件解析和初始完整审计独立于预览预算。预算字节与操作系统的内存峰值需分别测量。
+
+结构有效时输出一行 JSON。`ready`、`duplicate` 成功退出。业务拒绝输出 `rejected` 及 `rejections` 后以非零状态退出。参数、输入结构、存储和预算错误只向标准错误报告，以非零状态退出。没有 `--write` 参数。
+
+用 `cargo test --locked -p pavodb --test import --test disk_import --test disk_import_cli` 复核常驻对照、收据、输入边界和副本字节不变性。

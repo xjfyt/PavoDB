@@ -1,4 +1,6 @@
 //! PavoDB's local CLI. The legacy stdin protocol still uses one statement per line.
+#[path = "pavo/disk_import.rs"]
+mod disk_import;
 #[path = "pavo/disk_session.rs"]
 mod disk_session;
 #[path = "pavo/format.rs"]
@@ -22,6 +24,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] [--max-open-records N] --copy SOURCE NEW_DIRECTORY
 pavo --disk-session DATABASE [--write] [--profile-open] [--max-graph-bytes N]
+pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json [--query-steps N] [--query-bytes N]
 pavo --disk-query DATABASE -c QUERY [--explain | --profile [--timing]] [--batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify DATABASE [--profile] [--max-graph-bytes N] [--query-bytes N]
@@ -34,16 +37,18 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --version            Print package version and exit
   --disk-session       Audited local v2 JSONL session, read-only unless --write
   --profile-open       Include the initial audit in disk-session info replies
+  --disk-import-preview  Preview one insert-only batch on a closed, indexed v2 file
+  --input BATCH.json   UTF-8 object with nodes and edges arrays (4 MiB, 4096 rows total)
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
   --explain            Show the disk plan without visiting records
   --profile            Report actual work with --disk-query or --indexes verify (JSON)
   --timing             With --profile, also measure first/last row, callback and elapsed time
   --batch-rows N       Emit JSON batches followed by a completion record on success
-  --query-steps N      Cumulative work budget for disk query (default 2000000)
+  --query-steps N      Cumulative work budget for disk query or import preview (default 2000000)
   --indexes            Verify all v2 index keys, or exclusively rebuild from records
   --property T FIELD   Replace the entire optional equality index set (repeatable)
   --clear-properties   Remove all optional property indexes during rebuild
-  --query-bytes N      Budget for disk query (128 MiB) or --indexes (unlimited)
+  --query-bytes N      Budget for disk query or import preview (128 MiB) or --indexes (unlimited)
   --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
   --max-open-records N  Bound node and edge count on full v2 open only (default unlimited)
   -c, --execute QUERY  Execute one Cypher statement
@@ -283,6 +288,7 @@ impl Options {
                         | "--max-graph-bytes"
                         | "--max-open-records"
                         | "--disk-query"
+                        | "--disk-import-preview"
                         | "--query-bytes"
                         | "--query-steps"
                         | "--batch-rows"
@@ -466,6 +472,9 @@ fn run() -> Result<()> {
     if matches!(args.as_slice(), [flag] if flag == "--version") {
         println!("pavo {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "--disk-import-preview") {
+        return disk_import::run(&args[1..]);
     }
     if args.first().is_some_and(|s| s == "--disk-session") {
         return disk_session::run(&args[1..]);
