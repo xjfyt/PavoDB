@@ -3,7 +3,10 @@
 //! journal must therefore prove its own origin, including after a clone.
 use super::{Graph, Result, Value, corrupt};
 
-pub(super) const LIMIT: usize = 4096;
+// One full import (4096 business rows) and its atomic receipt must fit
+// together. Creating the journal table still changes the schema and falls
+// back to full validation, as does any larger set of changed identities.
+pub(super) const LIMIT: usize = 4096 + 1;
 
 impl Graph {
     /// Start a bounded journal for storage. Doesn't make this graph trusted.
@@ -196,6 +199,32 @@ mod tests {
         tx.rebuild()?;
         assert!(!tx.validate_delta(&old)?);
         assert!(tx.validate_for_commit(&old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn full_batch_and_receipt_fit_but_one_more_change_forces_full_validation() -> Result<()> {
+        let old = base()?;
+        for nodes_only in [true, false] {
+            let mut tx = old.fork_for_write();
+            for i in 0..4096 {
+                if nodes_only {
+                    tx.insert_node_id("N", Props::from_iter([("k".into(), json!(100 + i))]))?;
+                } else {
+                    tx.insert_edge_id("R", 1, 2, Props::new())?;
+                }
+            }
+            let last = tx.insert_node_id("N", Props::from_iter([("k".into(), json!(30))]))?;
+            assert!(tx.validate_delta(&old)?);
+            tx.nodes.get_mut(&last).unwrap()["k"] = json!(31);
+            assert!(tx.validate_for_commit(&old).is_err());
+            tx.nodes.get_mut(&last).unwrap()["k"] = json!(30);
+            tx.insert_edge_id("R", 2, 1, Props::new())?;
+            assert!(!tx.validate_delta(&old)?);
+            tx.validate_for_commit(&old)?;
+            tx.edges.get_mut(&3).unwrap()["_src"] = json!(2);
+            assert!(tx.validate_for_commit(&old).is_err());
+        }
         Ok(())
     }
 
