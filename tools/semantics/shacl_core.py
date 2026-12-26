@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 import subprocess
 
-from rdflib.compare import isomorphic
+from rdflib.compare import isomorphic, to_canonical_graph
 from rdflib.util import from_n3
 
 from rdf11 import MF, fixture, term
@@ -44,24 +44,45 @@ def references(g, report):
     for row in g.objects(report, SH.result):
         values = {k: g.value(row, SH[k], any=False) for k in FIELDS}
         if isinstance(values["resultPath"], rdf.BNode):
+            if len(list(g.predicate_objects(values["resultPath"]))) != 1:
+                raise ValueError("ambiguous reference path")
             values["inverse"] = True
             values["resultPath"] = g.value(values["resultPath"], SH.inversePath, any=False)
-            if not values["resultPath"]:
+        if values.get("inverse") or values["resultPath"] is not None:
+            if not isinstance(values["resultPath"], rdf.URIRef):
                 raise ValueError("unsupported reference path")
         rows.append(values)
     return conforms.toPython(), rows
 
 
-def candidate(reply):
+def predicate_path(path):
+    if (not isinstance(path, dict) or set(path) != {"predicate", "inverse"}
+            or type(path["inverse"]) is not bool or not isinstance(path["predicate"], str)):
+        raise ValueError("malformed predicate path")
+    if not (path["predicate"].startswith("<") and path["predicate"].endswith(">")):
+        raise ValueError("predicate must be an IRI")
+    predicate = from_n3(path["predicate"])
+    if not isinstance(predicate, rdf.URIRef):
+        raise ValueError("predicate must be an IRI")
+    return predicate, path["inverse"]
+
+
+def candidate(reply, read_path=predicate_path):
+    if type(reply["conforms"]) is not bool or not isinstance(reply["results"], list):
+        raise ValueError("invalid candidate report")
     rows = []
     for violation in reply["results"]:
         row = {}
         for key in FIELDS:
             value = violation[key]
-            if key == "resultPath" and value:
-                row["inverse"] = value["inverse"]
-                value = value["predicate"]
-            row[key] = from_n3(value) if value is not None else None
+            if key == "resultPath" and value is not None:
+                row[key], row["inverse"] = read_path(value)
+            else:
+                if value is not None and not isinstance(value, str):
+                    raise ValueError("invalid candidate term")
+                row[key] = from_n3(value) if value is not None else None
+                if value is not None and row[key] is None:
+                    raise ValueError("invalid candidate term")
         rows.append(row)
     return reply["conforms"], rows
 
@@ -84,7 +105,25 @@ def results(rows):
 
 
 def compare(a, b):
-    return a[0] == b[0] and len(a[1]) == len(b[1]) and isomorphic(results(a[1]), results(b[1]))
+    return (type(a[0]) is bool and type(b[0]) is bool and a[0] == b[0]
+            and len(a[1]) == len(b[1]) and isomorphic(results(a[1]), results(b[1])))
+
+
+def evidence(conforms, graph):
+    """Keep the compared fields only. Blank labels are local to one report."""
+    graph = to_canonical_graph(graph)
+    subjects = set(graph.subjects(SH.focusNode))
+    rows = []
+    for node in sorted(subjects):
+        row = {}
+        for key in FIELDS:
+            value = graph.value(node, SH[key], any=False)
+            row[key] = None if value is None else value.n3()
+        if (node, SH.inversePath, rdf.Literal(True)) in graph:
+            row["inverse"] = True
+        rows.append(row)
+    paths = sorted([s.n3(), p.n3(), o.n3()] for s, p, o in graph if s not in subjects)
+    return {"conforms": conforms, "results": rows, "pathTriples": paths}
 
 
 def jena(args, shapes, data):
@@ -118,15 +157,18 @@ def check(args, directory, path):
     req = {"op": "validate", "shapes": shape_graph.serialize(format="nt"),
            "data": data.read_text(encoding="utf-8"), "dataBase": data.as_uri()}
     reply = call(args.cli, req)
-    info = {"expectedResults": len(expectation[1]), "status": "fail"}
+    reports = {"expected": evidence(expectation[0], results(expectation[1]))}
+    info = {"expectedResults": len(expectation[1]), "status": "fail", "reports": reports}
     if not reply["ok"]:
         info["diagnostic"] = reply["stage"] + ": " + reply["message"][:120]
         return info
     actual = candidate(reply["result"])
+    reports["candidate"] = evidence(actual[0], results(actual[1]))
     info["actualResults"] = len(actual[1])
     info["matchesExpected"] = compare(actual, expectation)
     if not args.candidate_only:
         reference, info["jenaDiagnosticLines"] = jena(args, shapes, data)
+        reports["jena"] = evidence(reference[0], results(reference[1]))
         info["jenaResults"] = len(reference[1])
         info["matchesJena"] = compare(actual, reference)
         info["jenaMatchesExpected"] = compare(expectation, reference)

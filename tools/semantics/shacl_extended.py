@@ -8,7 +8,7 @@ import subprocess
 from rdflib.compare import isomorphic
 
 from rdf11 import MF, fixture, term
-from shacl_core import FIELDS, INCLUDE, PARTS, REV, SH, SHT, candidate, opts
+from shacl_core import FIELDS, INCLUDE, PARTS, REV, SH, SHT, candidate, evidence, opts, predicate_path
 from support import arguments, call, rdf, save
 
 
@@ -25,6 +25,10 @@ REQUIRED = {
     "property/lessThan-001", "property/lessThan-002", "property/lessThanOrEquals-001",
     "property/qualifiedMinCountDisjoint-001", "property/qualifiedValueShape-001",
     "property/qualifiedValueShapesDisjoint-001", "node/qualified-001",
+    "path/path-alternative-001", "path/path-complex-001", "path/path-complex-002",
+    "path/path-oneOrMore-001", "path/path-sequence-001", "path/path-sequence-002",
+    "path/path-sequence-duplicate-001", "path/path-strange-001", "path/path-strange-002",
+    "path/path-zeroOrMore-001", "path/path-zeroOrOne-001",
 }
 UNSUPPORTED = (
     "unsupported SHACL predicate <", "unsupported SHACL property path",
@@ -102,6 +106,48 @@ def reference(graph, root):
     return report_graph(flag.toPython() if flag is not None else None, rows, graph)
 
 
+def expression(graph, path, depth=1):
+    """Rebuild the RDF tree exactly. Do not flatten, reorder or intern lists."""
+    if depth > 16 or not isinstance(path, dict):
+        raise ValueError("invalid or overlong path")
+    if "predicate" in path:
+        predicate, inverse = predicate_path(path)
+        if not inverse:
+            return predicate
+        if depth >= 16:
+            raise ValueError("overlong inverse path")
+        operator, child = SH.inversePath, predicate
+    elif len(path) == 1:
+        name, value = next(iter(path.items()))
+        if name in ("sequence", "alternativePath"):
+            if not isinstance(value, list) or len(value) < 2:
+                raise ValueError("path requires a list of at least two expressions")
+            child = rdf.RDF.nil
+            for part in reversed(value):
+                cell = rdf.BNode()
+                graph.add((cell, rdf.RDF.first, expression(graph, part, depth + 1)))
+                graph.add((cell, rdf.RDF.rest, child))
+                child = cell
+            if name == "sequence":
+                return child
+            operator = SH.alternativePath
+        elif name in ("inversePath", "oneOrMorePath", "zeroOrOnePath", "zeroOrMorePath"):
+            operator, child = SH[name], expression(graph, value, depth + 1)
+        else:
+            raise ValueError("unknown path operator")
+    else:
+        raise ValueError("ambiguous path expression")
+    node = rdf.BNode()
+    graph.add((node, operator, child))
+    return node
+
+
+def candidate_report(reply):
+    expressions = rdf.Graph()
+    conforms, rows = candidate(reply, lambda value: (expression(expressions, value), False))
+    return report_graph(conforms, rows, expressions)
+
+
 def same(a, b):
     return a[:2] == b[:2] and isomorphic(a[2], b[2])
 
@@ -144,7 +190,7 @@ def sample(path):
         shape_text = manifest.serialize(format="nt")
     else:
         shape_text = shapes.read_text(encoding="utf-8")
-    request = {"op": "validate", "shapes": shape_text, "shapeBase": shapes.as_uri(),
+    request = {"op": "validate", "complexPaths": True, "shapes": shape_text, "shapeBase": shapes.as_uri(),
                "data": data.read_text(encoding="utf-8"), "dataBase": data.as_uri()}
     return shapes, data, request, expected
 
@@ -165,13 +211,15 @@ def jena(args, shapes, data):
 
 def check(args, key, path):
     shapes, data, request, expected = sample(path)
+    reports = {"expected": evidence(expected[0], expected[2])}
     info = {"id": key, "expectedConforms": expected[0], "expectedResults": expected[1],
-            "status": "error", "jenaStatus": "not-run"}
+            "status": "error", "jenaStatus": "not-run", "reports": reports}
     actual = None
     try:
         reply = call(args.cli, request)
         if reply["ok"]:
-            actual = report_graph(*candidate(reply["result"]))
+            actual = candidate_report(reply["result"])
+            reports["candidate"] = evidence(actual[0], actual[2])
             info.update(actualConforms=actual[0], actualResults=actual[1],
                         matchesExpected=same(actual, expected))
             info["status"] = "pass" if info["matchesExpected"] else "difference"
@@ -186,6 +234,7 @@ def check(args, key, path):
     if not args.candidate_only:
         try:
             other, info["jenaDiagnosticLines"] = jena(args, shapes, data)
+            reports["jena"] = evidence(other[0], other[2])
             info.update(jenaConforms=other[0], jenaResults=other[1],
                         jenaMatchesExpected=same(other, expected))
             info["jenaStatus"] = "pass" if info["jenaMatchesExpected"] else "difference"

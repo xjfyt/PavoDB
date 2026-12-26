@@ -26,6 +26,8 @@ python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli ta
 
 保留三方比较。标准预期和独立参考分别记数，任一不一致严格模式返回非零。已知 `property/uniqueLang-001` 的三条违规在 W3C 预期中没有具体值，Jena 另附三个值。诊断中的 `sameExceptValue` 只用于定位，不能免除差异。该工具不把跳过、报告对照或 RDF 样本合入 200 个核心场景。
 
+两组检查都在本地报告的 `reports` 下分别保存已取得的 `expected`、`candidate`、`jena` 结果。每条违规记录焦点、路径、组件、值和严重度，缺失的可选字段为 `null`。固定组用 `inverse:true` 标记逆向，补充组的路径空白节点可从同一份结果的 `pathTriples` 追溯。空白节点编号只在各自结果中有效，比较仍以图同构为准。
+
 ### 1、冻结清单外的独立检查
 
 在同一环境中运行[补充工具](shacl_extended.py)，单独核对其余 51 项。工具固定排序后的用例标识摘要，原来的 47 项与 200 个核心场景保持不变。
@@ -34,9 +36,15 @@ python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli ta
 python tools/semantics/shacl_extended.py --checkout "$fixtures/data-shapes" --cli target/release/pavo-knowledge --java "$JAVA_HOME/bin/java" --jena "$JENA_HOME" --report "$reports/shacl-extended.json"
 ```
 
-检查器保留嵌套路径、列表次序、重复项与空白节点共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。已支持的 27 项覆盖未引用的路径、封闭节点形状、属性值的集合与大小比较、`xsd:byte`、逻辑组合、节点形状及嵌套属性。包括重复引用 `node/xone-duplicate` 和共享子形状 `validation-reports/shared`。这些项目退回拒绝会按错误处理。其余 24 项的明确拒绝单列为 `unsupported`，涉及复合路径、限定计数、正则、`rdf:HTML`、`xsd:dateTime` 和复合示例。Jena 在 51 项中有 50 项符合 W3C 预期，`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。
+补充工具为离线 `validate` 请求开启 `complexPaths`。固定 47 项仍使用默认请求。检查器将候选报告中的路径还原为 RDF 图，保留嵌套路径、列表次序和重复项，按图同构检查空白节点的共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。
 
-退出码 1 表示存在差异、执行错误或清单不完整，当前三方对照会因上述路径差异返回 1。以 `--candidate-only` 替代 `--jena` 时只检查 W3C，当前返回 2，表示仍有未支持项且没有其他差异。只有所选对照的 51 项全部匹配才返回 0。
+候选的 `ShapePath` 以树表示表达式，没有保存路径空白节点的共享身份。例如，`(_:inv _:inv)` 的两个位置指向同一个逆向路径节点。即使改名，仍共享该节点的参考图可以通过同构比较。候选报告会重建两个独立的逆向路径节点。即使取值相同，这种结构差异仍计为 `difference`。参见[共享路径与重复表达式的回归用例](test_shacl_reports.py)。
+
+此前的 27 项覆盖未引用的路径、封闭节点形状、属性值的集合与大小比较、`xsd:byte`、逻辑组合、节点形状及嵌套属性，包括重复引用 `node/xone-duplicate` 和共享子形状 `validation-reports/shared`。此前明确拒绝的 24 项中，新增 4 项限定参数和 11 项复合路径作为必检项。以上 42 项退回拒绝均计为错误。其余项目只在明确拒绝未支持的功能时单列为 `unsupported`，涉及正则、`rdf:HTML`、`xsd:dateTime` 和复合示例。必检项数量不代表实测匹配数。
+
+已记录的独立对照中，Jena 有 50 项符合 W3C 预期。`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。[合成报告测试](test_shacl_reports.py)复查这项差异和 `uniqueLang-001` 的值差异，确保诊断不会把失败计为通过。
+
+退出码 1 表示存在差异、执行错误或清单不完整，上述路径差异也会触发。以 `--candidate-only` 替代 `--jena` 时只检查 W3C。退出码 2 表示仍有未支持项且没有其他差异。只有所选对照的 51 项全部匹配才返回 0。
 
 ## 三、知识工作流与回归
 
