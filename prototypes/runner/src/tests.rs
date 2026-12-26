@@ -42,6 +42,47 @@ fn prepared_pages_preserve_order_and_transaction_boundary() {
 }
 
 #[test]
+fn prepared_walk_rebinds_page_bounds_and_snapshot_after_cancel() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"execute","query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY, score INT64)"}
+{"id":3,"op":"execute","query":"CREATE REL TABLE E(FROM V TO V)"}
+{"id":4,"op":"execute","query":"UNWIND [1,2,3,4] AS x CREATE (:V {id:x,score:x*10})"}
+{"id":5,"op":"execute","query":"MATCH (a:V {id:1}), (b:V {id:2}), (c:V {id:3}), (d:V {id:4}) CREATE (a)-[:E]->(b), (a)-[:E]->(b), (a)-[:E]->(c), (a)-[:E]->(d)"}
+{"id":6,"op":"prepare","query":"MATCH (:V {id:$root})<-[:E]-(:V)-[:E]->(v:V) RETURN v.id,v.score SKIP $off LIMIT $take"}
+{"id":7,"op":"execute","handle":1,"params":{"root":3,"off":0,"take":10}}
+{"id":8,"op":"begin"}
+{"id":9,"op":"execute","query":"MATCH (v:V {id:2}) SET v.score=91"}
+{"id":10,"op":"execute","handle":1,"params":{"root":3,"off":1,"take":2},"pageSize":1}
+{"id":11,"op":"cancel"}
+{"id":12,"op":"execute","handle":1,"params":{"root":3,"off":1,"take":2},"pageSize":1}
+{"id":13,"op":"fetch"}
+{"id":14,"op":"execute","handle":1,"params":{"root":3,"off":2,"take":0},"pageSize":1}
+{"id":15,"op":"execute","handle":1,"params":{"root":1,"off":0,"take":1},"pageSize":1}
+{"id":16,"op":"close"}"#);
+    assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+    assert_eq!(replies[5]["handle"], 1);
+    assert_eq!(
+        replies[6]["rows"],
+        json!([[2, 20], [2, 20], [3, 30], [4, 40]])
+    );
+    // SKIP consumes one parallel match. The wire page covers just one of
+    // the two remaining rows requested by LIMIT.
+    assert_eq!(replies[9]["rows"], json!([[2, 91]]));
+    assert_eq!(replies[9]["more"], true);
+    assert_eq!(replies[9]["inTransaction"], true);
+    assert_eq!(replies[10]["inTransaction"], false);
+    assert_eq!(replies[11]["rows"], json!([[2, 20]]));
+    assert_eq!(replies[11]["more"], true);
+    assert_eq!(replies[12]["rows"], json!([[3, 30]]));
+    assert_eq!(replies[12]["more"], false);
+    for reply in &replies[13..15] {
+        assert_eq!(reply["columns"], json!(["v.id", "v.score"]));
+        assert_eq!(reply["rows"], json!([]));
+        assert_eq!(reply["more"], false);
+    }
+}
+
+#[test]
 fn cancel_rolls_back_uncommitted_data_and_discards_pages() {
     let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
 {"id":2,"op":"execute","query":"CREATE NODE TABLE V(id INT64, PRIMARY KEY(id))"}
