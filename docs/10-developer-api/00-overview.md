@@ -2,7 +2,7 @@
 
 > **对应代码** — `crates/pavodb/src/lib.rs` 与 `crates/pavodb/tests/sessions.rs`
 > **维护提示** — 公开类型、查询方言、错误与资源语义变化时更新
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 逐批预览、续传和更正见[可恢复导入](02-resumable-import.md)。
 
@@ -84,7 +84,7 @@ RETURN n.id, n.name
 
 节点和关系都可用 `SET n += $props`。`SET n = {name:'Pavo'}` 也只更新列出的字段，省略列保留原值。迁移依赖整图属性替换的查询时，须显式列出要清空的字段。`SET n = $props`、修改主键、写入保留字段或未声明列会失败。详见[更新规则](../../prototypes/execution/README.md)。
 
-`Database::open_read_only(path)` 使用文件只读模式，不创建缺失文件，不修复不干净的库。调用 `db.copy_to(new_directory)` 将最近已提交的快照复制到新目录的 `graph.pavo`，关闭重开后核对图内容及身份。返回路径前不切换使用者。目标目录必须不存在，失败时可能留下半成品，请换新路径。v1 文件通过此方式写出 v2 格式。
+`Database::open_read_only(path)` 使用文件只读模式，不创建缺失文件，不修复不干净的库。调用 `db.copy_to(new_directory)` 将最近已提交的快照写入全新私有目录中的 `candidate.tmp`。关闭重开后核对图内容、身份和基本索引，再用硬链接排他创建 `graph.pavo`。目标卷需支持硬链接。写入、复核或链接失败时保留原件，换新目录重试。不得使用未验收目录或临时文件。v1 文件通过此方式写出 v2 格式。见[复制回归](../../crates/pavodb/tests/copy.rs)及[发布中断测试](../../crates/pavodb/src/migration/crash.rs)。
 
 ### 1、显式文件容量
 

@@ -378,7 +378,6 @@ impl MigrationPlan {
         let directory = directory.as_ref();
         std::fs::create_dir(directory).map_err(io)?;
         let stage = directory.join("candidate.tmp");
-        let final_path = directory.join("graph.pavo");
         {
             let copy = Database::create_new_with_options(&stage, db.options())?;
             let mut writer = copy.0.begin()?;
@@ -394,13 +393,20 @@ impl MigrationPlan {
         }
         self.rebuild_indexes(&stage, db.options(), budget)?;
         budget.check()?;
-        // Use no-replace semantics even if a directory entry appeared after create_dir.
-        #[cfg(test)]
-        crash::boundary(false);
-        std::fs::hard_link(&stage, &final_path).map_err(io)?;
-        #[cfg(test)]
-        crash::boundary(true);
-        let _ = std::fs::remove_file(&stage);
-        Ok(final_path)
+        publish_verified(&stage)
     }
+}
+
+// Ordinary backups and migrations both publish a closed, verified file.
+// Never replace an entry that appeared after create_dir. Once linked,
+// failure to remove the temporary name must not report a failed publication.
+pub(super) fn publish_verified(stage: &Path) -> Result<PathBuf> {
+    let target = stage.with_file_name("graph.pavo");
+    #[cfg(test)]
+    crash::boundary(false);
+    std::fs::hard_link(stage, &target).map_err(io)?;
+    #[cfg(test)]
+    crash::boundary(true);
+    let _ = std::fs::remove_file(stage);
+    Ok(target)
 }

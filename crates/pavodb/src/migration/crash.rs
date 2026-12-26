@@ -15,6 +15,58 @@ pub(super) fn boundary(published: bool) {
 }
 
 #[test]
+fn publication_never_replaces_a_late_destination() {
+    let tmp = support::Temp::new();
+    let stage = tmp.0.join("candidate.tmp");
+    let target = tmp.0.join("graph.pavo");
+    fs::write(&stage, b"candidate").unwrap();
+    fs::write(&target, b"existing").unwrap();
+    assert_eq!(publish_verified(&stage).unwrap_err().stage, "storage");
+    assert_eq!(fs::read(target).unwrap(), b"existing");
+    assert_eq!(fs::read(stage).unwrap(), b"candidate");
+}
+
+#[test]
+fn process_exit_at_backup_publication() -> Result<()> {
+    const DIR: &str = "PAVO_BACKUP_CRASH_FIXTURE";
+    const AFTER: &str = "PAVO_BACKUP_CRASH_AFTER";
+    if let Some(dir) = std::env::var_os(DIR) {
+        let db = Database::memory();
+        let mut s = db.session();
+        s.execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())?;
+        s.execute("CREATE (:V {id:42})", Params::new())?;
+        PHASE.set(Some(std::env::var_os(AFTER).is_some()));
+        db.copy_to(dir)?;
+        panic!("expected process termination");
+    }
+
+    let tmp = support::Temp::new();
+    for (phase, exit) in [("before", 72), ("after", 73)] {
+        let dir = tmp.0.join(phase);
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("migration::crash::process_exit_at_backup_publication")
+            .env(DIR, &dir)
+            .env_remove(AFTER);
+        if phase == "after" {
+            cmd.env(AFTER, "yes");
+        }
+        assert_eq!(cmd.status().unwrap().code(), Some(exit));
+        let path = dir.join("graph.pavo");
+        assert!(dir.join("candidate.tmp").is_file());
+        assert_eq!(path.try_exists().unwrap(), phase == "after");
+        if phase == "after" {
+            RecordReader::open(&path)?.verify_indexes(&Budget::default())?;
+            let result = Database::open_read_only(&path)?
+                .session()
+                .execute("MATCH (n:V) RETURN n.id", Params::new())?;
+            assert_eq!(result.rows, [[json!(42)]]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn process_exit_at_publication_never_exposes_an_unverified_migration() -> Result<()> {
     const DIR: &str = "PAVO_MIGRATION_CRASH_FIXTURE";
     const AFTER: &str = "PAVO_MIGRATION_CRASH_AFTER";

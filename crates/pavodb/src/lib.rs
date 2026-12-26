@@ -104,8 +104,9 @@ impl Database {
         self.0.options()
     }
 
-    /// Copy one committed snapshot into a new directory. Verify it before returning.
-    /// Source files and active uncommitted changes are never modified.
+    /// Copy a committed snapshot into a new private directory on a volume
+    /// supporting hard links. Only publish graph.pavo after checking the
+    /// reopened graph and indexes. Never use a leftover candidate.tmp.
     pub fn copy_to(&self, directory: impl AsRef<Path>) -> Result<std::path::PathBuf> {
         let directory = directory.as_ref();
         let snapshot = self.0.snapshot()?;
@@ -117,21 +118,23 @@ impl Database {
             return Err(Error::new("budget", "copy exceeds max_open_records"));
         }
         std::fs::create_dir(directory).map_err(|e| Error::new("storage", e.to_string()))?;
-        let target = directory.join("graph.pavo");
+        let stage = directory.join("candidate.tmp");
         {
-            let dest = Self::create_new_with_options(&target, self.options())?;
+            let dest = Self::create_new_with_options(&stage, self.options())?;
             let mut tx = dest.0.begin()?;
             *tx.graph() = (*snapshot).clone();
             tx.commit()?;
         }
-        if Self::open_read_only_with_options(&target, self.options())?
+        if Self::open_read_only_with_options(&stage, self.options())?
             .0
             .snapshot()?
             != snapshot
         {
             return Err(Error::new("storage", "copied snapshot failed verification"));
         }
-        Ok(target)
+        RecordReader::open_with_options(&stage, self.options())?
+            .verify_indexes(&Budget::new(usize::MAX, usize::MAX))?;
+        migration::publish_verified(&stage)
     }
     pub fn session(&self) -> Session {
         Session {
