@@ -66,6 +66,25 @@ pub struct BudgetUsage {
 }
 
 impl BudgetUsage {
+    // Keep the parent walk off the hot path of unmetered operations.
+    #[inline(never)]
+    fn add_steps(&self, n: usize) {
+        let mut meter = Some(self);
+        while let Some(usage) = meter {
+            usage.steps.fetch_add(n, Ordering::Relaxed);
+            meter = usage.parent.as_deref();
+        }
+    }
+
+    #[inline(never)]
+    fn add_bytes(&self, n: usize) {
+        let mut meter = Some(self);
+        while let Some(usage) = meter {
+            usage.bytes.fetch_add(n, Ordering::Relaxed);
+            meter = usage.parent.as_deref();
+        }
+    }
+
     pub fn used(&self) -> (usize, usize) {
         (
             self.steps.load(Ordering::Relaxed),
@@ -117,13 +136,27 @@ impl Budget {
     pub fn cancel(&self) {
         self.limits.cancelled.store(true, Ordering::Release)
     }
+    #[cold]
+    #[inline(never)]
+    fn cancelled_error() -> Error {
+        Error::new("cancelled", "query cancelled")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn limit_error(kind: &str) -> Error {
+        Error::new("budget", format!("{kind} limit exceeded"))
+    }
+
+    #[inline]
     pub fn check(&self) -> Result<()> {
         if self.limits.cancelled.load(Ordering::Acquire) {
-            Err(Error::new("cancelled", "query cancelled"))
+            Err(Self::cancelled_error())
         } else {
             Ok(())
         }
     }
+    #[inline]
     fn consume(&self, counter: &AtomicUsize, n: usize, kind: &str) -> Result<()> {
         self.check()?;
         counter
@@ -131,23 +164,21 @@ impl Budget {
                 left.checked_sub(n)
             })
             .map(|_| ())
-            .map_err(|_| Error::new("budget", format!("{kind} limit exceeded")))
+            .map_err(|_| Self::limit_error(kind))
     }
+    #[inline]
     pub fn tick(&self, n: usize) -> Result<()> {
         self.consume(&self.limits.steps, n, "work")?;
-        let mut meter = self.usage.as_deref();
-        while let Some(usage) = meter {
-            usage.steps.fetch_add(n, Ordering::Relaxed);
-            meter = usage.parent.as_deref();
+        if let Some(usage) = self.usage.as_deref() {
+            usage.add_steps(n);
         }
         Ok(())
     }
+    #[inline]
     pub fn charge(&self, n: usize) -> Result<()> {
         self.consume(&self.limits.bytes, n, "materialization")?;
-        let mut meter = self.usage.as_deref();
-        while let Some(usage) = meter {
-            usage.bytes.fetch_add(n, Ordering::Relaxed);
-            meter = usage.parent.as_deref();
+        if let Some(usage) = self.usage.as_deref() {
+            usage.add_bytes(n);
         }
         Ok(())
     }
@@ -176,5 +207,45 @@ fn metering_is_local_but_cancellation_and_limits_are_shared() -> Result<()> {
     first.cancel();
     assert_eq!(second.tick(0).unwrap_err().stage, "cancelled");
     assert_eq!(parent.check().unwrap_err().stage, "cancelled");
+    Ok(())
+}
+
+#[test]
+fn concurrent_charges_are_attributed_to_their_branch() -> Result<()> {
+    let root = Budget::new(4096, 8192);
+    let (group, total) = root.metered();
+    let (left, a) = group.metered();
+    let (right, b) = group.metered();
+    std::thread::scope(|scope| {
+        for budget in [&root, &group, &left, &right] {
+            scope.spawn(move || {
+                for _ in 0..1024 {
+                    budget.tick(1).unwrap();
+                    budget.charge(2).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(left.tick(1).unwrap_err().stage, "budget");
+    assert_eq!(right.charge(1).unwrap_err().stage, "budget");
+    assert_eq!(total.used(), (3072, 6144));
+    assert_eq!(a.used(), (1024, 2048));
+    assert_eq!(b.used(), (1024, 2048));
+    group.check()
+}
+
+#[test]
+fn full_width_quota_is_counted_only_once() -> Result<()> {
+    let root = Budget::new(usize::MAX, usize::MAX);
+    let (op, meter) = root.metered();
+    op.tick(usize::MAX)?;
+    op.charge(usize::MAX)?;
+    op.tick(0)?;
+    root.charge(0)?;
+    assert_eq!(root.tick(1).unwrap_err().stage, "budget");
+    assert_eq!(op.charge(1).unwrap_err().stage, "budget");
+    op.cancel();
+    assert_eq!(op.charge(0).unwrap_err().stage, "cancelled");
+    assert_eq!(meter.used(), (usize::MAX, usize::MAX));
     Ok(())
 }
