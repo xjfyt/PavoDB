@@ -449,13 +449,16 @@ fn packed_audit_matches_point_checks_across_pages_batches_and_endpoints() -> Res
         }
     }
     for (name, column) in [("ix1_out", "_src"), ("ix1_in", "_dst")] {
-        for i in [767, 768, 1536, N - 1] {
+        for i in [767, 768, 1536, N - 3, N - 1] {
             let node = if column == "_src" { a } else { dst(i) };
             let key = (node, id(i));
-            // An extra key early in the run must not obscure the later
-            // missing edge. Other substitutions keep the ID but move its node.
             let wrong = if i == 767 {
+                // An early extra key must not obscure the later missing edge.
                 (node, id(3) - 1)
+            } else if i == N - 3 {
+                // Change only the middle ID in both tail runs. Each run
+                // keeps the same node, count, first key and last key.
+                (node, id(i) + 1)
             } else {
                 (if node == a { b } else { a }, id(i))
             };
