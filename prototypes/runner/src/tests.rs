@@ -538,3 +538,46 @@ fn file_size_policy_rejects_non_integer_and_memory_overrides() {
     }
     assert_eq!(replies[3]["ok"], true);
 }
+
+#[test]
+fn oversized_json_integers_do_not_round_into_equal_floats() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"execute","query":"RETURN $xs[0]=$xs[1]","params":{"xs":[18446744073709551616,18446744073709551617]}}
+{"id":3,"op":"execute","query":"RETURN $xs[0]=$xs[1]","params":{"xs":[-9223372036854775810,-9223372036854775809]}}
+{"id":4,"op":"execute","query":"RETURN $x","params":{"x":9223372036854775808}}
+{"id":18446744073709551615,"op":"execute","query":"RETURN $x","params":{"x":"18446744073709551616"}}
+{"id":6,"op":"execute","query":"RETURN $x","params":{"x":18446744073709551616.0}}"#);
+    for i in [1, 2] {
+        assert_eq!(replies[i]["id"], i + 1);
+        assert_eq!(replies[i]["stage"], "protocol");
+    }
+    assert_eq!(replies[3]["stage"], "bind");
+    assert_eq!(replies[4]["id"], u64::MAX);
+    assert_eq!(replies[4]["rows"], json!([["18446744073709551616"]]));
+    assert_eq!(replies[5]["ok"], true);
+}
+
+#[test]
+fn integer_protocol_errors_preserve_transactions_but_bind_errors_abort_writes() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"execute","query":"CREATE NODE TABLE V(id INT64 PRIMARY KEY)"}
+{"id":3,"op":"begin"}
+{"id":4,"op":"execute","query":"CREATE (:V {id:1})"}
+{"id":5,"op":"execute","query":"RETURN 1","params":{"unused":-9223372036854775809}}
+{"id":6,"op":"execute","query":"RETURN 1","params":{"unused":9223372036854775808}}
+{"id":7,"op":"commit"}
+{"id":8,"op":"begin"}
+{"id":9,"op":"execute","query":"CREATE (:V {id:2})"}
+{"id":10,"op":"execute","query":"RETURN $v","params":{"v":[9223372036854775808]}}
+{"id":11,"op":"commit"}
+{"id":12,"op":"rollback"}
+{"id":13,"op":"execute","query":"MATCH (v:V) RETURN v.id"}"#);
+    assert_eq!(replies[4]["stage"], "protocol");
+    assert_eq!(replies[5]["inTransaction"], true);
+    for i in [0, 1, 2, 3, 5, 6, 7, 8, 11] {
+        assert_eq!(replies[i]["ok"], true, "reply {}", i + 1);
+    }
+    assert_eq!(replies[9]["stage"], "bind");
+    assert_eq!(replies[10]["stage"], "transaction");
+    assert_eq!(replies[12]["rows"], json!([[1]]));
+}

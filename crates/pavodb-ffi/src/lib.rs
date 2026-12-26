@@ -180,6 +180,7 @@ fn run(state: &mut State, conn: &Connection, plan: &Prepared, parameters: &str) 
     let params = if parameters.is_empty() {
         Params::new()
     } else {
+        pavodb::check_json_integers(parameters.as_bytes()).map_err(invalid)?;
         serde_json::from_str::<Params>(parameters)
             .map_err(|_| invalid("expected JSON parameter object"))?
     };
@@ -436,6 +437,21 @@ mod tests {
             assert_eq!(active.check().unwrap_err().stage, "cancelled");
             Ok(0)
         })?;
+        assert_eq!(pavodb_v1_release(session), OK);
+        Ok(())
+    }
+
+    #[test]
+    fn integer_overflow_is_a_parameter_error_not_a_double() -> Result<()> {
+        let db = register(Object::Database(Database::memory()))?;
+        let session = pavodb_v1_session(db).handle;
+        assert_eq!(pavodb_v1_release(db), OK);
+        let error = execute(session, |state, conn| {
+            let plan = state.session.prepare("RETURN $x")?;
+            run(state, conn, &plan, r#"{"x":[-9223372036854775809]}"#)
+        })
+        .unwrap_err();
+        assert_eq!(error.stage, "ffi");
         assert_eq!(pavodb_v1_release(session), OK);
         Ok(())
     }

@@ -1,7 +1,7 @@
 # 本地知识账本
 
 > **维护提示** — 变更请求和授权合同后复核示例、备份与负例
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 在仓库根目录运行 `cargo build -p pavodb-knowledge --locked --release`。将**一个** UTF-8 JSON 对象送入 `target/release/pavo-knowledge` 的标准输入，Windows 加 `.exe`。成功时退出 0 并返回 `{"ok":true,"result":...}`。错误退出非零，返回 `ok=false`、`stage`、`message`。命令行不接收其他参数。请求最多 8 MiB，每个进程共用一次默认计算预算。
 
@@ -20,7 +20,7 @@
 
 ## 二、请求字段
 
-所有操作使用 `op`，下表除 `parse` 外需要 `path`。请求模型见[命令入口](src/bin/pavo-knowledge.rs)和[数据类型](src/model.rs)。未识别字段会被拒绝。
+所有操作使用 `op`，下表除 `parse` 外需要 `path`。请求模型见[命令入口](src/bin/pavo-knowledge.rs)和[数据类型](src/model.rs)。未识别字段会被拒绝。超出[原始 JSON 整数范围](../../docs/10-developer-api/00-overview.md)的请求返回 `request`，不会打开或修改账本。
 
 | 操作 | 其他输入和结果 |
 |---|---|

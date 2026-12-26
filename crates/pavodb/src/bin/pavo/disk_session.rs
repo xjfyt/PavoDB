@@ -120,6 +120,7 @@ impl<R: BufRead, W: Write> Channel<R, W> {
             return Err(protocol("expected a newline-terminated frame up to 1 MiB"));
         }
         let json = std::str::from_utf8(&raw).map_err(|_| protocol("expected UTF-8"))?;
+        pavodb::check_json_integers(&raw).map_err(protocol)?;
         object(json.parse().map_err(|_| protocol("invalid JSON"))?).map(Some)
     }
 
@@ -398,6 +399,19 @@ mod tests {
             assert_eq!(frame["message"], "write failed");
             assert_eq!(frame.get("commitUnknown").cloned(), status.map(Value::Bool));
         }
+    }
+
+    #[test]
+    fn oversized_integer_fails_before_dispatch_and_preserves_the_next_frame() {
+        let mut io = Channel {
+            input: br#"{"op":"set","updates":[{"key":1,"value":-9223372036854775809}]}
+{"op":"info"}
+"#
+            .as_slice(),
+            output: Vec::new(),
+        };
+        assert_eq!(io.receive().unwrap_err().stage, "protocol");
+        assert_eq!(io.receive().unwrap().unwrap()["op"], "info");
     }
 
     #[test]

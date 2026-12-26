@@ -94,6 +94,7 @@ fn bind(input: &str) -> Result<Params> {
     if input.len() > 4 * 1024 * 1024 {
         return Err("parameters exceed 4 MiB".into());
     }
+    pavodb::check_json_integers(input.as_bytes())?;
     match input.parse::<Value>()? {
         Value::Object(values) => Ok(values),
         _ => Err("expected a JSON parameter object".into()),
@@ -543,4 +544,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn json_integer_tokens_are_checked_before_binding_cli_parameters() {
+    assert!(bind(r#"{"x":-9223372036854775809}"#).is_err());
+    assert!(bind(r#"{"x":[18446744073709551616]}"#).is_err());
+    assert_eq!(
+        bind(r#"{"x":-9223372036854775808}"#).unwrap()["x"],
+        i64::MIN
+    );
+    assert!(bind(r#"{"x":[18446744073709551616e-2]}"#).is_ok());
+    let zeros = bind(r#"{"x":[0,-0,-0.0]}"#).unwrap();
+    assert!(zeros["x"][0].is_i64());
+    assert!(zeros["x"][1].is_f64());
+    assert!(zeros["x"][2].is_f64());
 }

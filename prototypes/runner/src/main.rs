@@ -412,6 +412,7 @@ impl Runner {
             return Err(protocol("invalid id"));
         }
         *id = token;
+        pavodb::check_json_integers(line).map_err(protocol)?;
         if fields.values().any(Value::is_null) {
             return Err(protocol("omit optional fields instead of passing null"));
         }

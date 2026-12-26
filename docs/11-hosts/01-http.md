@@ -2,7 +2,7 @@
 
 > **对应代码** — [启动和请求调度](../../crates/pavodb-server/src/main.rs) · [配置](../../crates/pavodb-server/src/config.rs) · [请求解码](../../crates/pavodb-server/src/request.rs) · [事务](../../crates/pavodb-server/src/transaction.rs) · [客户端验证](../../crates/pavodb-server/tests/smoke.py)
 > **维护提示** — 变更鉴权、超时、大小上限、权限、事务提交点或协议版本时更新正文和真实进程用例
-> **最后验证** — 2026-12-19
+> **最后验证** — 2026-12-26
 
 ## 一、启动
 
@@ -46,7 +46,7 @@ wait "$pid"
 
 ## 二、请求与响应
 
-除健康检查外必须恰有一个 `Authorization: Bearer <token>`。读令牌允许查询整个库，写令牌同时允许读写。协议不接受查询字符串、`Origin` 或压缩请求体。POST 使用 UTF-8 和单个 `Content-Type: application/json`。请求体与 `statements` 中的每一项必须是 JSON 对象，拒绝以字段位置表示的数组、未知字段及重复字段。`params` 可省略，提供时须为对象，不允许重名参数。参数值可以是 JSON null，缺参采用严格模式。用参数传入数据。跨语言消费者需保留 64 位整数精度。
+除健康检查外必须恰有一个 `Authorization: Bearer <token>`。读令牌允许查询整个库，写令牌同时允许读写。协议不接受查询字符串、`Origin` 或压缩请求体。POST 使用 UTF-8 和单个 `Content-Type: application/json`。请求体与 `statements` 中的每一项必须是 JSON 对象，拒绝以字段位置表示的数组、未知字段及重复字段。`params` 可省略，提供时须为对象，不允许重名参数。参数值可以是 JSON null，缺参采用严格模式。用参数传入数据。跨语言消费者需保留 64 位整数精度。单条和事务请求中超出[原始 JSON 整数范围](../10-developer-api/00-overview.md)的输入返回 HTTP 400 和 `protocol`，批次内各条都不会执行。
 
 | 方法及路径 | 请求和行为 |
 |---|---|

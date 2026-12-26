@@ -43,7 +43,9 @@ fn main() -> Result<()> {
 
 参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *`、`CALL show_constraints('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持 count、sum、avg、min、max、collect，也可在分组后组合标量表达式。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
 
-普通 Cypher 查询的列表和映射参数也遵循 INT64 范围。对绑定时使用的容器，每个元素或字段消耗一步，嵌套值从深度 0 起最多到 128。同名参数重复引用只检查一次，每次执行重新绑定。超出范围的整数在读取行或写入前返回 `bind`。调用方须保留整数类型，已在宿主端转成 DOUBLE 的数值无法恢复原始精度。见[参数边界回归](../../crates/pavodb/tests/parameter_domain.rs)。
+`pavo` 的 `--params`、磁盘会话、进程运行器、HTTP、C 接口和知识账本对[原始 JSON 整数](../../crates/pavodb/src/json_input.rs)做额外检查。没有小数点和指数的数字必须在 `-9223372036854775808` 到 `18446744073709551615` 之间，超界会在分派前报输入错误，避免相邻整数被舍入为同一个 DOUBLE。字符串保持原样，显式小数、指数和 `-0` 按浮点数解码，整数零应写 `0`。各字段仍有自己的类型限制，例如运行器允许 `u64` 请求编号，但普通 Cypher 整数参数只允许 `i64`。
+
+普通 Cypher 查询的列表和映射参数也遵循 INT64 范围。对绑定时使用的容器，每个元素或字段消耗一步，嵌套值从深度 0 起最多到 128。同名参数重复引用只检查一次，每次执行重新绑定。超出范围的整数在读取行或写入前返回 `bind`。调用方须保留整数类型，已在宿主端转成 DOUBLE 的数值无法恢复原始精度。Python 和 TypeScript 客户端发送前还会检查未引用的参数。`1e30` 在 Python 中可作为有限浮点数传入，在 TypeScript 中会因 `Number.isInteger` 为真且超出安全整数范围而被拒绝。见[参数边界回归](../../crates/pavodb/tests/parameter_domain.rs)。
 
 缺参数默认在绑定时报错。仅为验证或适配旧查询，事务外调用 `session.set_missing_parameters_as_null(true)?`。此选项在执行时生效，含已准备语句和写入。在查询、过滤、赋值等每个独立表达式中，只要含未提供的参数，整个表达式在绑定前替换成 NULL。显式传入 NULL 则按普通表达式求值。示例 `RETURN $x IS NULL` 在缺少 x 时得到 NULL，传入 `{"x":null}` 时得到 true。过程仍检查自身必需参数。此行为可能掩盖表达式内其他错误，也可能清空可空属性。勿在未知写入脚本上开启。验证边界见[对照报告](../08-progress/04-m2-integration.md)。
 

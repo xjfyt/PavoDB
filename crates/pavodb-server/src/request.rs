@@ -100,6 +100,7 @@ fn statements<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Query>, D::Error> {
 }
 
 pub fn decode(body: &[u8], transaction: bool) -> serde_json::Result<Batch> {
+    pavodb::check_json_integers(body).map_err(serde_json::Error::custom)?;
     if transaction {
         let Object(batch) = serde_json::from_slice(body)?;
         Ok(batch)
@@ -115,6 +116,16 @@ pub fn decode(body: &[u8], transaction: bool) -> serde_json::Result<Batch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_integer_tokens_are_checked_in_single_and_batched_queries() {
+        let single = br#"{"query":"RETURN $x","params":{"x":[18446744073709551616]}}"#;
+        let batch = br#"{"statements":[{"query":"RETURN 1"},{"query":"RETURN $x","params":{"x":-9223372036854775809}}]}"#;
+        assert!(decode(single, false).is_err());
+        assert!(decode(batch, true).is_err());
+        let valid = br#"{"query":"RETURN $x","params":{"x":[-9223372036854775808,18446744073709551616.0]}}"#;
+        assert!(decode(valid, false).is_ok());
+    }
 
     #[test]
     fn requires_explicit_fields_and_parameter_object() {

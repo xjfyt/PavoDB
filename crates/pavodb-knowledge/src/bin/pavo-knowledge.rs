@@ -286,9 +286,23 @@ fn request() -> Result<Value> {
     if bytes.len() as u64 > MAX {
         return Err(Error::new("limit", "request exceeds 8 MiB"));
     }
-    let req = serde_json::from_slice(&bytes).map_err(|e| Error::new("request", e.to_string()))?;
-    execute(req, &Budget::default())
+    execute(decode_request(&bytes)?, &Budget::default())
 }
+
+fn decode_request(bytes: &[u8]) -> Result<Request> {
+    pavodb::check_json_integers(bytes).map_err(|e| Error::new("request", e))?;
+    serde_json::from_slice(bytes).map_err(|e| Error::new("request", e.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_integer_in_request_is_rejected_before_dispatch() {
+    let raw = br#"{"op":"catchUp","path":"dest","source":"source","limit":18446744073709551616}"#;
+    let err = decode_request(raw).err().unwrap();
+    assert_eq!(err.stage, "request");
+    assert!(err.message.contains("JSON integer"));
+}
+
 fn main() -> ExitCode {
     let (out, status) = match request() {
         Ok(result) => (json!({"ok":true,"result":result}), ExitCode::SUCCESS),

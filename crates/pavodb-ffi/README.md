@@ -2,7 +2,7 @@
 
 > **对应代码** — [C 头文件](include/pavodb.h) · [实现](src/lib.rs) · [C11 示例](tests/embed.c) · [Python ctypes 示例](tests/smoke.py)
 > **维护提示** — 变更导出符号、布局、所有权、事务或 JSON 合同时同步维护本页和两个客户端。破坏二进制兼容性的更改需新建版本。
-> **最后验证** — 2026-12-20（Windows x64，运行验证另见[实施台账](../../docs/08-progress/01-status.md)）
+> **最后验证** — 2026-12-26（运行验证另见[实施台账](../../docs/08-progress/01-status.md)）
 
 ## 一、构建与接入
 
@@ -50,7 +50,7 @@ macOS 安装名为 `@rpath/libpavodb_ffi.dylib`。宿主应指定实际分发位
 
 - 输入为 UTF-8 地址和字节数，长度不含 C 结束符。路径上限 64 KiB，语句 1 MiB，参数 4 MiB。只有长度为零时可传空指针。调用者保证输入连续、可读且在调用期间不变。
 - `query` 和 `prepare` 每次只接受一条 Cypher，可带末尾分号。额外语句会使整条输入在执行前返回 `parse` 错误。需要多条原子写入时先 `begin(session, 0)`，逐条调用并检查返回值，全部成功后再 `commit`。
-- `query` 接收语句和 JSON 对象，例如 `RETURN $n AS n` 与 `{"n":42}`。空参数等同 `{}`。重复语句可用 `prepare` 保存语法树，再用 `run` 传入不同参数。计划可跨会话复用，每次按当前快照重新绑定。
+- `query` 接收语句和 JSON 对象，例如 `RETURN $n AS n` 与 `{"n":42}`。空参数等同 `{}`。[原始 JSON 整数](../../docs/10-developer-api/00-overview.md)超界属于参数解析错误，阶段为 `ffi`。重复语句可用 `prepare` 保存语法树，再用 `run` 传入不同参数。计划可跨会话复用，每次按当前快照重新绑定。
 - 事务外可直接读。`begin(session, 1)` 固定只读快照。写操作必须先 `begin(session, 0)`，第二个写事务立即失败。使用 `commit` 提交或 `rollback` 放弃。
 - 显式事务中，`query` 或 `run` 取得会话后失败，包括参数解析失败或结果编码超过 16 MiB，会立即丢弃私有变更并释放写者。原会话仍须调用 `rollback` 后才能继续执行。单独的 `prepare` 失败不会中止事务。
 - 另一线程可调用 `cancel(session)` 请求协作取消当前执行。它不会中断语法解析、结果复制或提交，也不会预先取消下一个请求。请求已发出不保证执行被打断。
