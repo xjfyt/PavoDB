@@ -99,7 +99,7 @@ pavo --indexes verify graph.pavo
 
 ### 5、只读试导入
 
-`pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json` 在已索引的 v2 副本上核对一批计划插入的节点与边。完整审计后按需读键，不写数据或推进收据。批次上限为 4 MiB、节点与边合计 4096 行。可选 `--max-graph-bytes`、`--query-steps` 和 `--query-bytes`。发生业务拒绝时输出带行号的报告并以非零状态退出。输入示例、预算、已提交批次重放及不支持更正等限制见[可恢复导入](../10-developer-api/02-resumable-import.md)。
+`pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json` 在已索引的 v2 副本上核对一批计划插入的节点与边。完整审计后按需读键，不写数据或推进收据。批次上限为 4 MiB、节点与边合计 4096 行。可选 `--max-graph-bytes`、`--query-steps` 和 `--query-bytes`。业务拒绝会输出报告并以非零状态退出。行级拒绝按节点组或关系组分别给出从 1 起的行号。空批、跳号、同序号异内容等批级拒绝的 `row` 为 `null`。输入示例、预算、已提交批次重放及不支持更正等限制见[可恢复导入](../10-developer-api/02-resumable-import.md)。
 
 ## 二、浏览器
 

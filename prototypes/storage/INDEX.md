@@ -126,7 +126,7 @@ Windows 11 x64、Rust 1.98.1 release、每进程 128 MiB 提交量上限、种�
 
 ## 六、单次完整审计的统计
 
-开发预览版可用 `pavo --indexes verify DATABASE --profile`。成功的 JSON 回应中增加 `openAudit`，统计[同一份快照](src/reader/maintenance.rs)上的完整检查。没有额外的实体遍历。`--indexes rebuild` 不接受该选项。Rust 用 `RecordReader::verify_indexes_profiled`，写者用 `PointWriter::open_profiled`。二者返回 `IndexAudit`，错误时不返回成功统计。[本地会话](../../docs/11-hosts/03-disk-session.md)可在首次打开时采集，后续信息请求复用该结果。
+开发预览版可用 `pavo --indexes verify DATABASE --profile`。成功的 JSON 回应中增加 `openAudit`，统计[同一份快照](src/reader/maintenance.rs)上的完整检查。没有额外的实体遍历。`--indexes rebuild` 不接受该选项。Rust 的 `RecordReader::verify_indexes_profiled` 返回 `Result<IndexAudit>`，`PointWriter::open_profiled` 返回 `Result<(PointWriter, IndexAudit)>`。错误时不返回成功统计。[本地会话](../../docs/11-hosts/03-disk-session.md)可在首次打开时采集，后续信息请求复用该结果。
 
 | 字段 | 口径 |
 |---|---|

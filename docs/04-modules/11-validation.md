@@ -24,7 +24,7 @@
 - [日期时间](https://www.w3.org/TR/xmlschema11-2/#dateTime)支持类型与上下限校验，使用四位公元年份、完整年月日及带秒的时间。可带小数秒和时区，时区限 `Z` 或不超过 14 小时的正负偏移。都有时区时按统一时间比较，都无时区时比较本地值。只有一方带时区且无法确定先后时按不可比报告。值域不受机器本地时区影响。
 - [rdf:HTML](https://www.w3.org/TR/rdf11-concepts/#section-html) 仅核对精确的类型标识，接受 Unicode 字符串。不会解析、显示标记或判断 DOM 等价。
 - [模式匹配](https://www.w3.org/TR/shacl/#PatternConstraintComponent)使用 `sh:pattern` 和可选的 `sh:flags`。按字面量词法或 IRI 文本匹配，空白节点总会违规。默认允许局部匹配，用锚点约束起止。只开放经检查的子集，`i` 采用 Unicode 简单大小写折叠，`s` 允许点号跨行。内联标志、反向引用、集合运算和未支持标志返回错误。见[模式约束回归](../../crates/pavodb-knowledge/tests/validation_pattern.rs)。
-- [比较运算](https://www.w3.org/TR/sparql11-query/#OperatorMapping)支持 integer、decimal 和 byte 之间的精确十进制数值、字符串之间的 Unicode 码点序、布尔值之间的假小于真。不同值域、这几类的错误词法、IRI、空白节点和带语言标签的字面量均不可比。未支持的数据类型参与比较时整次校验报错，包括 dateTime 和浮点类型。
+- `sh:lessThan` 和 `sh:lessThanOrEquals` 的[属性对比较](https://www.w3.org/TR/sparql11-query/#OperatorMapping)支持 integer、decimal 和 byte 之间的精确十进制数值、字符串之间的 Unicode 码点序、布尔值之间的假小于真。不同值域、这几类的错误词法、IRI、空白节点和带语言标签的字面量均不可比。实际比较的值对含有 dateTime 或浮点等不支持的类型时，整次校验报错。单值上下限另支持 dateTime，值与边界无法比较时逐项报告违规。
 - [封闭节点形状](https://www.w3.org/TR/shacl/#ClosedConstraintComponent)用 `sh:closed true` 限制焦点的出边。允许的谓词来自 `sh:property` 声明的直接路径和可选的 `sh:ignoredProperties` IRI 列表。逆向路径不能放行同名正向谓词。每条额外出边报告实际谓词及客体。独立的忽略列表和属性形状上的 `sh:closed` 均明确拒绝。运行 `cargo test --locked -p pavodb-knowledge --test validation_properties` 复查增量、报告与提交拦截。
 - [逻辑约束](https://www.w3.org/TR/shacl/#core-components-logical)逐值检查 `sh:and`、`sh:or`、`sh:xone` 和 `sh:not`。列表可包含同一形状图内的空白节点。`sh:xone` 按列表中的出现次数计数，须恰好有一项通过。空列表的 `and` 通过，`or` 与 `xone` 不通过。任何分支的执行错误、取消或资源耗尽都会中止整次检查。
 - [限定计数](https://www.w3.org/TR/shacl/#QualifiedValueShapeConstraintComponent)在属性形状上指定 `sh:qualifiedValueShape` 和至少一个非负整数边界 `sh:qualifiedMinCount` 或 `sh:qualifiedMaxCount`。同一焦点的不同值分别检查，符合被引用形状的值各计一次。上下限共享计数，违反哪个边界就报告对应组件，保留外层位置和严重度，不附具体值。被引用的形状可以是节点形状或属性形状。属性形状只给出上下限或互斥标志、缺少 `sh:qualifiedValueShape` 时，编译报错。节点形状不能指定 `sh:qualifiedValueShape`，单独给出的限定上下限或互斥标志只检查参数类型，不产生限定计数约束。
@@ -51,7 +51,7 @@
 
 - `sequence` 沿列表顺序逐段取值，`alternativePath` 取各分支的并集。两种列表均须至少两项。单谓词保留原有 `predicate` 和 `inverse` 字段，复合逆向路径使用 `inversePath`，逆向序列同时反转顺序和方向。
 - `zeroOrOnePath`、`zeroOrMorePath` 和 `oneOrMorePath` 分别表示零或一步、任意步和至少一步。零步包含起点。数据图允许环，重复到达同一值只计一次。报告保留路径嵌套、次序和重复步骤。封闭形状的允许列表只采用直接谓词。
-- 路径表达式最多 16 层，包括根和末端谓词。拒绝列表环、表达式循环引用、缺失参数或多义的操作符节点。Turtle 的 `()` 与 IRI `rdf:nil` 在图中相同，直接用作路径时按谓词处理。解析、遍历、去重及报告复制都消耗同一预算。任何错误中止整次校验，不返回部分结果。
+- 路径表达式最多 16 层，包括根和末端谓词。出现 `rdf:first` 的列表头按序列解析，即使列表头另有 `sh:inversePath` 也不改变求值方向。拒绝列表环、表达式循环引用、缺失参数或多义的操作符节点。Turtle 的 `()` 与 IRI `rdf:nil` 在图中相同，直接用作路径时按谓词处理。解析、遍历、去重及报告复制都消耗同一预算。任何错误中止整次校验，不返回部分结果。
 
 运行 `cargo test --locked -p pavodb-knowledge --test validation_paths --test validation_qualified` 复查[路径与命令行](../../crates/pavodb-knowledge/tests/validation_paths.rs)和限定计数。
 
