@@ -6,7 +6,7 @@
 
 ## 一、打开与关闭
 
-`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。用 `pavo --version` 查看程序版本。不要向网络开放，也不要与其他写者共享目录。
+`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--profile-open] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。用 `pavo --version` 查看程序版本。不要向网络开放，也不要与其他写者共享目录。
 
 默认只读，按 [RecordReader](../../prototypes/storage/README.md) 打开，不能创建或修复。显式 `--write` 由 [PointWriter](../../prototypes/storage/TRANSACTIONS.md) 独占现有文件。两种模式均在首条请求前完整校验一次实体、端点和索引，失败在标准错误报告并以非零状态退出。旧 v2 缺少索引时，先在关闭的副本上执行 `pavo --indexes rebuild DATABASE`。不切换整图加载。写模式还要求目录不含额外约束，至多 1,024 张表和 1 MiB 表定义。
 
@@ -38,7 +38,7 @@
 
 ## 三、批次与错误恢复
 
-`query` 和 `explain` 传 `query` 字符串，可选 `params` 对象与 `pinned` 布尔值。默认读最新版本。语句范围见[磁盘 Cypher](../../crates/pavodb/DISK_QUERY.md)。Rust 调用方可用 `DiskQuery::from_reader` 借用已有读取器，审计由调用方负责。
+`query`、`explain` 和 `profile` 传 `query` 字符串，可选 `params` 对象与 `pinned` 布尔值。默认读最新版本。语句范围见[磁盘 Cypher](../../crates/pavodb/DISK_QUERY.md)。Rust 调用方可用 `DiskQuery::from_reader` 借用已有读取器，审计由调用方负责。
 
 每批输出 `{"type":"batch","columns":["score"],"rows":[[10]]}`。空集也有列头。查询 `batchRows` 默认 256，范围 1 至 4096。解释计划始终一批，列为 `operator`、`detail` 和 `estimatedReads`。每批包括最后一批都必须回复以下之一。
 
@@ -51,7 +51,23 @@
 
 [Python](../../tools/python/README.md) 和 [TypeScript](../../tools/typescript/README.md) 客户端核对首批、每批列序、查询页长及完成帧的快照版本。空批只能作为空结果的唯一一批。提前结束读取也须收到 `cancelled`。违反这些规则会关闭会话并报告传输错误。写回执还须满足变更行数不超过请求数，且仅在实际写入时推进一个版本。写回执异常时按提交结果不明处理。[Python 回归](../../tools/python/test_disk_session.py)和 [TypeScript 回归](../../tools/typescript/disk.test.ts)用本地子进程模拟中途断开与错误帧。
 
-`query`、`explain` 和 `set` 各可设 `steps` 与 `bytes`，默认 200 万步和 128 MiB 累计计费字节。超限返回 `budget`。同一操作内跨批共享计数，下一个请求重新计费。预算无法限制缓冲区实际分配、标准输出阻塞、固定快照的磁盘增长或操作系统缓存。
+`query`、`explain`、`profile` 和 `set` 各可设 `steps` 与 `bytes`，默认 200 万步和 128 MiB 累计计费字节。超限返回 `budget`。同一操作内跨批共享计数，下一个请求重新计费。预算无法限制缓冲区实际分配、标准输出阻塞、固定快照的磁盘增长或操作系统缓存。
+
+### 1、实际读取和等待时间
+
+`profile` 与 `query` 接受相同的参数并执行同一条只读查询，另可设布尔值 `timing`。`explain` 仍只给估计。下面的交换适用于三行以上的示例表，每次读取一页后再确认。第二次请求使用同一进程。
+
+```jsonl
+{"op":"profile","query":"MATCH (v:V) RETURN v.id AS id","batchRows":1,"timing":true}
+{"op":"next"}
+{"op":"cancel"}
+{"op":"profile","query":"MATCH (v:V {id:$id}) RETURN v.score AS score","params":{"id":1}}
+{"op":"next"}
+```
+
+第一条查询得到两批临时结果，随后是 `code=cancelled` 且 `profile.complete=false` 的错误。必须丢弃这两批。第二条查询成功时，最后的 `done` 带该次读取的 `revision` 和 `profile.complete=true`。失败后仍可读取统计，无法识别的请求和传输中断可能没有终帧或统计。帧超出上限时，回调计数可能包含最后一批未发出的行。
+
+[统计字段](../../crates/pavodb/DISK_QUERY.md)与 Rust 一致。`timing=true` 时，`consumerNs` 包括输出和等待每次确认的时间，`firstRowNs` 是产出首行的时刻，观察时请另计传输时间。启动参数 `--profile-open` 仅控制 `info` 附带首次打开的 [`openAudit`](../../prototypes/storage/INDEX.md)，不改变每条请求的统计开关。提交后再次查询 `info` 也不会重新审计。
 
 ## 四、Linux 批写空间不足演练
 

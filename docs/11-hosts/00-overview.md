@@ -74,6 +74,13 @@ target/debug/pavo --disk-query "$dir/demo.pavo" --params '{"k":2}' --format csv 
 - 默认预算为 200 万步、128 MiB 累计计费字节。此模式可单独使用 `--query-steps N` 和 `--query-bytes N` 将工作步数和字节预算设为正整数。例如在 64 位机器上对 260 MiB 数据全表计数，可同时指定 `--max-graph-bytes 274726912 --query-bytes 536870912`。前者限制文件逻辑大小，后者包含扫描已解码记录与结果的累计开销。两项均无法直接限定进程驻留内存。
 - 默认在内存中汇集结果。`--batch-rows N` 仅支持 JSON，和 `--explain` 互斥。每行一个带 `columns` 与 `rows` 的对象，最多 N 行记录，N 为正整数。空集也输出一批。成功时最后一行提供 `complete: true`、`batchCount` 和 `rowCount`。退出码非零或缺少完成记录时丢弃所有批次。计费覆盖整次查询。按物理身份续读原始记录另用 `--records`。
 
+使用 `--profile` 在同一次只读执行中收集[计划与实耗](../../crates/pavodb/DISK_QUERY.md)。仅支持 JSON，与 `--explain` 互斥。`--timing` 额外计时，必须与 `--profile` 一起使用。单次输出增加 `openNs` 和 `profile`，分页时二者仅出现在最后的完成记录。这里的 `openNs` 只含打开按需读取器的时间，单条命令不会自动审计整库。查询执行失败时非零退出，标准错误中的 `pavo: ` 后附带 `code`、`message`、`openNs` 和不完整的 `profile`。参数、开库和传输错误可能没有统计。
+
+```bash
+target/debug/pavo --disk-query "$dir/demo.pavo" --profile --timing --batch-rows 2 \
+  -c 'MATCH (v:V) RETURN v.id AS id'
+```
+
 ### 4、离线验证和重建磁盘索引
 
 只对已关闭的 v2 文件进行操作。维护前保留已关闭的一致备份，在副本演练。用下列命令逐键核对主键、出边和入边，并在索引缺失或陈旧时从实体重新建立。
@@ -87,6 +94,8 @@ pavo --indexes verify graph.pavo
 默认不增加属性索引。将第一节示例库的 `V.score` 选作等值索引可运行 `pavo --indexes rebuild demo.pavo --property V score`。每个字段重复一次 `--property 表名 字段名`，该清单替换所有可选索引。未指定清单时保留当前配置。可用 `--clear-properties` 移除全部属性索引，不能同时指定字段。两项均只允许在 `rebuild` 时使用。执行后用 `--records info` 核对字段，用 `--indexes verify` 核对数据与统计。
 
 两种命令均可附加 `--max-graph-bytes N` 和 `--query-bytes N`，前者沿用库容量限制，后者限制维护时累计计费的解码字节，未指定时累计预算为平台 `usize::MAX`。边的端点可能被多次读取，计费可超过文件逻辑大小。`verify` 严格只读。`rebuild` 持有排他锁，只更换派生索引和对应元数据，实体无效时失败。若同步提交时遇到中断，关闭后重开检查，详见[磁盘索引](../../prototypes/storage/INDEX.md)。
+
+在 `verify` 末尾增加 `--profile`，成功时附带 `openAudit`，各阶段的时间和计数见[审计口径](../../prototypes/storage/INDEX.md)。该开关不适用于 `rebuild`。
 
 ## 二、浏览器
 

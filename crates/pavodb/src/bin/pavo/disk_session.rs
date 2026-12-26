@@ -1,8 +1,8 @@
 //! Interactive, half-duplex JSONL over a single local v2 file owner.
 //! A batch is provisional until its consumer acknowledges it and sees done.
 use pavodb::{
-    Budget, DiskQuery, Error, Output, Params, PointSnapshot, PointWriter, RecordReader, Result,
-    StoreOptions, Value, json,
+    Budget, DiskProfile, DiskQuery, Error, Output, Params, PointSnapshot, PointWriter,
+    RecordReader, Result, StoreOptions, Value, json,
 };
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::time::Instant;
@@ -91,7 +91,12 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         self.output.flush().map_err(transport)
     }
 
-    fn send_error(&mut self, error: Error, commit_unknown: Option<bool>) -> Result<()> {
+    fn send_error(
+        &mut self,
+        error: Error,
+        commit_unknown: Option<bool>,
+        profile: Option<&DiskProfile>,
+    ) -> Result<()> {
         // Leave room for worst-case JSON escaping in diagnostics.
         let message = if error.message.len() > RESPONSE / 8 {
             "diagnostic exceeds size limit"
@@ -101,6 +106,12 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         let mut frame = json!({"type":"error","code":error.stage,"message":message});
         if let Some(unknown) = commit_unknown {
             frame["commitUnknown"] = Value::Bool(unknown);
+        }
+        if let Some(report) = profile {
+            frame["profile"] = report.to_json();
+            // Even a response serialization error cannot turn a failed
+            // exchange into a successfully acknowledged report.
+            frame["profile"]["complete"] = Value::Bool(false);
         }
         self.send(frame)
     }
@@ -179,6 +190,7 @@ struct Session<'a> {
     pinned: Option<(u64, View<'a>)>,
     revision: u64,
     open_ms: f64,
+    open_audit: Option<Value>,
     options: StoreOptions,
 }
 
@@ -190,7 +202,7 @@ impl Session<'_> {
         let properties = reader.property_indexes().map(|(table,field,non_null,distinct)|
             json!({"table":table,"field":field,"nonNull":non_null,"distinct":distinct})
         ).collect::<Vec<_>>();
-        Ok(json!({
+        let mut frame = json!({
             "type":"done","revision":self.revision,"pinnedRevision":self.pinned.as_ref().map(|p| p.0),
             "format":2,"epoch":info.epoch,"nodes":info.nodes,"edges":info.edges,
             "logicalBytes":info.logical_bytes,"writable":matches!(self.owner,Owner::Write(_)),
@@ -200,7 +212,11 @@ impl Session<'_> {
                 "defaultSteps":STEPS,"defaultBytes":BYTES,"maxBatchRows":MAX_ROWS,
                 "maxUpdates":PointWriter::MAX_BATCH_ROWS,"maxPins":1,
                 "write":"same-width non-null unindexed non-key INT64 on distinct existing nodes"}
-        }))
+        });
+        if let Some(audit) = &self.open_audit {
+            frame["openAudit"] = audit.clone();
+        }
+        Ok(frame)
     }
 
     fn set(&mut self, mut request: Params) -> Result<Value> {
@@ -240,6 +256,7 @@ impl Session<'_> {
         &mut self,
         mut request: Params,
         io: &mut Channel<impl BufRead, impl Write>,
+        profile: &mut Option<DiskProfile>,
     ) -> Result<Value> {
         let op = string(&mut request, "op")?;
         let mut revision = self.revision;
@@ -260,7 +277,14 @@ impl Session<'_> {
                 self.pinned = None;
             }
             "set" => return self.set(request),
-            "query" | "explain" => {
+            "query" | "explain" | "profile" => {
+                if op == "profile" {
+                    *profile = Some(match request.remove("timing") {
+                        Some(Value::Bool(true)) => DiskProfile::with_timing(),
+                        None | Some(Value::Bool(false)) => DiskProfile::default(),
+                        _ => return Err(protocol("expected boolean timing")),
+                    });
+                }
                 let query = string(&mut request, "query")?;
                 let params = request
                     .remove("params")
@@ -290,7 +314,14 @@ impl Session<'_> {
                 };
                 complete(&request)?;
                 let reader = DiskQuery::from_reader(view.reader());
-                if op == "explain" {
+                if let Some(report) = profile {
+                    reader.profile_batches(&query, params, &budget, batch, report, |rows| {
+                        io.deliver(rows, &budget)
+                    })?;
+                    return Ok(
+                        json!({"type":"done","revision":revision,"profile":report.to_json()}),
+                    );
+                } else if op == "explain" {
                     io.deliver(reader.explain(&query, params, &budget)?, &budget)?;
                 } else {
                     reader.execute_batches(&query, params, &budget, batch, |rows| {
@@ -306,11 +337,12 @@ impl Session<'_> {
     fn serve(mut self, mut io: Channel<impl BufRead, impl Write>) -> Result<()> {
         loop {
             let mut writing = false;
+            let mut profile = None;
             let reply = match io.receive() {
                 Ok(None) => break,
                 Ok(Some(request)) => {
                     writing = request.get("op").and_then(Value::as_str) == Some("set");
-                    self.request(request, &mut io)
+                    self.request(request, &mut io, &mut profile)
                 }
                 Err(err) => Err(err),
             };
@@ -323,7 +355,7 @@ impl Session<'_> {
                 // Checking the handle does no I/O and never parses diagnostics.
                 let unknown =
                     (writing && e.stage == "storage").then(|| self.owner.current().is_err());
-                io.send_error(e, unknown)?;
+                io.send_error(e, unknown, profile.as_ref())?;
                 if unknown == Some(true) {
                     break;
                 }
@@ -341,11 +373,13 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
         return Err("expected an existing v2 database path".into());
     }
     let mut write = false;
+    let mut profile_open = false;
     let mut options = None;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--write" if !write => write = true,
+            "--profile-open" if !profile_open => profile_open = true,
             "--max-graph-bytes" if options.is_none() => {
                 options = Some(StoreOptions::new(
                     flags.next().ok_or("missing graph size limit")?.parse()?,
@@ -358,19 +392,32 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
     let budget = Budget::new(usize::MAX, usize::MAX);
     let start = Instant::now();
     let (reader, writer);
+    let mut audit = None;
     let owner = if write {
-        writer = PointWriter::open_with_options(path, options, &budget)?;
+        writer = if profile_open {
+            let (writer, report) = PointWriter::open_profiled(path, options, &budget)?;
+            audit = Some(report);
+            writer
+        } else {
+            PointWriter::open_with_options(path, options, &budget)?
+        };
         Owner::Write(&writer)
     } else {
         reader = RecordReader::open_with_options(path, options)?;
-        reader.verify_indexes(&budget)?;
+        if profile_open {
+            audit = Some(reader.verify_indexes_profiled(&budget)?);
+        } else {
+            reader.verify_indexes(&budget)?;
+        }
         Owner::Read(&reader)
     };
+    let elapsed = start.elapsed();
     Session {
         owner,
         pinned: None,
         revision: 0,
-        open_ms: start.elapsed().as_secs_f64() * 1000.0,
+        open_ms: elapsed.as_secs_f64() * 1000.0,
+        open_audit: audit.map(|a| super::indexes::audit_summary(&a, elapsed)),
         options,
     }
     .serve(Channel {
@@ -391,7 +438,7 @@ mod tests {
                 input: &[][..],
                 output: Vec::new(),
             };
-            io.send_error(Error::new("storage", "write failed"), status)
+            io.send_error(Error::new("storage", "write failed"), status, None)
                 .unwrap();
             let frame: Value = std::str::from_utf8(&io.output).unwrap().parse().unwrap();
             assert_eq!(frame["type"], "error");

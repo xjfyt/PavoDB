@@ -11,7 +11,9 @@ mod records;
 mod script;
 
 use format::Format;
-use pavodb::{Budget, Database, DiskQuery, Params, Session, StoreOptions, Value};
+use pavodb::{
+    Budget, Database, DiskProfile, DiskQuery, Params, Session, StoreOptions, Value, json,
+};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -19,10 +21,11 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] [--max-open-records N] --copy SOURCE NEW_DIRECTORY
-pavo --disk-session DATABASE [--write] [--max-graph-bytes N]
-pavo --disk-query DATABASE -c QUERY [--explain | --batch-rows N] [--query-steps N] [--query-bytes N]
+pavo --disk-session DATABASE [--write] [--profile-open] [--max-graph-bytes N]
+pavo --disk-query DATABASE -c QUERY [--explain | --profile [--timing]] [--batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
-pavo --indexes verify|rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
+pavo --indexes verify DATABASE [--profile] [--max-graph-bytes N] [--query-bytes N]
+pavo --indexes rebuild DATABASE [--max-graph-bytes N] [--query-bytes N]
 pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties]
 
   --create             Create a new database, failing if the path exists
@@ -30,14 +33,17 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --read-only          Open an existing database without writing or recovery
   --version            Print package version and exit
   --disk-session       Audited local v2 JSONL session, read-only unless --write
+  --profile-open       Include the initial audit in disk-session info replies
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
   --explain            Show the disk plan without visiting records
+  --profile            Report actual work with --disk-query or --indexes verify (JSON)
+  --timing             With --profile, also measure first/last row, callback and elapsed time
   --batch-rows N       Emit JSON batches followed by a completion record on success
-  --query-steps N      Cumulative work budget for --disk-query (default 2000000)
+  --query-steps N      Cumulative work budget for disk query (default 2000000)
   --indexes            Verify all v2 index keys, or exclusively rebuild from records
   --property T FIELD   Replace the entire optional equality index set (repeatable)
   --clear-properties   Remove all optional property indexes during rebuild
-  --query-bytes N      Cumulative budget for --disk-query (128 MiB) or --indexes (unlimited)
+  --query-bytes N      Budget for disk query (128 MiB) or --indexes (unlimited)
   --max-graph-bytes N  Limit v2 logical value bytes on open and commit (default 256 MiB)
   --max-open-records N  Bound node and edge count on full v2 open only (default unlimited)
   -c, --execute QUERY  Execute one Cypher statement
@@ -78,6 +84,8 @@ struct Options {
     max_open_records: Option<u64>,
     disk_query: bool,
     explain: bool,
+    profile: bool,
+    timing: bool,
     query_steps: Option<usize>,
     batch_rows: Option<usize>,
     query_bytes: Option<usize>,
@@ -123,6 +131,8 @@ impl Options {
                 "--copy" => once(&mut opts.copy, (value()?, value()?), "use only one --copy")?,
                 "--disk-query" => opts.disk_query = true,
                 "--explain" => opts.explain = true,
+                "--profile" if !opts.profile => opts.profile = true,
+                "--timing" if !opts.timing => opts.timing = true,
                 "--batch-rows" => {
                     let rows = value()?
                         .parse::<std::num::NonZeroUsize>()
@@ -229,6 +239,16 @@ impl Options {
         if (opts.explain || opts.query_steps.is_some()) && !opts.disk_query {
             return Err("--explain and --query-steps require --disk-query".into());
         }
+        if opts.timing && !opts.profile {
+            return Err("--timing requires --profile".into());
+        }
+        if opts.profile
+            && (!opts.disk_query
+                || opts.explain
+                || !matches!(opts.format, None | Some(Format::Json)))
+        {
+            return Err("--profile requires --disk-query JSON output without --explain".into());
+        }
         if opts.batch_rows.is_some()
             && (!opts.disk_query
                 || opts.explain
@@ -267,6 +287,9 @@ impl Options {
                         | "--query-steps"
                         | "--batch-rows"
                         | "--explain"
+                        | "--profile"
+                        | "--profile-open"
+                        | "--timing"
                         | "--indexes"
                 )
             }) {
@@ -474,13 +497,46 @@ fn run() -> Result<()> {
         let Source::Execute(query) = source else {
             return Err("--disk-query requires one statement via -c or --execute".into());
         };
+        let start = opts.profile.then(std::time::Instant::now);
         let db = DiskQuery::open_with_options(path, store)?;
+        let open_ns = start.map(|t| u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let budget = Budget::new(
             opts.query_steps.unwrap_or(2_000_000),
             opts.query_bytes.unwrap_or(128 * 1024 * 1024),
         );
         let params = opts.params.unwrap_or_default();
         let mut writer = BufWriter::new(io::stdout().lock());
+        if opts.profile {
+            let mut profile = if opts.timing {
+                DiskProfile::with_timing()
+            } else {
+                DiskProfile::default()
+            };
+            let mut result = json!({});
+            let status = if let Some(size) = opts.batch_rows {
+                db.profile_batches(query.trim(), params, &budget, size, &mut profile, |batch| {
+                    format.write(&mut writer, batch).and_then(|_| writer.flush())
+                        .map_err(|e| pavodb::Error::new("output", e.to_string()))
+                }).map(|()| {
+                    result = json!({"complete":true, "rowCount":profile.rows, "batchCount":profile.batches});
+                })
+            } else {
+                db.profile(query.trim(), params, &budget, &mut profile)
+                    .map(|output| {
+                        result["columns"] = Value::from(output.columns);
+                        result["rows"] =
+                            Value::Array(output.rows.into_iter().map(Value::Array).collect());
+                    })
+            };
+            if let Err(e) = status {
+                return Err(json!({"code":e.stage,"message":e.message,"openNs":open_ns,"profile":profile.to_json()}).to_string().into());
+            }
+            result["profile"] = profile.to_json();
+            result["openNs"] = json!(open_ns);
+            writeln!(writer, "{result}")?;
+            writer.flush()?;
+            return Ok(());
+        }
         if let Some(size) = opts.batch_rows {
             let mut batches = 0_u64;
             let mut rows = 0_u64;
