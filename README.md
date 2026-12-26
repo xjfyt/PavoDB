@@ -1,19 +1,19 @@
 # PavoDB
 
 > **维护提示** — 当前能力、限制和运行命令变化时更新
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or a local HTTP or Bolt 5.4 server.
 
 PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [K0 至 K8 实施结果](docs/08-progress/09-knowledge-roadmap.md) · [Windows 与 Linux 验证](docs/08-progress/10-platform-evidence.md) · [大图与检索实测](docs/08-progress/11-workload-results.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md)
+[文档中心](docs/README.md) · [K0 至 K8 实施结果](docs/08-progress/09-knowledge-roadmap.md) · [Windows 与 Linux 导入、开库与推理复验](docs/08-progress/14-import-audit-and-inference.md) · [大图与检索实测](docs/08-progress/11-workload-results.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md) · [下一阶段建议](docs/09-archive/plans/2026-12-26-verified-workloads.md)
 
 [预览包与校验值](https://github.com/xjfyt/PavoDB/releases) · [常驻按需会话](docs/11-hosts/03-disk-session.md) · [可恢复导入](docs/10-developer-api/02-resumable-import.md) · [检索与撤权](docs/04-modules/12-knowledge-search.md) · [Python 与只读查看器](tools/python/README.md) · [TypeScript](tools/typescript/README.md) · [升级与回退](docs/05-maintenance/02-recovery.md)
 
 ## 一、运行一个图
 
-使用预览包时，先核对 SHA256SUMS，解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
+使用预览包时，先核对 `SHA256SUMS`。持有可信源码、完整提交和归档摘要时，可用 Python 3.11 及以上版本[离线核对归档与包内文件](docs/06-build/01-local-checks.md)。解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
 
 从源码构建时安装 Rust 1.98.1。第一个示例返回两点环的三条路径终点 `[[1],[2],[2]]`。第二个示例建立一张包含文章、主题和证据的图。
 

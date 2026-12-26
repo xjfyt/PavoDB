@@ -10,8 +10,8 @@
 
 | 环境 | 本轮状态 | 特别核对 |
 |---|---|---|
-| Windows x64 | [Windows 11 已复验](../08-progress/13-write-validation.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
-| Linux x86_64 | [Ubuntu 已复验](../08-progress/13-write-validation.md)，[Rocky 8 用户空间](../08-progress/10-platform-evidence.md)仅有此前候选记录，旧内核待测 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
+| Windows x64 | [Windows 11 已复验](../08-progress/14-import-audit-and-inference.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
+| Linux x86_64 | [Ubuntu 及 AlmaLinux 8.10 用户空间已复验](../08-progress/14-import-audit-and-inference.md)，[Rocky 8 用户空间](../08-progress/10-platform-evidence.md)仅有此前候选记录，旧内核待测 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
 | Linux arm64 | 待实机验证 | 原生构建、指针宽度与 ABI、同一随机种子的查询结果 |
 | macOS arm64 | 本地证据见[实施台账](../08-progress/01-status.md) | 安装名、运行路径、只读文件及进程退出 |
 | macOS Intel 或 macOS 12 最低目标 | 待实机验证 | 核对实际 CPU、系统版本和完整构建产物 |
