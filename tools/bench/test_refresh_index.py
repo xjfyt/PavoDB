@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from refresh_index import main, summarize
+from refresh_index import _query_digest, _reference_rankings, main, summarize
 
 
 class SupplierReport(unittest.TestCase):
@@ -149,3 +149,126 @@ class SupplierReport(unittest.TestCase):
                 main()
             self.assertEqual(exc.exception.code, 2)
             run.assert_not_called()
+
+    def shared_queries(self, size):
+        m = self.profile(size)
+        m.update(version=3, widths=[16, 64, 256], querySeed=20261226, querySha256=_query_digest())
+        rankings = _reference_rankings(size)
+        for sample in m["samples"]:
+            sample["windowNs"] += 50
+            sample["stages"] = dict(commitNs=200, staleNs=1, replayNs=4, projectNs=9,
+                                    searchNs=13, extractNs=1, embeddingsNs=2, lexicalNs=1,
+                                    hnswNs=8, finalizeNs=1, inferNs=5, finishNs=4,
+                                    communitiesNs=3, publishNs=1)
+            sample["trials"] = []
+            for i in range(8):
+                seq = sample["seq"]
+                visible = next(rankings)
+                expected = visible[:10]
+                runs = [
+                    dict(ef=16, ns=(seq - 2) * 8 + i + 1, ids=visible[2:12],
+                         steps=1000 + seq, chargedBytes=5000 + i),
+                    dict(ef=64, ns=22, ids=visible[1:11], steps=2000, chargedBytes=6000),
+                    dict(ef=256, ns=33, ids=expected[:], steps=3000, chargedBytes=7000),
+                    dict(ef=None, ns=44, ids=expected[:], steps=4000, chargedBytes=8000),
+                ]
+                sample["trials"].append(dict(authorityNs=55, expected=expected[:],
+                                             runs=runs[i % 4:] + runs[:i % 4]))
+        return m
+
+    def test_widths_are_recomputed_from_visible_identities(self):
+        for size in (128, 1280):
+            m = self.shared_queries(size)
+            profile = summarize(m, size, True)
+            self.assertEqual(profile["matches"], 1800)
+            self.assertEqual(profile["exactP95Ns"], 44)
+            self.assertEqual(profile["exactStepsP95"], 4000)
+            self.assertEqual(profile["exactChargedBytesP95"], 8000)
+            self.assertEqual(profile["authorityP95Ns"], 55)
+            self.assertEqual(profile["windowP95Ns"], 74)
+            self.assertEqual(profile["phaseP95Ns"]["commitNs"], 200)
+            self.assertEqual(profile["phaseP95Ns"]["hnswNs"], 8)
+            self.assertEqual(profile["widths"], [
+                dict(ef=16, p95Ns=190, stepsP95=1025, chargedBytesP95=5007,
+                     matches=1600, recallAt10=.8, denominator=2000),
+                dict(ef=64, p95Ns=22, stepsP95=2000, chargedBytesP95=6000,
+                     matches=1800, recallAt10=.9, denominator=2000),
+                dict(ef=256, p95Ns=33, stepsP95=3000, chargedBytesP95=7000,
+                     matches=2000, recallAt10=1., denominator=2000),
+            ])
+            with self.assertRaises(ValueError):
+                summarize(m, size, False)
+            with self.assertRaises(ValueError):
+                summarize(self.profile(size), size, True)
+
+    def test_inconsistent_or_downgraded_profiles_fail(self):
+        m = self.shared_queries(128)
+        for key, value in (("querySeed", 42), ("querySha256", "a" * 64),
+                           ("version", 2), ("widths", [16., 64, 256])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                summarize(dict(m, **{key: value}))
+        for key, value in (("staleNs", -1), ("replayNs", True), ("extractNs", 2),
+                           ("communitiesNs", 4), ("projectNs", 100), ("hnswNs", 0.5)):
+            bad = deepcopy(m)
+            bad["samples"][0]["stages"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                summarize(bad)
+        for change in (
+                lambda t: t["runs"].pop(),
+                lambda t: t["runs"].reverse(),
+                lambda t: t["runs"][3].pop("ef"),
+                lambda t: t["runs"][0]["ids"].reverse(),
+                lambda t: t["runs"][2]["ids"].reverse(),
+                lambda t: t["runs"][3]["ids"].reverse(),
+                lambda t: t["runs"][1].update(ids=t["expected"][:]),
+                lambda t: t["runs"][1].update(ns=False),
+                lambda t: t["runs"][1].pop("steps"),
+                lambda t: t["runs"][2].update(steps=2_000_001),
+                lambda t: t["runs"][2].update(steps=0),
+                lambda t: t["runs"][0].update(steps=1),
+                lambda t: t["runs"][3].update(steps=16),  # only the query
+                lambda t: t["runs"][0].update(chargedBytes=False),
+                lambda t: t["runs"][1].update(chargedBytes=1),
+                lambda t: t["runs"][3].update(chargedBytes=16 * 8),
+                lambda t: t["runs"][3].update(chargedBytes=128 * 1024 * 1024 + 1),
+                lambda t: t["runs"][0]["ids"].pop(),
+                lambda t: t.pop("authorityNs")):
+            bad = deepcopy(m)
+            change(bad["samples"][0]["trials"][0])
+            with self.assertRaises(ValueError):
+                summarize(bad)
+        for n in (1, 8, 129, True, m["samples"][0]["trials"][0]["runs"][0]["ids"][1]):
+            bad = deepcopy(m)
+            bad["samples"][0]["trials"][0]["runs"][0]["ids"][0] = n
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                summarize(bad)
+
+    def test_matching_but_incorrect_authority_and_cache_are_rejected(self):
+        m = self.shared_queries(128)
+        trial = m["samples"][0]["trials"][0]
+        # All reports agree on a valid, ordered but non-optimal set.
+        trial["expected"] = trial["runs"][0]["ids"][:]
+        for run in trial["runs"][2:]:
+            run["ids"] = trial["expected"][:]
+        with self.assertRaisesRegex(ValueError, "independent cosine"):
+            summarize(m)
+
+    def test_profile_driver_requires_requested_mode_and_peak(self):
+        m = self.shared_queries(128)
+        for peak, data, status in ((128, m, "pass"), (0, m, "failed"),
+                                   (128, self.profile(128), "failed")):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.json"
+                argv = ["refresh_index", "--worker", __file__, "--report", str(path),
+                        "--profile", "--revision", "a" * 40]
+                stats = dict(exit=0, writeBytes=123, ioSource="test",
+                             seconds=4.1, peakRssBytes=peak, rssSource="test")
+                with patch("sys.argv", argv), patch("sys.stdout", StringIO()), \
+                        patch("refresh_index.subprocess.check_output", return_value="a" * 40), \
+                        patch("refresh_index.platform.platform", return_value="test"), \
+                        patch("refresh_index.execute", return_value=(stats, json.dumps(data), "")) as run:
+                    self.assertEqual(main(), int(status == "failed"))
+                self.assertEqual(run.call_args.args[0][2:], [128, "--profile"])
+                report = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(report["plannedWidths"], [16, 64, 256])
+                self.assertEqual(report["status"], status)

@@ -3,9 +3,11 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import platform
 import re
+import struct
 import subprocess
 import tempfile
 
@@ -14,18 +16,24 @@ from workload_process import execute
 SIZES = (128, 1280)
 UPDATES, PER_UPDATE, K, PAGE = 25, 8, 10, 4
 FINAL = UPDATES + 1
+WIDTHS = (16, 64, 256)
+DIMENSION = 16
+QUERY_SEED = 20_261_226
+WINDOW = ("staleNs", "replayNs", "projectNs", "searchNs", "inferNs", "finishNs")
+INDEX = ("extractNs", "embeddingsNs", "lexicalNs", "hnswNs", "finalizeNs")
+PUBLISH = ("communitiesNs", "publishNs")
 
 
 def _expect(record, **expected):
     if not isinstance(record, dict):
         raise ValueError("expected a report object")
     for key, value in expected.items():
-        if type(record.get(key)) is not type(value) or record[key] != value:
+        if key not in record or type(record[key]) is not type(value) or record[key] != value:
             raise ValueError("missing or incorrect " + key)
 
 
 def _coverage(snapshot, seq, documents, checkpoint=None):
-    _expect(snapshot, documents=documents, dimension=16, lexical=seq, vector=seq,
+    _expect(snapshot, documents=documents, dimension=DIMENSION, lexical=seq, vector=seq,
             reasoning=seq, communities=seq)
     _expect(snapshot.get("view"), principal="guest")
     _expect(snapshot.get("checkpoint"), seq=seq)
@@ -66,12 +74,134 @@ def _check_replay(m, visible):
     _expect(m["duplicateReplay"]["checkpoint"], seq=FINAL)
 
 
-def summarize(m, suppliers=None):
-    """Read original 128-supplier reports or check a v2 run against its requested size."""
+def _vectors(seed, count):
+    for _ in range(count):
+        v = []
+        for _ in range(DIMENSION):
+            seed = (seed * 1664525 + 1013904223) & 0xffffffff
+            v.append(seed / (1 << 31) - 1)
+        yield v
+
+
+def _query_digest():
+    """Reconstruct the shared v3 queries independently, in little-endian binary64."""
+    digest = hashlib.sha256()
+    for vector in _vectors(QUERY_SEED, UPDATES * PER_UPDATE):
+        digest.update(struct.pack(f"<{DIMENSION}d", *vector))
+    return digest.hexdigest()
+
+
+def _reference_rankings(size):
+    """Recompute cosine order from the seeds and ACL schedule without using worker hits."""
+    vectors = {n: v for n, v in enumerate(_vectors(42, size)) if n % 8}
+    lengths = {n: math.hypot(*v) for n, v in vectors.items()}
+    for i, q in enumerate(_vectors(QUERY_SEED, UPDATES * PER_UPDATE)):
+        public = (i // PER_UPDATE) % 2 == 1
+        # The positive query norm is common to all scores. The synthetic
+        # vectors are bounded, so the dot product needs no range rescaling.
+        scores = {n: math.fsum(x * y for x, y in zip(q, v)) / lengths[n]
+                  for n, v in vectors.items() if public or n != 1}
+        yield sorted(scores, key=scores.__getitem__, reverse=True)
+
+
+def _ns(record, field):
+    n = record.get(field) if isinstance(record, dict) else None
+    if type(n) is not int or not 0 <= n < 1 << 64:
+        raise ValueError("invalid duration " + field)
+    return n
+
+
+def _p95(values):
+    return sorted(values)[(len(values) * 95 + 99) // 100 - 1]
+
+
+def _identities(ids, size, seq):
+    if (not isinstance(ids, list) or len(ids) != K
+            or not all(type(n) is int and 0 <= n < size and n % 8 and (seq % 2 or n != 1)
+                       for n in ids) or len(set(ids)) != K):
+        raise ValueError("incomplete, duplicate or out-of-scope suppliers")
+    return ids
+
+
+def _profile(m, size):
+    _expect(m, widths=list(WIDTHS), querySeed=QUERY_SEED, querySha256=_query_digest())
+    if any(type(n) is not int for n in m["widths"]):
+        raise ValueError("invalid search width")
+    phases = {key: [] for key in ("commitNs", *WINDOW, *INDEX, *PUBLISH)}
+    authoritative = []
+    durations = {ef: [] for ef in (*WIDTHS, None)}
+    steps = {ef: [] for ef in durations}
+    charged = {ef: [] for ef in durations}
+    # Both paths normalize a binary64 query and materialize K scored hits.
+    # Use only this common floor, not the engine's allocation estimates.
+    minimum_items = DIMENSION + K
+    minimum_bytes = minimum_items * struct.calcsize("<d")
+    matches = dict.fromkeys(WIDTHS, 0)
+    reference = _reference_rankings(size)
+    for sample in m["samples"]:
+        stages = sample.get("stages")
+        for key, series in phases.items():
+            series.append(_ns(stages, key))
+        if (sum(stages[k] for k in WINDOW) > sample["windowNs"]
+                or sum(stages[k] for k in INDEX) > stages["searchNs"]
+                or sum(stages[k] for k in PUBLISH) > stages["finishNs"]):
+            raise ValueError("inconsistent refresh phase times")
+        trials = sample.get("trials")
+        if not isinstance(trials, list) or len(trials) != PER_UPDATE:
+            raise ValueError("incomplete query profile")
+        for i, trial in enumerate(trials):
+            authoritative.append(_ns(trial, "authorityNs"))
+            expected = _identities(trial.get("expected"), size, sample["seq"])
+            ranking = next(reference)
+            if expected != ranking[:K]:
+                raise ValueError("authority disagrees with independent cosine reference")
+            position = {n: rank for rank, n in enumerate(ranking)}
+            runs = trial.get("runs")
+            if not isinstance(runs, list) or len(runs) != len(durations):
+                raise ValueError("incomplete search width series")
+            # Rotate exact and indexed executions to check ordering as well
+            # as coverage. A missing ef is not the same as an explicit null.
+            for j, run in enumerate(runs):
+                ef = (*WIDTHS, None)[(i + j) % len(durations)]
+                _expect(run, ef=ef)
+                durations[ef].append(_ns(run, "ns"))
+                for key, series, minimum, maximum in (
+                        ("steps", steps, minimum_items, 2_000_000),
+                        ("chargedBytes", charged, minimum_bytes, 128 * 1024 * 1024)):
+                    value = run.get(key)
+                    if type(value) is not int or not minimum <= value <= maximum:
+                        raise ValueError("missing or out-of-budget " + key)
+                    series[ef].append(value)
+                actual = _identities(run.get("ids"), size, sample["seq"])
+                if actual != sorted(actual, key=position.__getitem__):
+                    raise ValueError("hits are out of cosine order")
+                if (ef is None or ef >= sample["documents"]) and actual != expected:
+                    raise ValueError("exact or exhaustive search disagrees with authority")
+                if ef is not None:
+                    count = len(set(expected).intersection(actual))
+                    if ef == 64 and sample["overlap"][i] != count:
+                        raise ValueError("baseline overlap does not match reported identities")
+                    matches[ef] += count
+    denominator = UPDATES * PER_UPDATE * K
+    return dict(phaseP95Ns={key: _p95(series) for key, series in phases.items()},
+                authorityP95Ns=_p95(authoritative), exactP95Ns=_p95(durations[None]),
+                exactStepsP95=_p95(steps[None]), exactChargedBytesP95=_p95(charged[None]),
+                widths=[dict(ef=ef, p95Ns=_p95(durations[ef]), stepsP95=_p95(steps[ef]),
+                             chargedBytesP95=_p95(charged[ef]), matches=matches[ef],
+                             denominator=denominator, recallAt10=matches[ef] / denominator)
+                        for ef in WIDTHS])
+
+
+def summarize(m, suppliers=None, profile=None):
+    """Read v1/v2 or validate a v3 shared-query profile against the requested run."""
     _expect(m, seed=42, k=K, ef=64, page=PAGE)
     version = m.get("version")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("unknown report version")
+    if profile is not None and profile != (version == 3):
+        raise ValueError("measurement mode does not match request")
+    if version < 3 and any(k in m for k in ("querySeed", "querySha256", "widths")):
+        raise ValueError("unexpected profile fields")
     if version == 1:
         # A legacy worker only supported the fixed profile, even if invoked
         # with extra arguments. Never infer a larger run from its output.
@@ -91,9 +221,9 @@ def summarize(m, suppliers=None):
     matches = 0
     for seq, sample in enumerate(m["samples"], 2):
         _expect(sample, seq=seq, documents=visible - 1 + seq % 2)
-        if type(sample.get("windowNs")) is not int or sample["windowNs"] < 0:
-            raise ValueError("invalid refresh time")
-        windows.append(sample["windowNs"])
+        if version < 3 and ("stages" in sample or "trials" in sample):
+            raise ValueError("unexpected profile samples")
+        windows.append(_ns(sample, "windowNs"))
         hits = sample.get("overlap")
         if not isinstance(hits, list) or len(hits) != PER_UPDATE or not all(
                 type(n) is int and 0 <= n <= K for n in hits):
@@ -109,9 +239,12 @@ def summarize(m, suppliers=None):
     for key in ("sourceBytes", "replicaBytes", "restoredBytes", "recoveryNs"):
         if type(m.get(key)) is not int or m[key] <= 0:
             raise ValueError("missing recovery or size data")
-    return {"windowP95Ns": sorted(windows)[23], "recoveryNs": m["recoveryNs"],
-            "matches": matches, "denominator": denominator, "recallAt10": matches / denominator,
-            "filesBytes": m["sourceBytes"] + m["replicaBytes"] + m["restoredBytes"]}
+    summary = {"windowP95Ns": _p95(windows), "recoveryNs": m["recoveryNs"],
+               "matches": matches, "denominator": denominator, "recallAt10": matches / denominator,
+               "filesBytes": m["sourceBytes"] + m["replicaBytes"] + m["restoredBytes"]}
+    if version == 3:
+        summary.update(_profile(m, size))
+    return summary
 
 
 def main():
@@ -119,6 +252,8 @@ def main():
     parser.add_argument("--worker", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--suppliers", type=int, choices=SIZES, help="supplier count (default 128)")
+    parser.add_argument("--profile", action="store_true",
+                        help="measure refresh phases and ef=16/64/256 on shared queries")
     parser.add_argument("--revision", help="full source commit for an extracted archive without .git")
     args = parser.parse_args()
     size = args.suppliers if args.suppliers is not None else SIZES[0]
@@ -139,18 +274,28 @@ def main():
                   lockSha256=hashlib.sha256((root / "Cargo.lock").read_bytes()).hexdigest())
     with args.report.open("x", encoding="utf-8") as out, tempfile.TemporaryDirectory() as temp:
         command = [binary, Path(temp) / "supplier"]
-        if args.suppliers is not None:
+        if args.suppliers is not None or args.profile:
             command.append(size)
+        if args.profile:
+            command.append("--profile")
+            report.update(plannedWidths=WIDTHS, querySeed=QUERY_SEED)
         stats, data, diagnostic = execute(command, temp, timeout=300)
         report["process"] = stats
         try:
-            if stats["exit"] != 0:
+            if type(stats.get("exit")) is not int or stats["exit"] != 0:
                 raise ValueError("worker failed: " + diagnostic[:300])
             if (type(stats.get("writeBytes")) is not int or stats["writeBytes"] <= 0
                     or not isinstance(stats.get("ioSource"), str) or not stats["ioSource"]):
                 raise ValueError("missing process write counters")
+            if args.profile and (type(stats.get("peakRssBytes")) is not int or stats["peakRssBytes"] <= 0
+                                 or not isinstance(stats.get("rssSource"), str) or not stats["rssSource"]
+                                 or type(stats.get("seconds")) not in (float, int)
+                                 or not math.isfinite(stats["seconds"]) or stats["seconds"] <= 0):
+                raise ValueError("invalid profile process timing or memory counters")
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != report["sha256"]:
+                raise ValueError("worker changed during measurement")
             report["measurement"] = json.loads(data)
-            report["summary"] = summarize(report["measurement"], size)
+            report["summary"] = summarize(report["measurement"], size, args.profile)
             report["status"] = "pass"
             print(report["summary"], "writeBytes", stats["writeBytes"])
         except (ValueError, TypeError, KeyError) as exc:

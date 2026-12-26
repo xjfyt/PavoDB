@@ -85,6 +85,20 @@ python tools/bench/refresh_index.py --worker target/release/examples/refresh_ind
 
 Windows 加上 `.exe` 后缀。报告使用新路径。无 Git 元数据的源码包须另传 `--revision` 和完整提交号。[统计驱动](../../tools/bench/refresh_index.py)要求 Windows 或 Linux 的进程 I/O 计数。落后窗口从权威提交返回到副本追平及缓存发布，包含一次旧查询拒绝，取 25 次中第 24 小值作为 p95。恢复用时从重开源和首批备份开始，含每页 4 次提交的追平、重建和最终撤权验证。三份账本的关闭后文件长度、进程写入量分别记录。进程写入量包括标准输出等开销，不能等同于物理设备写入或仅归因于索引。缓存仅驻内存。此次合成样本不代表其他数据分布或并发更新。
 
+### 1、两档共享查询与分段计时
+
+另加 `--profile` 生成 v3 测量。用相同的独立种子 `20261226` 顺序生成 200 个 16 维查询向量，两种规模均独立于文档向量的随机序列。工作进程记录按查询和维度顺序连接的小端二进制 `f64` 的 SHA-256，驱动重新生成查询序列核对。旧命令继续生成 v2，两个版本的查询、校验和计时开销不同，应分开比较。
+
+```bash
+python tools/bench/refresh_index.py --worker target/release/examples/refresh_index --profile --report shared-128.json
+python tools/bench/refresh_index.py --worker target/release/examples/refresh_index --suppliers 1280 --profile --report shared-1280.json
+```
+
+1. 每次授权变更后，先验证旧索引查询、精确查询、推理和社区访问都被拒绝，再追平与发布。将发布的证明和当前源独立推理逐项对照。分别记录提交、拒绝旧视图、重放、投影、搜索索引、推理及完成阶段。提交不计入落后窗口。索引子项包含在 `searchNs`，社区和发布包含在 `finishNs`，不要与上层重复求和。
+2. 每条查询先从当前权威账本重建可见投影并精确查找。随后轮换 `ef=16/64/256` 近邻查找和复用缓存投影的精确扫描，每个位置每轮占两次。每档单独对照 2,000 个预定位置。工作进程核对身份、修订与交集分数。驱动再从两个种子和授权日程独立生成可见集合与余弦排序，核对精确名单、近邻结果顺序、去重和每档交集。全覆盖搜索必须与精确顺序相同。
+3. 四次查询计时结束后，用独立的默认预算各复跑一次，要求完整结果相同。记录每次消耗的工作步数与物化预算字节。两项均按实际预算扣减计算，后者不能用来推算常驻内存。复跑计入进程总用时，单次查询计时不包含复跑。
+4. `summary.phaseP95Ns` 给出各阶段的独立 p95，不能相加当作整段 p95。`authorityP95Ns` 含重新投影，`exactP95Ns` 复用已发布的可见投影。`summary.widths` 分列召回、时延、工作步数和物化预算字节，p95 取 200 次中第 190 小值。顶层 `matches` 和 `recallAt10` 保留 `ef=64` 口径。`process.peakRssBytes` 是该规模下整个工作进程的峰值，不能归到某一搜索宽度。
+
 ## 七、在副本上演练导入、更正和回退
 
 [供应商接入样例](../../crates/pavodb-knowledge/tests/supplier_updates.rs)在独立目录生成合成账本。运行 `cargo test --locked -p pavodb-knowledge --test supplier_updates --test supplier_recovery` 可与[按时点恢复的查询](../../crates/pavodb-knowledge/tests/supplier_recovery.rs)一同复查。
