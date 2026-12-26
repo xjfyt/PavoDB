@@ -20,7 +20,7 @@ pub(crate) fn verify_snapshot(
     let budget = Budget::new(usize::MAX, usize::MAX);
     let mut audit = Audit::new(&tables, graph, &budget);
     for (&id, row) in graph.nodes.iter() {
-        audit.check(true, id, row)?;
+        audit.check_node(id, row)?;
     }
     // The pinned graph's two adjacency lists were validated against the
     // authoritative edge records. Compare both ordered streams in full.
@@ -274,63 +274,74 @@ impl<'a> Audit<'a> {
 
     // Counts were verified on open. One distinct key per authoritative
     // record, mapping to the exact ID, also excludes extra entries.
-    pub(crate) fn check(&mut self, node: bool, id: u64, row: &Value) -> Result<()> {
-        if node {
-            let label = row["_label"].as_str().ok_or_else(inconsistent)?;
-            let pk = self.graph.tables[label]
-                .primary_key
-                .as_ref()
-                .ok_or_else(inconsistent)?;
-            let key = primary_key(label, &row[pk], self.budget)?;
-            if self
-                .tables
-                .primary
-                .get(key.as_slice())
-                .map_err(storage)?
-                .map(|v| v.value())
-                != Some(id)
-            {
-                return Err(storage(format!("primary index disagrees with node {id}")));
+    pub(crate) fn check_node(&mut self, id: u64, row: &Value) -> Result<()> {
+        let label = row["_label"].as_str().ok_or_else(inconsistent)?;
+        let pk = self.graph.tables[label]
+            .primary_key
+            .as_ref()
+            .ok_or_else(inconsistent)?;
+        let key = primary_key(label, &row[pk], self.budget)?;
+        if self
+            .tables
+            .primary
+            .get(key.as_slice())
+            .map_err(storage)?
+            .map(|v| v.value())
+            != Some(id)
+        {
+            return Err(storage(format!("primary index disagrees with node {id}")));
+        }
+        if let Some(properties) = &self.tables.properties {
+            properties.check(&mut self.counts, row, id, self.budget)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_edge(&mut self, id: u64, src: u64, dst: u64) -> Result<()> {
+        if let Some(dense) = &mut self.dense {
+            return dense.push(src, dst, id);
+        }
+        if let Some(packed) = &mut self.packed {
+            if packed.push(src, dst, id, self.limit) {
+                self.packed_edges += 1;
+                if packed.keys.len() == 3 * self.limit {
+                    packed.flush(self.tables, self.budget)?;
+                }
+                return Ok(());
             }
-            if let Some(properties) = &self.tables.properties {
-                properties.check(&mut self.counts, row, id, self.budget)?;
-            }
+            // A wide endpoint, sparse edge IDs or a failed reservation
+            // cannot discard pending keys. Release this buffer first.
+            packed.flush(self.tables, self.budget)?;
+            self.packed = None;
+        }
+        if self.limit != 0
+            && self.edges.capacity() == 0
+            && self.edges.try_reserve_exact(self.limit).is_err()
+        {
+            self.limit = 0;
+        }
+        if self.limit == 0 {
+            check_key(&self.tables.outgoing, "_src", (src, id))?;
+            check_key(&self.tables.incoming, "_dst", (dst, id))?;
         } else {
-            let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
-            let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
-            if let Some(dense) = &mut self.dense {
-                return dense.push(src, dst, id);
-            }
-            if let Some(packed) = &mut self.packed {
-                if packed.push(src, dst, id, self.limit) {
-                    self.packed_edges += 1;
-                    if packed.keys.len() == 3 * self.limit {
-                        packed.flush(self.tables, self.budget)?;
-                    }
-                    return Ok(());
-                }
-                // A wide endpoint, sparse edge IDs or a failed reservation
-                // cannot discard pending keys. Release this buffer first.
-                packed.flush(self.tables, self.budget)?;
-                self.packed = None;
-            }
-            if self.limit != 0
-                && self.edges.capacity() == 0
-                && self.edges.try_reserve_exact(self.limit).is_err()
-            {
-                self.limit = 0;
-            }
-            if self.limit == 0 {
-                check_key(&self.tables.outgoing, "_src", (src, id))?;
-                check_key(&self.tables.incoming, "_dst", (dst, id))?;
-            } else {
-                self.edges.push((src, dst, id));
-                if self.edges.len() == self.limit {
-                    self.flush()?;
-                }
+            self.edges.push((src, dst, id));
+            if self.edges.len() == self.limit {
+                self.flush()?;
             }
         }
         Ok(())
+    }
+
+    // The uncached reference walk extracts the pair independently from the row.
+    #[cfg(test)]
+    pub(crate) fn check(&mut self, node: bool, id: u64, row: &Value) -> Result<()> {
+        if node {
+            self.check_node(id, row)
+        } else {
+            let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
+            let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
+            self.check_edge(id, src, dst)
+        }
     }
 
     pub(crate) fn finish(self) -> Result<()> {

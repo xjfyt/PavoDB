@@ -1,6 +1,6 @@
 //! v2 entity values are flat JSON maps. Reject collections as soon as their
 //! opening token is seen, before materializing an untrusted nested Value.
-use super::Graph;
+use super::{Graph, Schema};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Number, Value, map::Entry};
 use std::fmt;
@@ -11,7 +11,46 @@ struct Entity {
 
 struct Scalar;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlainEdge<'a> {
+    #[serde(rename = "_id")]
+    id: u64,
+    #[serde(rename = "_label")]
+    label: &'a str,
+    #[serde(rename = "_src")]
+    src: u64,
+    #[serde(rename = "_dst")]
+    dst: u64,
+}
+
 impl Graph {
+    /// Try the four reserved fields of a property-free v2 edge against a
+    /// validated catalogue. On None use the regular decoder, including for
+    /// valid encodings such as escaped labels that cannot be borrowed.
+    /// The caller still checks disk key collisions, endpoints and indexes.
+    #[doc(hidden)]
+    pub fn plain_v2_edge(&self, id: u64, bytes: &[u8]) -> Option<(&Schema, u64, u64)> {
+        // A derived struct can also deserialize from a positional array.
+        if bytes.first() != Some(&b'{')
+            || id == 0
+            || id > self.next_id
+            || self.nodes.get(&id).is_some()
+        {
+            return None;
+        }
+        let edge: PlainEdge<'_> = serde_json::from_slice(bytes).ok()?;
+        let possible_node = |n| n != 0 && n <= self.next_id && n != id;
+        if edge.id != id || !possible_node(edge.src) || !possible_node(edge.dst) {
+            return None;
+        }
+        let schema = self.tables.get(edge.label)?;
+        if schema.is_node() || !schema.fields.is_empty() {
+            return None;
+        }
+        Some((schema, edge.src, edge.dst))
+    }
+
     /// Decode just the storage envelope. The caller still validates the row,
     /// exact schema, identity, references and indexes. The field bound comes
     /// from the widest node or relationship schema in this same snapshot.
@@ -96,6 +135,109 @@ impl Visitor<'_> for Scalar {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn catalogue() -> Graph {
+        let mut graph: Graph = serde_json::from_value(json!({
+            "epoch":4, "next_id":3,
+            "tables":{
+                "N":{"name":"N","primary_key":"key","fields":[{"name":"key","ty":"INT64"}],"endpoints":[]},
+                "E":{"name":"E","fields":[],"endpoints":[["N","N"]]},
+                "关系":{"name":"关系","fields":[],"endpoints":[["N","N"]]},
+                "P":{"name":"P","fields":[{"name":"rank","ty":"INT64"}],"endpoints":[["N","N"]]}
+            },
+            "nodes":{"1":{"_label":"N","_id":1,"key":7},"2":{"_label":"N","_id":2,"key":8}},
+            "edges":{}
+        })).unwrap();
+        graph.rebuild().unwrap();
+        graph
+    }
+
+    fn checked_edge<'a>(g: &'a Graph, id: u64, raw: &[u8]) -> Option<(&'a Schema, u64, u64)> {
+        let row = Graph::decode_v2_entity(raw, 5).ok()?;
+        Some((
+            g.check_record(false, id, &row).ok()?,
+            row["_src"].as_u64()?,
+            row["_dst"].as_u64()?,
+        ))
+    }
+
+    #[test]
+    fn plain_edges_match_checked_maps_for_reordered_keys_loops_and_wide_ids() {
+        let mut g = catalogue();
+        g.next_id = u64::MAX;
+        for (id, row) in [
+            (3, r#"{"_id":3,"_label":"E","_src":1,"_dst":2}"#),
+            (3, r#"{"_dst":1, "_src":2, "_label":"关系", "_id":3}"#),
+            (3, r#"{"_dst":2,"_label":"E","_id":3,"_src":2}"#),
+            (
+                u64::MAX,
+                r#"{"_id":18446744073709551615,"_label":"E","_src":1,"_dst":2}"#,
+            ),
+            (
+                3,
+                r#"{"_id":3,"_label":"E","_src":9007199254740993,"_dst":18446744073709551615}"#,
+            ),
+        ] {
+            let bytes = row.as_bytes();
+            let expected = checked_edge(&g, id, bytes).unwrap();
+            assert_eq!(g.plain_v2_edge(id, bytes), Some(expected), "{row}");
+        }
+    }
+
+    #[test]
+    fn plain_edges_defer_other_valid_encodings_and_impossible_endpoints() {
+        let g = catalogue();
+        for row in [
+            r#" {"_id":3,"_label":"E","_src":1,"_dst":2}"#,
+            r#"{"_id":3,"_label":"\u0045","_src":1,"_dst":2}"#,
+            r#"{"_id":3,"_label":"P","_src":1,"_dst":2,"rank":null}"#,
+            // The map decoder leaves endpoint existence to the caller.
+            r#"{"_id":3,"_label":"E","_src":0,"_dst":2}"#,
+            r#"{"_id":3,"_label":"E","_src":1,"_dst":4}"#,
+            r#"{"_id":3,"_label":"E","_src":3,"_dst":1}"#,
+        ] {
+            assert!(checked_edge(&g, 3, row.as_bytes()).is_some(), "{row}");
+            assert!(g.plain_v2_edge(3, row.as_bytes()).is_none(), "{row}");
+        }
+    }
+
+    #[test]
+    fn plain_edges_never_accept_invalid_identity_schema_or_json() {
+        let g = catalogue();
+        for (id, row) in [
+            (0, r#"{"_id":0,"_label":"E","_src":1,"_dst":2}"#),
+            (1, r#"{"_id":1,"_label":"E","_src":2,"_dst":2}"#),
+            (4, r#"{"_id":4,"_label":"E","_src":1,"_dst":2}"#),
+            (3, r#"{"_id":2,"_label":"E","_src":1,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"N","_src":1,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"Missing","_src":1,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"P","_src":1,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":1,"_dst":2,"extra":0}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":1,"_src":1,"_dst":2}"#),
+            (
+                3,
+                r#"{"_id":3,"_label":"E","_src":1,"_dst":2,"\u005fid":3}"#,
+            ),
+            (3, r#"{"_id":3,"_label":"E","_src":1}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":1,"other":2}"#),
+            (3, r#"{"_id":3.0,"_label":"E","_src":1,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":false,"_src":1,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":-1,"_dst":2}"#),
+            (
+                3,
+                r#"{"_id":3,"_label":"E","_src":1,"_dst":18446744073709551616}"#,
+            ),
+            (3, r#"{"_id":3,"_label":"E","_src":1e0,"_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":"1","_dst":2}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":1,"_dst":[]}"#),
+            (3, r#"{"_id":3,"_label":"E","_src":1,"_dst":2}{}"#),
+            (3, r#"[3,"E",1,2]"#),
+            (3, ""),
+        ] {
+            assert!(checked_edge(&g, id, row.as_bytes()).is_none(), "{row}");
+            assert!(g.plain_v2_edge(id, row.as_bytes()).is_none(), "{row}");
+        }
+    }
 
     #[test]
     fn stored_scalars_have_the_same_numeric_types_and_sign_bits() {

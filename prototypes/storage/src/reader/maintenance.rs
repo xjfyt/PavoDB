@@ -30,6 +30,14 @@ mod endpoints;
 #[path = "../tests/rebuild_batches.rs"]
 mod rebuild_batches;
 
+// Rebuilds need the original row. Verification only needs the checked
+// endpoint pair and can avoid allocating a property map for a plain edge.
+type RowVisitor<'a> = dyn FnMut(RecordKind, u64, &Value) -> Result<()> + 'a;
+enum WalkTarget<'a, 'db> {
+    Rows(&'a mut RowVisitor<'a>),
+    Indexes(&'a mut index::Audit<'db>),
+}
+
 impl RecordReader {
     fn edge_span(&self) -> Result<Option<RangeInclusive<u64>>> {
         let first = self.edges.first().map_err(storage)?.map(|(k, _)| k.value());
@@ -45,9 +53,9 @@ impl RecordReader {
         &self,
         budget: &Budget,
         edge_ids: Option<RangeInclusive<u64>>,
-        visit: impl FnMut(RecordKind, u64, &Value) -> Result<()>,
+        mut visit: impl FnMut(RecordKind, u64, &Value) -> Result<()>,
     ) -> Result<()> {
-        self.walk_with(budget, edge_ids, None, visit)
+        self.walk_with(budget, edge_ids, None, WalkTarget::Rows(&mut visit))
     }
 
     fn walk_with(
@@ -55,11 +63,12 @@ impl RecordReader {
         budget: &Budget,
         edge_ids: Option<RangeInclusive<u64>>,
         mut report: Option<&mut IndexAudit>,
-        mut visit: impl FnMut(RecordKind, u64, &Value) -> Result<()>,
+        mut target: WalkTarget<'_, '_>,
     ) -> Result<()> {
         budget.check()?;
         let mut bytes = 0;
         let mut endpoints = endpoints::CheckedNodes::new(self);
+        let plain_edges = self.field_limits.edges == 4 && matches!(target, WalkTarget::Indexes(_));
         // The node pass proves disjointness for both kinds on this snapshot.
         // Only node IDs inside the actual edge-key range need a point lookup.
         for (kind, expected) in [
@@ -91,18 +100,38 @@ impl RecordReader {
                     RecordKind::Edge if !in_span => return Err(inconsistent()),
                     _ => {}
                 }
-                let (row, schema) = self.checked_value(kind, id, raw.value(), budget)?;
-                if kind == RecordKind::Edge {
-                    let (checked, hits) = endpoints.check_edge(schema, &row, budget)?;
-                    if let Some(profile) = report.as_deref_mut() {
-                        profile.endpoint_checks += checked;
-                        profile.endpoint_hits += hits;
+                let raw = raw.value();
+                budget.charge(raw.len())?;
+                match kind {
+                    RecordKind::Node => {
+                        let (row, schema) = self.checked_value(kind, id, raw)?;
+                        budget.check()?;
+                        match &mut target {
+                            WalkTarget::Indexes(audit) => audit.check_node(id, &row)?,
+                            WalkTarget::Rows(visit) => visit(kind, id, &row)?,
+                        }
+                        endpoints.remember(id, schema, raw.len());
                     }
-                }
-                budget.check()?;
-                visit(kind, id, &row)?;
-                if kind == RecordKind::Node {
-                    endpoints.remember(id, schema, raw.value().len());
+                    RecordKind::Edge => {
+                        let (schema, src, dst, row) = if plain_edges
+                            && let Some((schema, src, dst)) = self.catalogue.plain_v2_edge(id, raw)
+                        {
+                            (schema, src, dst, None)
+                        } else {
+                            let (row, schema) = self.checked_value(kind, id, raw)?;
+                            let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
+                            let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
+                            (schema, src, dst, Some(row))
+                        };
+                        endpoints.check_edge(schema, src, dst, budget, report.as_deref_mut())?;
+                        budget.check()?;
+                        match &mut target {
+                            WalkTarget::Indexes(audit) => audit.check_edge(id, src, dst)?,
+                            WalkTarget::Rows(visit) => {
+                                visit(kind, id, row.as_ref().ok_or_else(inconsistent)?)?
+                            }
+                        }
+                    }
                 }
             }
             if count != expected {
@@ -163,9 +192,12 @@ impl RecordReader {
             rows,
             span.as_ref(),
         );
-        self.walk_with(budget, span, report.as_deref_mut(), |kind, id, row| {
-            audit.check(kind == RecordKind::Node, id, row)
-        })?;
+        self.walk_with(
+            budget,
+            span,
+            report.as_deref_mut(),
+            WalkTarget::Indexes(&mut audit),
+        )?;
         if let (Some(t), Some(profile)) = (started, report) {
             let finish = Instant::now();
             audit.finish_with(Some(profile))?;

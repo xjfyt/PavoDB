@@ -59,6 +59,10 @@ fn uncached(r: &RecordReader, b: &Budget) -> Result<()> {
     audit.finish()
 }
 
+fn profiled(r: &RecordReader, b: &Budget) -> Result<()> {
+    r.verify_indexes_profiled(b).map(|_| ())
+}
+
 fn bill(
     r: &RecordReader,
     verify: fn(&RecordReader, &Budget) -> Result<()>,
@@ -113,6 +117,50 @@ fn index_audit_matches_every_uncached_work_and_byte_boundary() -> Result<()> {
             want,
             "work={work}, bytes={materialized}"
         );
+        assert_eq!(
+            bill(&r, profiled, work, materialized),
+            want,
+            "profiled work={work}, bytes={materialized}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_and_property_edges_share_the_checked_row_budget() -> Result<()> {
+    for properties in [false, true] {
+        let f = fixture()?;
+        let mut tx = Store::open_existing(&f.0)?.begin()?;
+        // The quote forces an escape even when encoded in canonical v2 JSON.
+        let label = "E\"";
+        let mut schema = tx.graph().tables["E"].clone();
+        schema.name = label.into();
+        let mut fields = Props::new();
+        if properties {
+            schema.fields.push(pavodb_contracts::Field {
+                name: "cost".into(),
+                ty: "INT64".into(),
+            });
+            fields.insert("cost".into(), json!(42));
+        }
+        tx.graph().create_table(schema, false)?;
+        let id = tx.graph().insert_edge_id(label, 1, 3, fields)?;
+        tx.commit()?;
+        RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &Budget::default())?;
+        let r = RecordReader::open(&f.0)?;
+        let raw = r.edges.get(id).map_err(storage)?.unwrap();
+        assert_eq!(r.field_limits.edges, 4 + usize::from(properties));
+        assert!(r.catalogue().plain_v2_edge(id, raw.value()).is_none());
+        let (ok, work, bytes) = bill(&r, uncached, 128, 4096);
+        ok?;
+        for (w, n) in [(work, bytes), (work - 1, bytes), (work, bytes - 1)] {
+            let reference = bill(&r, uncached, w, n);
+            assert_eq!(reference.0.is_ok(), (w, n) == (work, bytes));
+            assert_eq!(bill(&r, RecordReader::verify_indexes, w, n), reference);
+            assert_eq!(bill(&r, profiled, w, n), reference);
+        }
+        let report = r.verify_indexes_profiled(&Budget::new(work, bytes))?;
+        assert_eq!((report.nodes, report.edges), (3, 5));
     }
     Ok(())
 }
@@ -220,6 +268,7 @@ fn index_audit_and_rebuild_reject_same_length_invalid_entities_before_index_look
         let want = bill(&r, uncached, 128, 4096);
         assert_eq!(want.0.as_ref().unwrap_err().stage, "storage");
         assert_eq!(bill(&r, RecordReader::verify_indexes, 128, 4096), want);
+        assert_eq!(bill(&r, profiled, 128, 4096), want);
         drop(r);
         // Rebuild ignores all old adjacency keys; the records alone must be rejected.
         assert_eq!(
@@ -274,6 +323,7 @@ fn full_walk_detects_shared_node_and_edge_ids_even_between_holes() -> Result<()>
         let want = bill(&r, uncached, 128, 4096);
         assert_eq!(want.0, Err(inconsistent()));
         assert_eq!(bill(&r, RecordReader::verify_indexes, 128, 4096), want);
+        assert_eq!(bill(&r, profiled, 128, 4096), want);
         drop(r);
         assert_eq!(
             RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &Budget::default()),

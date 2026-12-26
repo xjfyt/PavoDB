@@ -1,6 +1,8 @@
 //! A walk checks all nodes before its first edge. Reuse only the label and
 //! original byte cost of those nodes, for that walk on that exact snapshot.
-use super::{Budget, RecordKind, RecordReader, Result, Schema, Value, inconsistent, records};
+use super::{
+    Budget, IndexAudit, RecordKind, RecordReader, Result, Schema, Value, inconsistent, records,
+};
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -114,25 +116,31 @@ impl<'r> CheckedNodes<'r> {
         Ok(Cow::Owned(name))
     }
 
-    // Report the number of endpoint checks and the subset served by stamps.
     pub(super) fn check_edge(
         &self,
         schema: &Schema,
-        row: &Value,
+        src: u64,
+        dst: u64,
         budget: &Budget,
-    ) -> Result<(u64, u64)> {
-        let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
-        let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
+        report: Option<&mut IndexAudit>,
+    ) -> Result<()> {
         // As in decode without an anchor: destination first, self-loop once.
         let to = self.label(dst, budget)?;
-        let cached = u64::from(matches!(to, Cow::Borrowed(_)));
         if src == dst {
             RecordReader::check_endpoints(schema, &to, &to)?;
-            Ok((1, cached))
+            if let Some(profile) = report {
+                profile.endpoint_checks += 1;
+                profile.endpoint_hits += u64::from(matches!(to, Cow::Borrowed(_)));
+            }
         } else {
             let from = self.label(src, budget)?;
             RecordReader::check_endpoints(schema, &from, &to)?;
-            Ok((2, cached + u64::from(matches!(from, Cow::Borrowed(_)))))
+            if let Some(profile) = report {
+                profile.endpoint_checks += 2;
+                profile.endpoint_hits += u64::from(matches!(to, Cow::Borrowed(_)))
+                    + u64::from(matches!(from, Cow::Borrowed(_)));
+            }
         }
+        Ok(())
     }
 }
