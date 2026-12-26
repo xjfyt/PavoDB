@@ -529,3 +529,98 @@ fn isolated_pairs_and_invalid_labels_skip_unrelated_hub_payloads() -> Result<()>
     assert_eq!((miss.status, miss.inserted), (Ready, 1));
     Ok(())
 }
+
+#[test]
+fn projected_matches_preserve_counts_and_row_order_across_rotations() -> Result<()> {
+    let dir = Temp::new();
+    let path = dir.0.join("disk.pavo");
+    let copy = dir.0.join("resident.pavo");
+    let db = create(&path)?;
+    let other = |a, b| BulkEdge {
+        label: "F",
+        ..edge(a, b)
+    };
+    db.session().bulk_insert(
+        [node(i64::MIN), node(0), node(1), node(i64::MAX), text("0")],
+        [edge(1, 0), edge(0, 1), other(0, 1), edge(0, 1)],
+        &Budget::default(),
+    )?;
+    let receipt = db.import_batch("a", 1, &[node(0)], &[], Commit, &Budget::default())?;
+    assert_eq!(receipt.status, Committed);
+    drop(db);
+    let original = fs::read(&path).unwrap();
+    fs::copy(&path, &copy).unwrap();
+    let resident = Database::open_existing(&copy)?;
+    let file = reader(&path)?;
+    let dry = DiskImport::new(&file, &Budget::default())?;
+    for (source, pos) in [("a", 1), ("b", 0)] {
+        let check = |nodes: &[BulkNode], edges: &[BulkEdge]| -> Result<_> {
+            let b = &Budget::default();
+            let expected = resident.import_batch(source, pos + 1, nodes, edges, Preview, b)?;
+            let got = dry.preview_batch(source, pos + 1, nodes, edges, &Budget::default())?;
+            assert_eq!(got, expected, "{source} {nodes:?} {edges:?}");
+            assert_eq!((got.position, got.updated), (pos, 0));
+            assert_eq!(resident.import_position(source)?, pos);
+            assert_eq!(dry.import_position(source, &Budget::default())?, pos);
+            Ok(got)
+        };
+        // Old pairs are isolated, share a source, or share a target.
+        for extra in [
+            vec![],
+            vec![edge(1, i64::MIN), edge(1, i64::MAX)],
+            vec![edge(i64::MIN, 0), edge(i64::MAX, 0)],
+        ] {
+            let mut nodes = [node(0), text("0"), node(7), text("7")];
+            let to_text = BulkEdge {
+                target: ("W", json!("7")),
+                ..edge(7, 7)
+            };
+            let mut edges = vec![
+                edge(1, 0),
+                other(1, 0),
+                edge(0, 7),
+                edge(7, 0),
+                edge(7, 7),
+                to_text,
+            ];
+            edges.extend(extra);
+            let n = edges.len();
+            for _ in 0..n {
+                // Only V(0), W("0") and E(1 -> 0) already exist.
+                let ready = check(&nodes, &edges)?;
+                assert_eq!(
+                    (ready.status, ready.inserted, ready.unchanged),
+                    (Ready, n + 1, 3)
+                );
+                let mut bad = nodes.to_vec();
+                bad.push(nodes[0].clone());
+                let mistyped = BulkEdge {
+                    target: ("W", json!(0)),
+                    ..edge(1, 0)
+                };
+                let mut tail = edges.clone();
+                tail.extend([edges[0].clone(), edge(0, 1), mistyped]);
+                let report = check(&bad, &tail)?;
+                assert_eq!(
+                    (report.status, report.inserted, report.unchanged),
+                    (Rejected, 0, 0)
+                );
+                let rows: Vec<_> = report.rejections.iter().map(|r| (r.group, r.row)).collect();
+                assert_eq!(
+                    rows,
+                    [
+                        ("node", Some(5)),
+                        ("edge", Some(n + 1)),
+                        ("edge", Some(n + 2)),
+                        ("edge", Some(n + 3)),
+                    ]
+                );
+                nodes.rotate_left(1);
+                edges.rotate_left(1);
+            }
+        }
+    }
+    drop(file);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    Ok(())
+}
