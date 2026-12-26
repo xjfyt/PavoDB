@@ -102,10 +102,31 @@ def _params(params: Options) -> dict:
     return params
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # The decoder has already resolved escapes in every key at this depth.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field in response")
+    return obj
+
+
+def _finite_number(token: str) -> float:
+    # Reject non-standard constants and finite-looking exponents that overflow.
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number in response")
+    return number
+
+
+def _load_frame(raw: bytes) -> Any:
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields,
+                      parse_float=_finite_number, parse_constant=_finite_number)
+
+
 def _decode(frame: bytes, token: int, in_tx: bool) -> dict:
     if not frame.endswith(b"\n") or len(frame) > _MAX_FRAME:
         raise ValueError("missing or oversized response")
-    data = json.loads(frame.decode("utf-8"))
+    data = _load_frame(frame)
     if (not isinstance(data, dict) or type(data.get("id")) is not int
             or data["id"] != token or type(data.get("ok")) is not bool):
         raise ValueError("unexpected response envelope")
@@ -543,7 +564,7 @@ def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
                 trace: Optional[_Trace] = None, opening: Options = None) -> dict:
     if not raw.endswith(b"\n") or len(raw) > _DISK_RESPONSE_LINE:
         raise ValueError("invalid disk frame")
-    frame = json.loads(raw.decode("utf-8"))
+    frame = _load_frame(raw)
     if not isinstance(frame, dict):
         raise ValueError("invalid disk response")
     kind = frame.get("type")

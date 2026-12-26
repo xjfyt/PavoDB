@@ -20,9 +20,9 @@ lines.on("line", line => {
     reply = frame;
   } else if (op !== "set") process.exit(1);
   if (reply === null) process.exit(0);
-  const {exitAfter, repeat, padTo, ...frame} = reply;
+  const {exitAfter, repeat, padTo, raw, ...frame} = reply;
   if (repeat) frame.rows = Array(repeat).fill(frame.rows[0]);
-  const body = JSON.stringify(frame);
+  const body = raw ?? JSON.stringify(frame);
   const pad = padTo ? " ".repeat(padTo - Buffer.byteLength(body)) : "";
   process.stdout.write(body + pad + "\\n", () => { if (exitAfter) process.exit(0); });
 });
@@ -36,6 +36,8 @@ lines.on("line", line => {
   if (req.op !== expected.shift() || (req.op === "begin" && req.readOnly !== readOnly)) process.exit(1);
   if (req.op === "commit") {
     if (stage === "transport") process.exit(0);
+    if (stage === "duplicate") console.log('{"ok":false,"ok":true,"columns":[],"rows":[],"more":false,' +
+      '"inTransaction":false,"id":' + req.id + '}');
     if (stage === "storage") console.log(JSON.stringify({id: req.id, ok: false, stage, error: "write failed"}));
     return;
   }
@@ -80,14 +82,15 @@ function peer(t: TestContext, reply: object | null, profileOpen = false) {
 
 test("storage errors and lost commit replies are uncertain only for a writer", async t => {
   for (const readOnly of [true, false]) {
-    for (const stage of ["transport", "timeout", "storage"]) {
+    for (const stage of ["transport", "timeout", "storage", "duplicate"]) {
       const { db, proc } = await openPeer(t, commitSource, { readOnly, stage },
         () => Session.open({ runner: process.execPath, timeoutMs: 1500 }));
       const detail = stage === "storage" ? "write failed" : "commit failed.";
       const hint = readOnly ? "" : " Check persisted data before retrying.";
+      const expected = stage === "duplicate" ? "transport" : stage;
       await assert.rejects(readOnly ? db.read(() => 1) : db.write(() => 1), {
-        stage, commitUnknown: !readOnly,
-        message: `${stage}: ${detail}${hint}`,
+        stage: expected, commitUnknown: !readOnly,
+        message: `${expected}: ${detail}${hint}`,
       });
       if (stage === "transport") assert.equal(proc.exitCode, 0);
       await assert.rejects(db.query("RETURN 1"), /closed/);
@@ -138,6 +141,27 @@ test("invalid batches never return a merged result", async t => {
     const { db, proc } = await peer(t, script);
     await assert.rejects(db.query("q", {}, { pageSize: 1 }), { stage: "transport", commitUnknown: false });
     assert.ok(proc.exitCode !== null || proc.signalCode !== null);
+    await assert.rejects(db.info(), /closed/);
+  }
+});
+
+test("nested response keys are unique per object after unescaping", async t => {
+  const doc = { "": "\\", 'key:[]"{\\': ['图:"', "\\\\", { k: 1 }, { k: 2 }] };
+  const good = { ...batch, columns: ["doc"], rows: [[doc]] };
+  const bad = { raw: String.raw`{"type":"batch","columns":["doc"],"rows":[[{"k":1,"\u006b":2}]]}` };
+  const { db } = await peer(t, [["query", good], ["next", done], ["query", bad], ["next", done]]);
+  assert.deepEqual((await db.query("q")).rows, [[doc]]);
+  await assert.rejects(db.query("q"), { stage: "transport", commitUnknown: false });
+  await assert.rejects(db.info(), /closed/);
+});
+
+test("non-finite numbers and byte order marks invalidate a response", async t => {
+  for (const number of ["NaN", "Infinity", "-Infinity", "1e999", "-1e999", "bom"]) {
+    const bom = number === "bom";
+    const raw = (bom ? "\ufeff" : "") + '{"type":"batch","columns":["x"],"rows":[[' +
+      (bom ? "1" : number) + "]]}";
+    const { db } = await peer(t, [["query", { raw }], ["next", done]]);
+    await assert.rejects(db.query("q"), { stage: "transport", commitUnknown: false });
     await assert.rejects(db.info(), /closed/);
   }
 });
@@ -241,7 +265,9 @@ test("disk frame limits exclude LF and count UTF-8 bytes", async t => {
 test("conflicting replies never invoke a profile callback", async t => {
   const success = { ...done, profile };
   const partial = { ...profile, complete: false };
+  const repeated = JSON.stringify(success).replace('"actualReads":', String.raw`"\u0061ctualReads":0,"actualReads":`);
   for (const [page, reply] of [
+    [batch, { raw: repeated }],
     [batch, { ...success, code: "budget", message: "limit" }],
     [batch, { ...success, changed: 0, encodedBytes: 0 }],
     [batch, { ...success, rows: [] }],
@@ -326,6 +352,9 @@ test("opening audit counts and durations must agree", async t => {
 
 test("lost or malformed write replies leave the commit uncertain", async t => {
   for (const reply of [null, { ...storage, commitUnknown: 0 }, { ...storage, commitUnknown: "false" },
+    { raw: '{"type":"error","type":"done","revision":1,"changed":1,"encodedBytes":32}' },
+    { raw: '{"type":"error","code":"storage","message":"failed",' +
+      String.raw`"commitUnknown":true,"commit\u0055nknown":false}` },
     { ...storage, changed: 0, commitUnknown: false },
     { ...done, revision: 1, changed: 1, encodedBytes: 32, code: "storage" },
     { type: "done", revision: 1 },

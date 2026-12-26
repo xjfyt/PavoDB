@@ -59,8 +59,16 @@ export function parameters(value: Params): unknown {
 }
 
 export function parseFrame(bytes: Buffer) {
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    (_: string, value: unknown, context?: { source?: string }) => {
+  // JSON.parse calls the reviver for each surviving member, each array
+  // element and once with a synthetic holder for the root (even for key "").
+  let members = -1;
+  // Preserve a leading BOM so the JSON parser rejects it, as the Python SDK does.
+  const frame = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    function (this: unknown, _: string, value: unknown, context?: { source?: string }) {
+      if (!Array.isArray(this)) members++;
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new Error("non-finite number in response");
+      }
       if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
         const token = context?.source;
         if (!token) throw new Error("missing JSON source");
@@ -68,6 +76,17 @@ export function parseFrame(bytes: Buffer) {
       }
       return value;
     });
+  // Syntax and UTF-8 are already valid. Each colon outside strings denotes
+  // one original member. Any difference means a repeated name was overwritten.
+  let quoted = false;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0x22) quoted = !quoted;
+    else if (quoted && b === 0x5c) i++;
+    else if (!quoted && b === 0x3a) members--;
+  }
+  if (members !== 0) throw new Error("duplicate JSON field in response");
+  return frame;
 }
 
 function decode(bytes: Buffer, id: number, inTransaction: boolean): Page {

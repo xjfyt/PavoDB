@@ -29,6 +29,9 @@ for line in sys.stdin.buffer:
         sys.exit(1)
     if reply is None:
         break
+    if "raw" in reply:
+        print(reply["raw"])
+        continue
     if "repeat" in reply:
         reply["rows"] *= reply.pop("repeat")
     stop = reply.pop("exitAfter", False)
@@ -54,6 +57,9 @@ for op in ("open", "begin", "commit"):
         print("commit", file=sys.stderr, flush=True)
         if sys.argv[2] == "timeout":
             time.sleep(8)
+        elif sys.argv[2] == "duplicate":
+            print('{"ok":false,"ok":true,"columns":[],"rows":[],"more":false,'
+                  '"inTransaction":false,"id":%d}' % request["id"])
         break
     print(json.dumps(dict(id=request["id"], ok=True, columns=[], rows=[], more=False,
                           inTransaction=op == "begin")))
@@ -64,7 +70,7 @@ class RunnerCommitErrors(unittest.TestCase):
     def test_lost_commit_reply_is_uncertain_only_for_a_writer(self):
         spawn = subprocess.Popen
         for read_only in (True, False):
-            for stage in ("transport", "timeout"):
+            for stage in ("transport", "timeout", "duplicate"):
                 def start(args, **kwargs):
                     kwargs["stderr"] = subprocess.PIPE
                     proc = spawn([sys.executable, "-I", "-S", "-u", "-c", COMMIT_PEER,
@@ -79,7 +85,7 @@ class RunnerCommitErrors(unittest.TestCase):
                             with db.transaction(read_only=read_only):
                                 if stage == "timeout":
                                     db._timeout = 0.15
-                        self.assertEqual(failure.exception.stage, stage)
+                        self.assertEqual(failure.exception.stage, "transport" if stage == "duplicate" else stage)
                         self.assertIs(failure.exception.commit_unknown, not read_only)
                         self.assertIs("Reopen" in str(failure.exception), not read_only)
                         self.assertIsNotNone(proc.returncode)
@@ -158,6 +164,29 @@ class DiskReadPages(DiskPeer):
                 proc = db._proc
                 with self.assertRaises(PavoError) as failure:
                     db.query("q", page_size=1)
+                self.assert_retired(db, proc, failure)
+
+    def test_nested_response_keys_are_unique_per_object_after_unescaping(self):
+        doc = {"": "\\", 'key:[]"{\\': ['图:"', "\\\\", {"k": 1}, {"k": 2}]}
+        good = dict(BATCH, columns=["doc"], rows=[[doc]])
+        bad = {"raw": r'{"type":"batch","columns":["doc"],"rows":[[{"k":1,"\u006b":2}]]}'}
+        script = [("query", good), ("next", DONE), ("query", bad), ("next", DONE)]
+        with self.peer(script) as db:
+            proc = db._proc
+            self.assertEqual(db.query("q").rows, [[doc]])
+            with self.assertRaises(PavoError) as failure:
+                db.query("q")
+            self.assert_retired(db, proc, failure)
+
+    def test_rejects_nonfinite_numbers_and_byte_order_marks(self):
+        for number in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999", "bom"):
+            bad = '{"type":"batch","columns":["x"],"rows":[[%s]]}'
+            raw = "\ufeff" + (bad % "1") if number == "bom" else bad % number
+            script = [("query", {"raw": raw}), ("next", DONE)]
+            with self.subTest(number=number), self.peer(script) as db:
+                proc = db._proc
+                with self.assertRaises(PavoError) as failure:
+                    db.query("q")
                 self.assert_retired(db, proc, failure)
 
     def test_cancel_needs_an_ack_even_if_the_peer_has_already_exited(self):
@@ -260,7 +289,9 @@ class DiskProfiles(DiskPeer):
     def test_conflicting_replies_never_invoke_a_profile_callback(self):
         success = dict(DONE, profile=PROFILE)
         partial = dict(PROFILE, complete=False)
+        repeated = json.dumps(success).replace('"actualReads":', r'"\u0061ctualReads":0,"actualReads":')
         for page, reply in [
+                (BATCH, {"raw": repeated}),
                 (BATCH, dict(success, code="budget", message="limit")),
                 (BATCH, dict(success, changed=0, encodedBytes=0)),
                 (BATCH, dict(success, rows=[])),
@@ -371,6 +402,9 @@ class DiskWriteErrors(DiskPeer):
 
     def test_missing_or_invalid_receipt_is_uncertain(self):
         for reply in (None, dict(STORAGE, commitUnknown=0), dict(STORAGE, commitUnknown="false"),
+                      {"raw": '{"type":"error","type":"done","revision":1,"changed":1,"encodedBytes":32}'},
+                      {"raw": '{"type":"error","code":"storage","message":"failed",'
+                              r'"commitUnknown":true,"commit\u0055nknown":false}'},
                       dict(STORAGE, changed=0, commitUnknown=False),
                       dict(DONE, revision=1, changed=1, encodedBytes=32, code="storage"),
                       {"type": "done", "revision": 1},
