@@ -16,8 +16,8 @@ pub use model::*;
 pub use pavodb::{Budget, Error, Result};
 pub use rdf::{ExportReport, Format, RdfExport};
 pub use retrieval::{
-    Community, Coverage, KnowledgeIndex, RefreshIndex, RefreshPhase, RefreshStatus, Search,
-    SearchHit, SearchScope,
+    Community, Coverage, KnowledgeIndex, RefreshIndex, RefreshPhase, RefreshStatus, RefreshTiming,
+    Search, SearchHit, SearchScope,
 };
 pub use skos::{Concept, LabelConflict, Vocabulary};
 pub use validation::{

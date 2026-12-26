@@ -9,7 +9,7 @@ mod communities;
 mod refresh;
 mod saved;
 pub use communities::Community;
-pub use refresh::{RefreshIndex, RefreshPhase, RefreshStatus, SearchScope};
+pub use refresh::{RefreshIndex, RefreshPhase, RefreshStatus, RefreshTiming, SearchScope};
 const FORMAT: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

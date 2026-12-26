@@ -1,5 +1,7 @@
 //! Owner-driven, fail-closed refresh of one isolated cache slot.
 use super::*;
+use pavodb::IndexBuildTiming;
+use std::time::{Duration, Instant};
 
 /// The embedding application supplies the authenticated principal, the two
 /// times and the model revision used for this stream. Equal dimensions do
@@ -38,6 +40,20 @@ pub struct RefreshStatus {
     pub replica_lag: Option<u64>,
     pub projected_documents: Option<usize>,
     pub coverage: Option<Coverage>,
+}
+
+/// Wall clock for one successful call. The phase is the work just performed,
+/// not the next phase in [RefreshStatus]. Nested times are part of `elapsed`;
+/// e.g. `search.hnsw` must not be added to `elapsed` a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshTiming {
+    pub phase: RefreshPhase,
+    pub elapsed: Duration,
+    /// Present only while building the text and vector index.
+    pub search: Option<IndexBuildTiming>,
+    /// Both present only for the final partition and atomic publication step.
+    pub communities: Option<Duration>,
+    pub publish: Option<Duration>,
 }
 
 struct Building {
@@ -146,10 +162,46 @@ impl RefreshIndex {
         limit: usize,
         b: &Budget,
     ) -> Result<RefreshStatus> {
+        self.advance_one(source, replica, limit, b, None)
+    }
+
+    /// Measure the same work as [Self::advance], including cursor and scope
+    /// checks. No second execution or partial timing is returned on failure.
+    pub fn advance_with_timing(
+        &mut self,
+        source: &Knowledge,
+        replica: Option<&mut Knowledge>,
+        limit: usize,
+        b: &Budget,
+    ) -> Result<(RefreshStatus, RefreshTiming)> {
+        let start = Instant::now();
+        let mut timing = RefreshTiming {
+            phase: RefreshPhase::Unknown,
+            elapsed: Duration::ZERO,
+            search: None,
+            communities: None,
+            publish: None,
+        };
+        let status = self.advance_one(source, replica, limit, b, Some(&mut timing))?;
+        timing.elapsed = start.elapsed();
+        Ok((status, timing))
+    }
+
+    fn advance_one(
+        &mut self,
+        source: &Knowledge,
+        replica: Option<&mut Knowledge>,
+        limit: usize,
+        b: &Budget,
+        mut timing: Option<&mut RefreshTiming>,
+    ) -> Result<RefreshStatus> {
         let current = self.status(Some(source), replica.as_deref())?;
         b.check()?;
         if !(1..=4096).contains(&limit) {
             return Err(invalid("change page must be 1..4096"));
+        }
+        if let Some(t) = timing.as_mut() {
+            t.phase = current.phase;
         }
         if current.ready {
             return Ok(current);
@@ -158,16 +210,21 @@ impl RefreshIndex {
             if current.phase == RefreshPhase::Replay {
                 replica.catch_up(source, limit, b)?;
             } else {
-                self.build_one(replica, b)?;
+                self.build_one(replica, b, timing)?;
             }
             self.status(Some(source), Some(replica))
         } else {
-            self.build_one(source, b)?;
+            self.build_one(source, b, timing)?;
             self.status(Some(source), None)
         }
     }
 
-    fn build_one(&mut self, owner: &Knowledge, b: &Budget) -> Result<()> {
+    fn build_one(
+        &mut self,
+        owner: &Knowledge,
+        b: &Budget,
+        timing: Option<&mut RefreshTiming>,
+    ) -> Result<()> {
         let SearchScope { view, rules, .. } = &self.scope;
         let Some(part) = &mut self.building else {
             self.building = Some(Building {
@@ -179,10 +236,22 @@ impl RefreshIndex {
         };
         if part.search.is_none() {
             let session = part.projection.db.session();
-            part.search =
-                Some(session.build_search_index("Visible", &["text"], Some("embedding"), b)?);
+            part.search = Some(if let Some(t) = timing {
+                let (index, detail) = session.build_search_index_with_timing(
+                    "Visible",
+                    &["text"],
+                    Some("embedding"),
+                    b,
+                )?;
+                t.search = Some(detail);
+                index
+            } else {
+                session.build_search_index("Visible", &["text"], Some("embedding"), b)?
+            });
         } else if let Some(inference) = &part.inference {
+            let start = timing.as_ref().map(|_| Instant::now());
             let communities = communities::partition(inference, b)?;
+            let partitioned = start.map(|_| Instant::now());
             let coverage = Coverage::complete(owner, view, rules, &part.projection);
             b.check()?;
             let complete = self.building.take().expect("all stages complete");
@@ -193,6 +262,10 @@ impl RefreshIndex {
                 inference: complete.inference.expect("inference complete"),
                 search: complete.search.expect("search complete"),
             });
+            if let (Some(t), Some(start), Some(partitioned)) = (timing, start, partitioned) {
+                t.communities = Some(partitioned.duration_since(start));
+                t.publish = Some(partitioned.elapsed());
+            }
         } else {
             part.inference = Some(owner.infer(view, rules, b)?);
         }
@@ -217,6 +290,19 @@ impl RefreshIndex {
     ) -> Result<Vec<SearchHit>> {
         self.current(source, scope)?
             .search(source, &scope.view, &scope.rules, request, b)
+    }
+
+    /// Exact scan of the published, visible-only projection. Reject stale
+    /// scopes, in-flight refreshes and indexed-only options such as `ef`.
+    pub fn search_exact(
+        &mut self,
+        source: &Knowledge,
+        scope: &SearchScope,
+        request: &Search,
+        b: &Budget,
+    ) -> Result<Vec<SearchHit>> {
+        self.current(source, scope)?
+            .search_exact(source, &scope.view, &scope.rules, request, b)
     }
 
     pub fn inference<'a>(

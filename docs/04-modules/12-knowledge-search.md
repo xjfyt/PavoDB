@@ -67,6 +67,10 @@ let hits = cache.search(&source, &scope, &request, &Budget::default())?;
 
 运行 `cargo test --locked -p pavodb-knowledge --test refresh_index` 复查[状态和拒绝路径](../../crates/pavodb-knowledge/tests/refresh_index.rs)。
 
+在同一已发布缓存上用 `cache.search_exact(&source, &scope, &request, &budget)` 复用可见投影做精确扫描。它和 `cache.search` 一样先核对权威游标及完整作用域。未发布、撤权、退回旧游标或模型不同均拒绝。请求不得指定 `ef`。若要绕过尚未追平的缓存，可用 `source.search_exact` 在当前授权下独立重建投影。
+
+`advance_with_timing` 与 `advance` 入参相同。成功后返回下一步的 `RefreshStatus` 和本次已执行的 `RefreshTiming`。后者的 `phase` 是刚完成的工作，`elapsed` 包括游标和状态核对。仅 `Search` 带有[索引内部计时](07-indexed-search.md)，仅 `Communities` 带有社区计算和发布的计时。检查失败时沿用原有重试规则，不返回部分计时，也不提前发布。
+
 ## 六、供应商访问调整与恢复测量
 
 [工作进程](../../crates/pavodb-knowledge/examples/refresh_index.rs)默认给 128 家合成供应商各建一份证明、全文和 16 维向量，也可指定 1,280 家，每 8 份中有 1 份对访客隐藏。固定获知时间和有效时间为首批录入时刻。对同一证明交替撤权和授权 25 次，最后一次撤权。每轮核对旧请求被拒、文本、推理和社区的可见性，并把 8 次近邻查询与同一身份的当前账本精确扫描对照。要求结果去重、匹配来源与修订、交集余弦分数一致且没有越权来源。Recall@10 分母为 2,000。生成器从种子 42 开始，先生成文档向量，再继续生成每轮 8 个查询向量，搜索宽度 `ef=64`。同档复跑使用相同查询序列，两个档位的查询向量不同。
