@@ -20,9 +20,15 @@ pub use retrieval::{
     Search, SearchHit, SearchScope,
 };
 pub use skos::{Concept, LabelConflict, Vocabulary};
-pub use validation::{
-    CheckScope, PropertyPath, Shapes, ValidatedGraph, ValidationReport, Violation,
-};
+pub use validation::{CheckScope, PropertyPath, ShapePath, Shapes, ValidatedGraph};
+/// A violation in the original single-predicate or inverse-predicate API.
+pub type Violation = validation::Violation<PropertyPath>;
+/// The original validation report, including for empty struct literals.
+pub type ValidationReport = validation::ValidationReport<PropertyPath>;
+/// One result from [Shapes::validate_with_paths].
+pub type PathViolation = validation::Violation<ShapePath>;
+/// Offline report preserving nested property path expressions.
+pub type PathValidationReport = validation::ValidationReport<ShapePath>;
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::new("knowledge", reason)

@@ -8,11 +8,14 @@ mod compile;
 mod graph;
 mod incremental;
 mod pairs;
+mod paths;
 mod qualified;
 pub use incremental::{CheckScope, ValidatedGraph};
 mod types;
 use graph::Graph;
 use pairs::Pair;
+use paths::ReportPath;
+pub use paths::ShapePath;
 use qualified::Qualified;
 const SH: &str = "<http://www.w3.org/ns/shacl#";
 fn short(v: &str) -> Option<&str> {
@@ -29,18 +32,18 @@ pub struct PropertyPath {
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
-pub struct Violation {
+pub struct Violation<P = PropertyPath> {
     pub focus_node: String,
-    pub result_path: Option<PropertyPath>,
+    pub result_path: Option<P>,
     pub source_constraint_component: String,
     pub value: Option<String>,
     pub result_severity: String,
     pub source_shape: String,
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct ValidationReport {
+pub struct ValidationReport<P = PropertyPath> {
     pub conforms: bool,
-    pub results: Vec<Violation>,
+    pub results: Vec<Violation<P>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -77,7 +80,7 @@ struct Shape {
     targets: Targets,
     links: Vec<String>,
     disabled: bool,
-    property: Option<PropertyPath>,
+    property: Option<ShapePath>,
     qualified: Option<Qualified>,
     severity: String,
     constraints: Vec<Constraint>,
@@ -134,12 +137,12 @@ impl Constraint {
 }
 
 impl Shape {
-    fn inspect(
+    fn inspect<P: ReportPath>(
         &self,
         shapes: &Shapes,
         focus: &str,
         data: &Graph<'_>,
-        results: &mut Vec<Violation>,
+        results: &mut Vec<Violation<P>>,
         b: &Budget,
     ) -> Result<()> {
         b.tick(1)?;
@@ -147,16 +150,11 @@ impl Shape {
             return Ok(());
         }
         b.charge(96)?;
-        let mut values = BTreeSet::new();
-        if let Some(p) = &self.property {
-            for item in data.values(focus, &p.predicate, p.inverse) {
-                b.tick(1)?;
-                b.charge(64)?;
-                values.insert(item);
-            }
+        let values = if let Some(p) = &self.property {
+            p.values(focus, data, b)?
         } else {
-            values.insert(focus);
-        }
+            BTreeSet::from([focus])
+        };
         // Both bounds use the same set of distinct qualifying value nodes.
         let qualified = match &self.qualified {
             Some(q) => q.count(shapes, &values, data, b)?,
@@ -165,26 +163,29 @@ impl Shape {
         for c in &self.constraints {
             b.tick(1)?;
             let mut emit = |value: Option<&str>, unexpected: Option<&str>| -> Result<()> {
-                let path = unexpected.map(|p| (p, false)).or_else(|| {
-                    self.property
-                        .as_ref()
-                        .map(|p| (p.predicate.as_str(), p.inverse))
-                });
                 b.charge(
                     400 + self.id.len()
                         + self.severity.len()
                         + c.component.len()
-                        + path.map_or(0, |(p, _)| p.len())
+                        + unexpected.map_or(0, str::len)
                         + focus.len()
                         + value.map_or(0, str::len),
                 )?;
+                let result_path = if let Some(predicate) = unexpected {
+                    Some(P::from(PropertyPath {
+                        predicate: predicate.into(),
+                        inverse: false,
+                    }))
+                } else if let Some(path) = &self.property {
+                    path.charge_copy(b)?;
+                    Some(P::project(path)?)
+                } else {
+                    None
+                };
                 results.push(Violation {
                     focus_node: focus.into(),
                     source_shape: self.id.clone(),
-                    result_path: path.map(|(predicate, inverse)| PropertyPath {
-                        predicate: predicate.into(),
-                        inverse,
-                    }),
+                    result_path,
                     source_constraint_component: c.component.clone(),
                     value: value.map(String::from),
                     result_severity: self.severity.clone(),
@@ -216,9 +217,7 @@ impl Shape {
                         // Check all branches: a failure (including a budget
                         // error) must never count as an ordinary violation.
                         for id in children {
-                            let mut inner = Vec::new();
-                            shapes.items[id].inspect(shapes, value, data, &mut inner, b)?;
-                            if inner.is_empty() {
+                            if shapes.items[id].conforms(shapes, value, data, b)? {
                                 passing += 1;
                             }
                         }
@@ -304,8 +303,27 @@ impl Shape {
         }
         Ok(())
     }
+
+    fn conforms(&self, shapes: &Shapes, focus: &str, data: &Graph<'_>, b: &Budget) -> Result<bool> {
+        let mut inner = Vec::<Violation<ShapePath>>::new();
+        self.inspect(shapes, focus, data, &mut inner, b)?;
+        Ok(inner.is_empty())
+    }
 }
 impl Shapes {
+    /// Validate once offline with compound path expressions. Only this
+    /// entry point allows them. It cannot produce a journal policy or an
+    /// incremental snapshot that might miss a change several hops away.
+    pub fn validate_with_paths<'s, 'd>(
+        shapes: impl IntoIterator<Item = &'s Fact>,
+        data: impl IntoIterator<Item = &'d Fact>,
+        budget: &Budget,
+    ) -> Result<ValidationReport<ShapePath>> {
+        let program = Self::compile_profile(shapes, true, budget)?;
+        let g = Graph::new(data, budget)?;
+        program.evaluate(&g, None, budget)
+    }
+
     pub fn validate<'a>(
         &self,
         facts: impl IntoIterator<Item = &'a Fact>,
@@ -314,12 +332,12 @@ impl Shapes {
         let g = Graph::new(facts, budget)?;
         self.evaluate(&g, None, budget)
     }
-    fn evaluate(
+    fn evaluate<P: ReportPath>(
         &self,
         g: &Graph<'_>,
         only: Option<&BTreeSet<&str>>,
         budget: &Budget,
-    ) -> Result<ValidationReport> {
+    ) -> Result<ValidationReport<P>> {
         let mut results = vec![];
         for shape in self.items.values().filter(|s| !s.disabled) {
             for focus in g.targets(&shape.targets, budget)? {

@@ -20,6 +20,8 @@ enum Request {
         data: String,
         shape_base: Option<String>,
         data_base: Option<String>,
+        #[serde(default)]
+        complex_paths: bool,
     },
     Parse {
         format: Format,
@@ -122,12 +124,18 @@ fn execute(req: Request, b: &Budget) -> Result<Value> {
             data,
             shape_base,
             data_base,
+            complex_paths,
         } => {
             let s =
                 Document::parse_rdf(Format::Turtle, shapes.as_bytes(), shape_base.as_deref(), b)?;
             let d = Document::parse_rdf(Format::Turtle, data.as_bytes(), data_base.as_deref(), b)?;
-            let checks = Shapes::compile(s.assertions.iter().map(|a| &a.fact), b)?;
-            json!(checks.validate(d.assertions.iter().map(|a| &a.fact), b)?)
+            let shapes = s.assertions.iter().map(|a| &a.fact);
+            let data = d.assertions.iter().map(|a| &a.fact);
+            if complex_paths {
+                json!(Shapes::validate_with_paths(shapes, data, b)?)
+            } else {
+                json!(Shapes::compile(shapes, b)?.validate(data, b)?)
+            }
         }
         Request::Parse { format, text, base } => {
             let doc = Document::parse_rdf(format, text.as_bytes(), base.as_deref(), b)?;

@@ -28,9 +28,29 @@
 - 开启 `sh:qualifiedValueShapesDisjoint` 后，从所有通过 `sh:property` 引用当前属性形状的父形状收集其各属性的限定形状，去掉当前限定形状并去重。还符合其中任一兄弟形状的值不计入。兄弟属性可以使用不同路径，也无须开启互斥。所有检查都须执行成功，不能用已确定的计数掩盖兄弟形状的错误。参见[限定计数的离线与提交检查](../../crates/pavodb-knowledge/tests/validation_qualified.rs)。
 - [`sh:node`](https://www.w3.org/TR/shacl/#NodeConstraintComponent) 只引用节点形状。引用检查以当前值为焦点，忽略子形状的目标选择器。`sh:node` 与逻辑约束均只报告外层组件、路径、值和严重度。相比之下，`sh:property` 可逐层进入属性值，保留子形状自己的结果。多条路径到达同一子形状和同一值时，每条路径各报告一次。子形状如有独立目标，还会另作直接验证。
 - 形状引用必须指向图中有明确声明、目标或约束的形状。停用形状在引用检查中视作通过。编译拒绝缺失引用、错误的节点或属性形状类型、循环引用和超过 16 个形状的嵌套链，根形状计入上限。运行 `cargo test --locked -p pavodb-knowledge --test validation_nested` 复查组合语义、报告重数与失败路径。
-- 不接受跨图空白节点目标、命名图直接混检、复合路径、任意 SPARQL 约束、脚本或未支持的 SHACL 谓词。标注消息不参与判定。该子集不覆盖完整 SHACL Core。运行 `cargo test --locked -p pavodb-knowledge --test validation` 复验。
+- 不接受跨图空白节点目标、命名图直接混检、任意 SPARQL 约束、脚本或未支持的 SHACL 谓词。标注消息不参与判定。该子集不覆盖完整 SHACL Core。运行 `cargo test --locked -p pavodb-knowledge --test validation` 复验。
 
-形状图中孤立的路径表达式空白节点不会自行成为形状。合一文档中数据节点上的 `sh:nodeShape` 标注也不会引入新形状或新目标。形状经 `sh:path` 引用路径时才检查该路径的结构，仍只支持直接谓词和单谓词逆向路径。路径构造或标注和显式形状类型、目标或约束混用时也会校验，不能借此隐藏错误。运行 `cargo test --locked -p pavodb-knowledge --lib validation::compile` 复查未使用的畸形路径及已引用路径的拒绝行为。
+形状图中孤立的路径表达式空白节点不会自行成为形状。合一文档中数据节点上的 `sh:nodeShape` 标注也不会引入新形状或新目标。形状经 `sh:path` 引用路径时才检查该路径的结构。路径构造或标注和显式形状类型、目标或约束混用时也会校验，不能借此隐藏错误。运行 `cargo test --locked -p pavodb-knowledge --lib validation::compile` 复查未使用的畸形路径及已引用路径的拒绝行为。
+
+### 1、离线复合路径
+
+默认的 `Shapes::compile`、增量快照和账本策略只接受直接谓词和单谓词逆向路径。需要检查[复合属性路径](https://www.w3.org/TR/shacl/#property-paths)时，使用 `Shapes::validate_with_paths` 一次性传入形状、数据和预算，或在离线 `validate` 请求中指定 `"complexPaths":true`。例如下例要求从部门沿任意多层上级关系找到至少一名负责人。
+
+```json
+{"op":"validate","complexPaths":true,"shapes":"@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> sh:targetNode <urn:dept> ; sh:path ( [ sh:zeroOrMorePath <urn:parent> ] <urn:owner> ) ; sh:minCount 1 .","data":"<urn:dept> <urn:parent> <urn:office> ."}
+```
+
+该样本没有负责人，返回一条最小数量违规。Rust 报告类型为 `PathValidationReport`，结果项为 `PathViolation`。原有 `ValidationReport` 和 `Violation` 继续使用简单路径。复合表达式按树返回，不记录同一空白节点在多处复用的身份。对应的 `resultPath` 如下。
+
+```json
+{"sequence":[{"zeroOrMorePath":{"predicate":"<urn:parent>","inverse":false}},{"predicate":"<urn:owner>","inverse":false}]}
+```
+
+- `sequence` 沿列表顺序逐段取值，`alternativePath` 取各分支的并集。两种列表均须至少两项。单谓词保留原有 `predicate` 和 `inverse` 字段，复合逆向路径使用 `inversePath`，逆向序列同时反转顺序和方向。
+- `zeroOrOnePath`、`zeroOrMorePath` 和 `oneOrMorePath` 分别表示零或一步、任意步和至少一步。零步包含起点。数据图允许环，重复到达同一值只计一次。报告保留路径嵌套、次序和重复步骤。封闭形状的允许列表只采用直接谓词。
+- 路径表达式最多 16 层，包括根和末端谓词。拒绝列表环、表达式循环引用、缺失参数或多义的操作符节点。Turtle 的 `()` 与 IRI `rdf:nil` 在图中相同，直接用作路径时按谓词处理。解析、遍历、去重及报告复制都消耗同一预算。任何错误中止整次校验，不返回部分结果。
+
+运行 `cargo test --locked -p pavodb-knowledge --test validation_paths --test validation_qualified` 复查[路径与命令行](../../crates/pavodb-knowledge/tests/validation_paths.rs)和限定计数。
 
 ## 三、增量复核
 

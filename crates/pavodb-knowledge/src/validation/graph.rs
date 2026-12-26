@@ -66,7 +66,14 @@ impl<'a> Graph<'a> {
     }
     // Shape references are local to the shapes graph, and list occurrences
     // (including duplicate references in sh:xone) must be preserved.
-    pub(super) fn ordered_list(&self, mut id: &'a str, b: &Budget) -> Result<Vec<String>> {
+    pub(super) fn ordered_list(&self, id: &'a str, b: &Budget) -> Result<Vec<String>> {
+        Ok(self
+            .ordered_terms(id, b)?
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+    pub(super) fn ordered_terms(&self, mut id: &'a str, b: &Budget) -> Result<Vec<&'a str>> {
         const FIRST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>";
         const REST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
         let mut seen = BTreeSet::new();
@@ -78,7 +85,7 @@ impl<'a> Graph<'a> {
             }
             let value = self.one(id, FIRST)?;
             b.charge(192 + value.len())?;
-            values.push(value.into());
+            values.push(value);
             id = self.one(id, REST)?;
         }
         b.tick(1)?;

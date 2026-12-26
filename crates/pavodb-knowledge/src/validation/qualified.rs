@@ -59,9 +59,8 @@ impl Qualified {
             // The required shape must pass, all siblings must fail. Never
             // short-circuit: even an excluded value can expose a failure.
             for (i, id) in self.references().enumerate() {
-                let mut inner = Vec::new();
-                shapes.items[id].inspect(shapes, value, data, &mut inner, b)?;
-                qualifies &= inner.is_empty() == (i == 0);
+                let passes = shapes.items[id].conforms(shapes, value, data, b)?;
+                qualifies &= passes == (i == 0);
             }
             count += usize::from(qualifies);
         }

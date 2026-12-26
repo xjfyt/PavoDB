@@ -20,11 +20,11 @@
 
 ## 二、请求字段
 
-所有操作使用 `op`，下表除 `parse` 外需要 `path`。请求模型见[命令入口](src/bin/pavo-knowledge.rs)和[数据类型](src/model.rs)。未识别字段会被拒绝。超出[原始 JSON 整数范围](../../docs/10-developer-api/00-overview.md)的请求返回 `request`，不会打开或修改账本。
+所有操作使用 `op`，下表除 `parse` 和 `validate` 外需要 `path`。请求模型见[命令入口](src/bin/pavo-knowledge.rs)和[数据类型](src/model.rs)。未识别字段会被拒绝。超出[原始 JSON 整数范围](../../docs/10-developer-api/00-overview.md)的请求返回 `request`，不会打开或修改账本。
 
 | 操作 | 其他输入和结果 |
 |---|---|
-| `validate` | 独立 Turtle 字符串 `shapes` 和 `data`，可选 `shapeBase`、`dataBase`。查看[形状校验](../../docs/04-modules/11-validation.md)的 `conforms` 与逐项报告 |
+| `validate` | 独立 Turtle 字符串 `shapes` 和 `data`，可选 `shapeBase`、`dataBase`。布尔值 `complexPaths` 默认为 `false`，仅在此操作可启用复合路径。查看[形状校验](../../docs/04-modules/11-validation.md)的 `conforms` 与逐项报告 |
 | `parse` | `format`、`text`、可选 `base`。离线校验并返回 N-Quads 和唯一陈述数 |
 | `create`、`head` | 新建指定 `stream`，或只读核对 `start` 与 `head` 游标 |
 | `import` | 如上。整份修订导入，不传授权时沿用已有策略，新源默认私有 |

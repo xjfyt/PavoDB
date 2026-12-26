@@ -40,29 +40,7 @@ fn starts_shape(id: &str, predicate: &str) -> bool {
         ))
 }
 
-fn path(g: &Graph<'_>, v: &str) -> Result<PropertyPath> {
-    if v.starts_with('<') {
-        return Ok(PropertyPath {
-            predicate: v.into(),
-            inverse: false,
-        });
-    }
-    let inverse = sh("inversePath");
-    if !v.starts_with("_:")
-        || g.out
-            .get(v)
-            .is_none_or(|map| map.len() != 1 || !map.contains_key(inverse.as_str()))
-    {
-        return Err(invalid("unsupported SHACL property path"));
-    }
-    let predicate = iri(g.one(v, &inverse)?)?;
-    Ok(PropertyPath {
-        predicate,
-        inverse: true,
-    })
-}
-
-fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
+fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<Shape> {
     let mut targets = Targets::default();
     let mut constraints = vec![];
     let mut links = vec![];
@@ -135,7 +113,7 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                     continue;
                 }
                 "path" => {
-                    property = Some(path(g, v)?);
+                    property = Some(ShapePath::compile(g, v, extended, b)?);
                     continue;
                 }
                 "property" => {
@@ -293,7 +271,7 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
         for link in &links {
             b.tick(1)?;
             let predicate = g.one(link, &path)?;
-            // Inverse paths are blank nodes, not permitted forward predicates.
+            // Only a directly named IRI permits a forward predicate.
             if predicate.starts_with('<') {
                 b.charge(80 + predicate.len())?;
                 allowed.insert(predicate.into());
@@ -375,6 +353,14 @@ fn check_depth<'a>(
 
 impl Shapes {
     pub fn compile<'a>(facts: impl IntoIterator<Item = &'a Fact>, budget: &Budget) -> Result<Self> {
+        Self::compile_profile(facts, false, budget)
+    }
+
+    pub(super) fn compile_profile<'a>(
+        facts: impl IntoIterator<Item = &'a Fact>,
+        extended: bool,
+        budget: &Budget,
+    ) -> Result<Self> {
         budget.check()?;
         let g = Graph::new(facts, budget)?;
         let mut compiled = BTreeMap::new();
@@ -384,7 +370,7 @@ impl Shapes {
                 || g.values(id, TYPE, false)
                     .any(|ty| matches!(short(ty), Some("NodeShape" | "PropertyShape")))
             {
-                compiled.insert(id.into(), compile_shape(&g, id, budget)?);
+                compiled.insert(id.into(), compile_shape(&g, id, extended, budget)?);
             }
         }
         if compiled.is_empty() {
