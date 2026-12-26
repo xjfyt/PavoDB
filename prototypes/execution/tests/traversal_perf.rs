@@ -375,3 +375,129 @@ fn optional_join_retains_each_outer_pair_once_on_miss_and_all_parallel_matches()
         json!([[101, null, null], [102, null, null], [103, null, null]])
     );
 }
+
+#[test]
+fn fixed_walk_stops_after_the_requested_successful_matches() {
+    let mut g = graph(5);
+    connect(&mut g, 101, 102, 0);
+    connect(&mut g, 101, 103, 1);
+    connect(&mut g, 101, 104, 1);
+    connect(&mut g, 101, 104, 1);
+    let q = "MATCH (:V {id:$root})<-[:E]-(:V)-[:E {w:$w}]->(v:V)
+             RETURN v.id, v.payload SKIP $skip LIMIT $take";
+    let page = |g: &Graph| {
+        let params = props(json!({"root":102, "w":1, "skip":1, "take":2}));
+        let (budget, meter) = Budget::new(64, 8192).metered();
+        assert_eq!(
+            json!(query(g, q, params, budget).unwrap()),
+            json!([[104, null], [104, null]])
+        );
+        meter.used()
+    };
+    let before = page(&g);
+    for _ in 0..512 {
+        connect(&mut g, 101, 105, 1);
+    }
+    assert_eq!(before, page(&g));
+    for (q, expected) in [
+        (
+            "MATCH (:V {id:101})-[:E]->(v) RETURN v.id LIMIT 0",
+            json!([]),
+        ),
+        (
+            "MATCH (:V {id:101})-[:E]->(v) RETURN v.id SKIP 512 LIMIT 0",
+            json!([]),
+        ),
+        (
+            "MATCH (:V {id:101})-[:E]->(v) RETURN v.id LIMIT 1",
+            json!([[102]]),
+        ),
+    ] {
+        assert_eq!(
+            json!(query(&g, q, Params::new(), Budget::new(32, 4096)).unwrap()),
+            expected
+        );
+    }
+
+    // Failed predicates count against work, without satisfying the page.
+    connect(&mut g, 101, 103, 2);
+    let q = "MATCH (:V {id:101})-[:E {w:2}]->(v) RETURN v.id LIMIT 1";
+    assert_eq!(rows(&g, q), vec![vec![json!(103)]]);
+    assert_eq!(
+        query(&g, q, Params::new(), Budget::new(128, 8192))
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    assert_eq!(
+        query(&g, q, Params::new(), cancelled).unwrap_err().stage,
+        "cancelled"
+    );
+}
+
+#[test]
+fn fixed_walk_pages_keep_loop_orientations_and_cross_branch_order() {
+    let g = cycles();
+    for pattern in [
+        "(:V {id:101})-[:E]-(v:V)",
+        "(:V {id:101})-[:E]->(:V)-[:E]->(v:V)",
+        "(:V {id:102})<-[:E]-(:V)-[:E]-(:V)-[:E]->(v:V)",
+    ] {
+        let all = rows(&g, &format!("MATCH {pattern} RETURN v.id"));
+        assert!(all.len() > 3);
+        for skip in 0..=all.len() + 1 {
+            let q = format!("MATCH {pattern} RETURN v.id SKIP {skip} LIMIT 2");
+            let expected: Vec<_> = all.iter().skip(skip).take(2).cloned().collect();
+            assert_eq!(rows(&g, &q), expected, "{q}");
+        }
+    }
+}
+
+#[test]
+fn fixed_walk_pages_preserve_errors_after_the_first_match() {
+    let g = cycles();
+    // Only the last path reaches 103, via the edge with w = 4.
+    for q in [
+        "MATCH (:V {id:101})<-[:E]-(:V)-[:E]->(v:V) RETURN 1/(v.id-103) LIMIT 1",
+        "MATCH (:V {id:101})<-[:E]-(:V)-[:E]->(v:V)
+         WHERE 2/(103-v.id) > 0 RETURN v.id LIMIT 1",
+        "MATCH (:V {id:101})<-[:E]-(:V)-[:E]->(v:V)
+         RETURN v.id ORDER BY 1/(v.id-103) LIMIT 1",
+        "MATCH (:V {id:101})<-[:E]-(:V)-[r:E]->(v:V {id:101 + 0 % (4-r.w)})
+         RETURN v.id LIMIT 1",
+        "MATCH (:V {id:101})<-[:E]-(:V)-[:E]->(v:V) RETURN 1/(v.id-103) LIMIT 0",
+    ] {
+        assert_eq!(
+            query(&g, q, Params::new(), Budget::default())
+                .unwrap_err()
+                .stage,
+            "execute",
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn fixed_walk_pages_apply_bounds_after_binding_and_projection() {
+    let g = cycles();
+    // The unfiltered endpoints are 101, 102, 102, 101, 103 in traversal order.
+    let pattern = "MATCH (:V {id:101})<-[:E]-(:V)-[:E]->(v:V)";
+    for (suffix, expected) in [
+        ("WHERE v.id = 103 RETURN v.id LIMIT 1", json!([[103]])),
+        ("RETURN v.id ORDER BY v.id DESC LIMIT 1", json!([[103]])),
+        ("RETURN DISTINCT v.id SKIP 2 LIMIT 1", json!([[103]])),
+        ("RETURN count(*) LIMIT 1", json!([[5]])),
+        ("RETURN v.id SKIP 1+2 LIMIT 2", json!([[101], [103]])),
+    ] {
+        let q = format!("{pattern} {suffix}");
+        assert_eq!(json!(rows(&g, &q)), expected, "{q}");
+    }
+
+    // The middle node is 102. Neither of its outgoing edges is a loop.
+    let q = "MATCH (:V {id:103})<-[:E]-(v:V)-[:E]->(v:V) RETURN v.id LIMIT 1";
+    assert!(rows(&g, q).is_empty());
+    let q = "OPTIONAL MATCH (:V {id:103})<-[:E]-(v:V)-[:E]->(v:V) RETURN v.id LIMIT 1";
+    assert_eq!(rows(&g, q), vec![vec![Value::Null]]);
+}

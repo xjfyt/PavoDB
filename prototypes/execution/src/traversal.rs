@@ -4,6 +4,54 @@ mod endpoint;
 mod fixed;
 mod paths;
 
+// One indexed root, a single fixed-width chain and a direct read from its
+// bound endpoint. No later match can change a returned row or raise a
+// projection error. The walker still checks the step count and hop predicates
+// before using this hint. The ordinary projection applies SKIP and LIMIT.
+pub(super) fn match_prefix(clauses: &[Clause], graph: &Graph, params: &Params) -> Option<usize> {
+    let [
+        Clause::Match {
+            patterns,
+            optional: false,
+            filter: None,
+        },
+        Clause::Return(proj),
+    ] = clauses
+    else {
+        return None;
+    };
+    let (skip, take) = expr::order::unordered_page(proj, params)?;
+    let [pattern] = patterns.as_slice() else {
+        return None;
+    };
+    let start = &pattern.start;
+    let pk = graph
+        .tables
+        .get(start.label.as_ref()?)?
+        .primary_key
+        .as_ref()?;
+    let end = pattern.hops.last()?.1.var.as_ref()?;
+    if pattern.var.is_some()
+        || pattern.hops.iter().any(|(rel, _)| rel.range.is_some())
+        || !start.props.iter().any(|(key, _)| key == pk)
+        || start
+            .props
+            .iter()
+            .any(|(_, expr)| fixed::static_value(expr, params).is_none())
+        || !proj
+            .items
+            .iter()
+            .all(|(e, _)| matches!(e, Expr::Property(v, _) if v == end))
+    {
+        return None;
+    }
+    if take == 0 {
+        Some(0)
+    } else {
+        skip.checked_add(take)
+    }
+}
+
 impl Context<'_> {
     pub(super) fn select(
         &self,
@@ -12,6 +60,7 @@ impl Context<'_> {
         optional: bool,
         patterns: &[Pattern],
         filter: Option<&Expr>,
+        prefix: Option<usize>,
     ) -> Result<Vec<Row>> {
         let first_seek = pushdown_from(patterns, filter, self.params);
         let mut output = Vec::new();
@@ -26,6 +75,7 @@ impl Context<'_> {
                     &row,
                     pattern,
                     filter.filter(|_| first_seek == 0),
+                    prefix,
                     &mut group,
                 )?;
             } else {
@@ -42,6 +92,7 @@ impl Context<'_> {
                         &partial,
                         pattern,
                         filter.filter(|_| offset >= first_seek),
+                        None,
                         &mut joined,
                     )?;
                 }
@@ -88,12 +139,13 @@ impl Context<'_> {
         row: &Row,
         pattern: &Pattern,
         filter: Option<&Expr>,
+        prefix: Option<usize>,
         output: &mut Vec<Row>,
     ) -> Result<()> {
         let start = &pattern.start;
         let props = expr::props_with_budget(&start.props, row, self.params, self.budget)?;
         self.budget.tick(1)?;
-        let mut walk = fixed::walker(graph, pattern, row, self.params, self.budget)?;
+        let mut walk = fixed::walker(graph, pattern, row, self.params, self.budget, prefix)?;
         let mut visit = |node: &'g Value| -> Result<()> {
             self.budget.tick(1)?;
             if !compatible(node, &start.label, &props) {

@@ -48,7 +48,7 @@ impl Context<'_> {
             let before = output.len();
             // Match the complete pattern in this write transaction. A partial
             // match does not authorize reusing previously unbound nodes.
-            self.matches(graph, &row, pattern, None, &mut output)?;
+            self.matches(graph, &row, pattern, None, None, &mut output)?;
             let actions = if before == output.len() {
                 self.create(graph, &mut row, pattern, true)?;
                 output.push(row);

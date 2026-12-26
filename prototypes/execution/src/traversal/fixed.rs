@@ -146,10 +146,12 @@ pub(super) fn walker<'p, 'g: 'p>(
     row: &'p Row,
     params: &'p Params,
     budget: &'p Budget,
+    prefix: Option<usize>,
 ) -> MaybeWalker<impl FnMut(&'g Value, &mut Vec<Row>) -> Result<()> + 'p> {
     let Some(steps) = steps(pattern, params, budget)? else {
         return Ok(None);
     };
+    let cap = prefix.unwrap_or(usize::MAX);
     let mut stack = reserve(budget, steps.len())?;
     let slots = usize::from(pattern.start.var.is_some())
         + pattern
@@ -160,7 +162,7 @@ pub(super) fn walker<'p, 'g: 'p>(
     let mut bindings = reserve(budget, slots)?;
     Ok(Some(move |root: &'g Value, output: &mut Vec<Row>| {
         bindings.clear();
-        if !bind_ref(row, &mut bindings, &pattern.start.var, root) {
+        if output.len() >= cap || !bind_ref(row, &mut bindings, &pattern.start.var, root) {
             return Ok(());
         }
         let Some((first, _)) = steps.first() else {
@@ -198,6 +200,10 @@ pub(super) fn walker<'p, 'g: 'p>(
                 ));
             } else {
                 emit(row, &bindings, budget, output)?;
+                if output.len() >= cap {
+                    stack.clear();
+                    break;
+                }
             }
         }
         Ok(())

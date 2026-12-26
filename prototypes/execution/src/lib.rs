@@ -102,7 +102,14 @@ impl Context<'_> {
                     optional,
                     patterns,
                     filter,
-                } => self.select(access.graph(), rows, *optional, patterns, filter.as_ref())?,
+                } => self.select(
+                    access.graph(),
+                    rows,
+                    *optional,
+                    patterns,
+                    filter.as_ref(),
+                    traversal::match_prefix(clauses, access.graph(), self.params),
+                )?,
                 Clause::Unwind { expr, var } => {
                     let next = if index == 0 && !stmt.is_write() {
                         clauses.get(1)

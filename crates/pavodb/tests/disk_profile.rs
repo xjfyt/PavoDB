@@ -338,3 +338,77 @@ fn audit_and_pinned_query_share_one_owner_and_distinct_measurements() -> Result<
     assert_eq!(report.operators[0].reads.unwrap().logical, 1);
     Ok(())
 }
+
+#[test]
+fn prepared_two_hop_pages_rebind_the_key_and_limits_after_errors() -> Result<()> {
+    let temp = support::Temp::new();
+    let path = temp.0.join("prepared-pages.pavo");
+    {
+        let mut s = Database::create_new(&path)?.session();
+        for q in [
+            "CREATE NODE TABLE V(id INT64 PRIMARY KEY)",
+            "CREATE REL TABLE E(FROM V TO V)",
+            "CREATE REL TABLE F(FROM V TO V)",
+            "CREATE (:V {id:1}), (:V {id:2}), (:V {id:3})",
+            "MATCH (a:V {id:1}),(b:V {id:2}),(c:V {id:3})
+             CREATE (a)-[:E]->(c), (b)-[:E]->(a), (a)-[:E]->(a),
+                    (a)-[:F]->(b), (a)-[:E]->(b), (a)-[:E]->(b)",
+        ] {
+            s.execute(q, Params::new())?;
+        }
+    }
+    let mut resident = Database::open_read_only(&path)?.session();
+    let disk = DiskQuery::open(&path)?;
+    let query = "MATCH (:V {id:$id})-[:E]->(:V)-[:E]->(c:V)
+                 RETURN c.id SKIP $skip LIMIT $take";
+    let plan = resident.prepare(query)?;
+    let args = |id, skip, take| {
+        Params::from_iter([
+            ("id".into(), json!(id)),
+            ("skip".into(), json!(skip)),
+            ("take".into(), json!(take)),
+        ])
+    };
+    let (budget, usage) = Budget::default().metered();
+    let page = resident.run_with_budget(&plan, args(1, 0, 1), &budget)?;
+    assert_eq!(json!(page.rows), json!([[3]]));
+    let (steps, bytes) = usage.used();
+    let small = Budget::new(steps, bytes);
+    assert_eq!(
+        resident
+            .run_with_budget(&plan, args(1, 0, 6), &small)
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    assert_eq!(
+        resident
+            .run_with_budget(&plan, args(1, 0, 1), &cancelled)
+            .unwrap_err()
+            .stage,
+        "cancelled"
+    );
+    assert_eq!(
+        resident.run(&plan, Params::new()).unwrap_err().stage,
+        "bind"
+    );
+    let mut report = DiskProfile::default();
+    for (params, expected) in [
+        (args(1, 2, 2), json!([[2], [2]])),
+        (args(1, 99, 0), json!([])),
+        (args(1, 99, 1), json!([])),
+        (args(99, 0, 1), json!([])),
+        (args(2, 1, 2), json!([[1], [2]])),
+        (args(1, 0, 6), json!([[3], [1], [2], [2], [1], [1]])),
+    ] {
+        let output = resident.run(&plan, params.clone())?;
+        assert_eq!(json!(output.rows), expected);
+        let page = disk.profile(query, params, &Budget::default(), &mut report)?;
+        assert_eq!(output, page);
+        assert!(report.complete);
+        assert_eq!(report.rows, output.rows.len());
+    }
+    Ok(())
+}

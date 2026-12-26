@@ -59,13 +59,27 @@ impl<'a> SortPlan<'a> {
     }
 }
 
-pub(super) fn hint(expr: Option<&Expr>, params: &Params) -> Option<usize> {
+fn hint(expr: Option<&Expr>, params: &Params) -> Option<usize> {
     let v = match expr? {
         Expr::Literal(v) => v,
         Expr::Param(k) => params.get(k)?,
         _ => return None,
     };
     usize::try_from(v.as_u64()?).ok()
+}
+
+/// Static SKIP and LIMIT for a projection with no filtering or reordering.
+/// Only safe for projections that cannot fail on the omitted rows.
+pub(crate) fn unordered_page(proj: &Projection, params: &Params) -> Option<(usize, usize)> {
+    let take = hint(proj.limit.as_ref(), params)?;
+    if proj.distinct || proj.filter.is_some() || !proj.order.is_empty() || proj.items.is_empty() {
+        return None;
+    }
+    let skip = match &proj.skip {
+        Some(e) => hint(Some(e), params)?,
+        None => 0,
+    };
+    Some((skip, take))
 }
 
 pub(crate) fn bounds(

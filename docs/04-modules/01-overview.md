@@ -2,7 +2,7 @@
 
 > **对应代码** — `crates/pavodb`、`prototypes/`、`tools/`
 > **维护提示** — 增删模块或出现实际依赖边时同步更新
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 ## 一、一次查询
 
@@ -19,6 +19,8 @@
 [磁盘只读查询](../../crates/pavodb/DISK_QUERY.md)复用解析器和绑定器，支持节点扫描、过滤、主键定位、属性索引和受限定向一至两跳。记录读取器可使用[主键和双向邻接索引](../../prototypes/storage/INDEX.md)。限定字段的低内存更新使用独占的 [`PointWriter`](../../prototypes/storage/TRANSACTIONS.md)。普通会话保留完整图，[提交过程](../../prototypes/storage/TRANSACTIONS.md)在磁盘同步期间允许读取上一次已发布的快照。
 
 [逻辑计划](../10-developer-api/00-overview.md)沿用相同快照绑定，公开过滤扫描、右端定位、定长扩展、批量连边和分页等算子。[执行器](../../prototypes/execution/README.md)按语句形状选择融合扫描或通用路径。写者按受影响的身份集合校验小事务，目录变化和无法证明来源的批次回退全检。
+
+常驻查询从标签和主键指定的单个起点展开时，[定长遍历](../../prototypes/execution/src/traversal/fixed.rs)可在凑够一页后停止。仅限单个非可选模式且只返回终点属性，关系不带范围，模式属性与页界使用字面量或参数，没有过滤、排序、去重或聚合。`SKIP` 计入需要读取的匹配数，`LIMIT 0` 无需访问邻接，平行边和自环的重数保持不变。复用预备语句时每次重新计算页界。见[执行预算](../../prototypes/execution/tests/traversal_perf.rs)和[两种读取方式的对照](../../crates/pavodb/tests/disk_query.rs)。
 
 ## 二、隔离的工具
 

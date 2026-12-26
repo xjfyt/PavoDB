@@ -38,7 +38,6 @@ pub(crate) fn range_prefix(
     params: &Params,
     budget: &Budget,
 ) -> Option<Result<Value>> {
-    use super::order::hint;
     let Expr::Call(name, args) = expr else {
         return None;
     };
@@ -46,22 +45,14 @@ pub(crate) fn range_prefix(
         return None;
     };
     if !name.eq_ignore_ascii_case("range")
-        || p.distinct
-        || p.filter.is_some()
-        || !p.order.is_empty()
-        || p.items.is_empty()
         || p.items
             .iter()
             .any(|(e, _)| !matches!(e,Expr::Var(v) if v==var))
     {
         return None;
     }
-    let skip = if p.skip.is_some() {
-        hint(p.skip.as_ref(), params)?
-    } else {
-        0
-    };
-    let cap = skip.checked_add(hint(p.limit.as_ref(), params)?)?;
+    let (skip, take) = super::order::unordered_page(p, params)?;
+    let cap = skip.checked_add(take)?;
     let number = |expr: &Expr| match expr {
         Expr::Literal(v) => v.as_i64(),
         Expr::Param(k) => params.get(k)?.as_i64(),

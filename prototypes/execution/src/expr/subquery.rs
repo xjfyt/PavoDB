@@ -41,7 +41,7 @@ pub(super) fn evaluate(
     }
     validate_hops(std::slice::from_ref(&query.pattern), false)?;
     let mut rows = Vec::new();
-    Context { params, budget }.matches(graph, &row, &query.pattern, None, &mut rows)?;
+    Context { params, budget }.matches(graph, &row, &query.pattern, None, None, &mut rows)?;
     let mut count = 0i64;
     for row in rows {
         budget.tick(1)?;
