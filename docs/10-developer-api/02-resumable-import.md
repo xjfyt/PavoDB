@@ -1,12 +1,12 @@
 # 可恢复导入
 
-> **对应代码** — [普通图导入](../../crates/pavodb/src/import.rs) · [知识导入](../../crates/pavodb-knowledge/src/ledger/import.rs) · [故障与重放测试](../../crates/pavodb/tests/import.rs)
+> **对应代码** — [普通图导入](../../crates/pavodb/src/import.rs) · [磁盘试导入](../../crates/pavodb/src/import/disk.rs) · [知识导入](../../crates/pavodb-knowledge/src/ledger/import.rs) · [故障与重放测试](../../crates/pavodb/tests/import.rs)
 > **维护提示** — 来源、业务键、恢复或收据变更时更新
 > **最后验证** — 2026-12-26
 
 ## 一、普通图
 
-Rust 预览接口使用常驻 `Database`。只对可信、可回退的副本写入。每个来源用稳定的非空标识，最多 1024 字节，不含控制字符。调用方负责固定源文件与分批规则、保留可重放输入和授权来源。序号从 1 开始连续递增。单批节点与关系合计 1 至 4096 行。
+常驻 `Database` 可预览和提交。已索引磁盘副本的只读预览见第五节。只对可信、可回退的副本写入。每个来源用稳定的非空标识，最多 1024 字节，不含控制字符。调用方负责固定源文件与分批规则、保留可重放输入和授权来源。序号从 1 开始连续递增。单批节点与关系合计 1 至 4096 行。
 
 ```rust
 use pavodb::{Budget, BulkNode, Database, ImportMode, ImportStatus, Params, json};
@@ -67,3 +67,35 @@ sudo unshare --mount --propagation private sh -ec '
 ```
 
 Ubuntu 26.04.1 上用 Rust 1.98.1 调试构建复验，普通图和知识各三次写入均收到系统 `ENOSPC`，每次腾出空间、关闭、重开，核对原位置与记录，重发并再次重开验证去重。包含可见文档撤权时的提交失败，旧实例拒绝提供可见证据、检索命中、刷新状态和最新游标。该结果限于内存文件系统上的空间耗尽，不覆盖物理设备断电。一般生产写入出现结果不明时须以重开后的状态为准，两种提交结果都需要准备处理。
+
+## 五、已索引磁盘副本的单批预览
+
+`0.1.0-preview.1` 的 `DiskImport` 用于在已关闭、建好索引的 v2 普通图合成副本上核对单批输入。它只提供读取位置和预览两个操作。审计或查找失败直接返回错误，不回退到常驻打开，不修复索引，不申请写者。
+
+### 1、快照与结果
+
+以下例子假定文件内已有 `V(id INT64 PRIMARY KEY)`。先完整审计一次，再对同一快照按批给定独立的预算。
+
+```rust
+use pavodb::{Budget, BulkNode, DiskImport, Params, RecordReader, StoreOptions, json};
+let file = RecordReader::open_with_options(
+    "fixture.pavo", StoreOptions::default().with_max_open_records(0),
+)?;
+let audit = Budget::new(usize::MAX, usize::MAX);
+let preview = DiskImport::new(&file, &audit)?;
+let position = preview.import_position("crm", &Budget::default())?;
+let rows = [BulkNode {
+    label: "V",
+    properties: Params::from_iter([("id".into(), json!(1))]),
+}];
+let report = preview.preview_batch("crm", position + 1, &rows, &[], &Budget::default())?;
+assert_eq!(report.position, position);
+```
+
+`import_position` 核对收据表形状和格式标识，按来源在连续序号内二分查找。没有收据表时返回 0。已有同名业务表、知识账本或无效来源返回错误。旧序号先以原始行序和内容核对持久收据。即使业务记录后来被其他批次更正，原批重放仍返回 `Duplicate`。复用序号修改内容、跳号、空批或合计超过 4096 行返回整批 `Rejected`。
+
+新序号只接受新增和未变。按表和原生主键合并点查，工作图只保留相关表、命中节点及每个目标有向业务键至多两条旧关系。若同一批目标中没有其他端点对共用该起点或该终点，同一有向端点对的多个关系表共用一次出、入索引交集。按边身份合并查找，只解码交集。其余目标把相同起点或终点合并为一组，选择分组数较少的方向，平局从终点查。不存在的关系表和不允许的端点组合不触发邻接遍历。排除平行边需要读完整组，只有组内每个键均已确定存在平行边才可提前结束。热点节点仍可能耗尽预算。节点和关系各自按输入顺序判定，关系可用本批新端点。行号分组从 1 开始，批级错误无行号。
+
+显式输入的节点表或关系表若含额外 `UNIQUE`，在查业务行前拒绝相应输入行。局部数据不足以证明全表唯一性。其余行复用常驻导入的类型、非空、端点、重复键和属性比较规则。省略属性保留旧值。提供属性后若规范化的记录发生变化，按行拒绝更正。`updated` 恒为 0。`Ready` 只表示本批在这份快照上可接受，没有预留磁盘空间。
+
+每次调用结束时丢弃工作图。预览不落收据，不推进来源，不向下一次预览暴露本批记录。4097 行不能自动拆成两个相互可见的批次。需要持续推进位置或更正时，另用第一节的常驻导入，在持有写者时重新校验。

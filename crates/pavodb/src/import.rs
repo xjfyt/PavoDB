@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use std::borrow::BorrowMut;
 use std::collections::BTreeSet;
 
+mod disk;
+pub use disk::DiskImport;
+
 const TABLE: &str = "PavoImportV1";
 const MAGIC: &str = "pavodb/import/v1";
 
@@ -152,7 +155,7 @@ fn ticket(source: &str, seq: u64) -> Value {
     Value::String(format!("{seq}:{source}"))
 }
 
-fn position(g: &Graph, source: &str) -> Result<u64> {
+fn check_source(g: &Graph, source: &str) -> Result<()> {
     if source.trim().is_empty() || source.len() > 1024 || source.chars().any(char::is_control) {
         return Err(invalid(
             "source must be a nonblank identifier of 1..1024 bytes",
@@ -163,18 +166,28 @@ fn position(g: &Graph, source: &str) -> Result<u64> {
             "use the knowledge importer for a knowledge journal",
         ));
     }
+    Ok(())
+}
+
+fn position(g: &Graph, source: &str) -> Result<u64> {
+    check_source(g, source)?;
     if !g.tables.contains_key(TABLE) {
         return Ok(0);
     }
     if !owned(g) {
         return Err(invalid("existing PavoImportV1 is not an import journal"));
     }
-    // All sequences form a dense prefix. Never scan the user's graph to resume.
+    last_receipt(g.node_count(Some(TABLE)) as u64, |mid| {
+        Ok(g.lookup(TABLE, &ticket(source, mid)).is_some())
+    })
+}
+
+// All sequences form a dense prefix. Never scan the user's graph to resume.
+fn last_receipt(mut hi: u64, exists: impl Fn(u64) -> Result<bool>) -> Result<u64> {
     let mut lo = 0;
-    let mut hi = g.node_count(Some(TABLE)) as u64;
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if g.lookup(TABLE, &ticket(source, mid)).is_some() {
+        if exists(mid)? {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -489,6 +502,103 @@ fn update(
     })
 }
 
+struct Batch<'a> {
+    source: &'a str,
+    sequence: u64,
+    nodes: &'a [BulkNode<'a>],
+    edges: &'a [BulkEdge<'a>],
+    budget: &'a Budget,
+}
+
+struct Receipt {
+    key: Value,
+    digest: String,
+}
+
+impl Batch<'_> {
+    // Both paths must decide replay from the original, ordered input before
+    // inspecting business rows, which may have changed since the first commit.
+    fn prepare(
+        &self,
+        report: &mut ImportReport,
+        matches: impl FnOnce(&Receipt) -> Result<Option<bool>>,
+    ) -> Result<Option<Receipt>> {
+        let count = self.nodes.len().saturating_add(self.edges.len());
+        if !(1..=4096).contains(&count)
+            || self.sequence == 0
+            || self.sequence > report.position.saturating_add(1)
+        {
+            report.reject(
+                "batch",
+                None,
+                invalid("expected 1..4096 rows and a contiguous sequence starting at 1"),
+            );
+            return Ok(None);
+        }
+        let digest = fingerprint(
+            self.source,
+            self.sequence,
+            self.nodes,
+            self.edges,
+            self.budget,
+        );
+        let receipt = match digest {
+            Ok(digest) => Receipt {
+                key: ticket(self.source, self.sequence),
+                digest,
+            },
+            Err(e) if e.stage == "import" => {
+                report.reject("batch", None, e);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        match matches(&receipt)? {
+            Some(true) => report.status = ImportStatus::Duplicate,
+            Some(false) => report.reject(
+                "batch",
+                None,
+                invalid("sequence reused with different rows"),
+            ),
+            None if self.sequence <= report.position => {
+                return Err(invalid("missing committed receipt"));
+            }
+            None => return Ok(Some(receipt)),
+        }
+        Ok(None)
+    }
+
+    fn stage(
+        &self,
+        g: &mut Graph,
+        report: &mut ImportReport,
+        receipt: Receipt,
+        accept: impl Fn(RowChange) -> Result<RowChange>,
+    ) -> Result<()> {
+        let budget = self.budget;
+        let mut seen = BTreeSet::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let result = upsert_node(g, node, &mut seen, budget);
+            report.row("node", index, result.and_then(&accept))?;
+        }
+        let EdgePlan { rows, mut targets } = match_edges(g, self.edges, budget)?;
+        for (index, (edge, row)) in self.edges.iter().zip(rows).enumerate() {
+            budget.check()?;
+            let result = row.and_then(|slot| upsert_edge(g, edge, &mut targets[slot], budget));
+            report.row("edge", index, result.and_then(&accept))?;
+        }
+        budget.check()?;
+        if report.status == ImportStatus::Rejected {
+            return Ok(());
+        }
+        if !g.tables.contains_key(TABLE) {
+            g.create_table(schema(), false)?;
+            record(g, json!("format"), MAGIC)?;
+        }
+        record(g, receipt.key, &receipt.digest)
+    }
+}
+
 impl Database {
     /// Highest committed batch number, zero before the first import.
     pub fn import_position(&self, source: &str) -> Result<u64> {
@@ -513,30 +623,21 @@ impl Database {
             .transpose()?;
         let before = self.0.snapshot()?;
         let mut report = ImportReport::new(position(&before, source)?);
-        if !(1..=4096).contains(&nodes.len().saturating_add(edges.len()))
-            || sequence == 0
-            || sequence > report.position.saturating_add(1)
-        {
-            return Ok(report.batch_error(invalid(
-                "expected 1..4096 rows and a contiguous sequence starting at 1",
-            )));
-        }
-        let digest = match fingerprint(source, sequence, nodes, edges, budget) {
-            Ok(d) => d,
-            Err(e) if e.stage == "import" => return Ok(report.batch_error(e)),
-            Err(e) => return Err(e),
+        let batch = Batch {
+            source,
+            sequence,
+            nodes,
+            edges,
+            budget,
         };
-        let key = ticket(source, sequence);
-        if let Some(row) = before.lookup(TABLE, &key) {
-            if row["digest"] != digest {
-                return Ok(report.batch_error(invalid("sequence reused with different rows")));
-            }
-            report.status = ImportStatus::Duplicate;
+        let Some(receipt) = batch.prepare(&mut report, |r| {
+            Ok(before
+                .lookup(TABLE, &r.key)
+                .map(|row| row["digest"] == r.digest))
+        })?
+        else {
             return Ok(report);
-        }
-        if sequence <= report.position {
-            return Err(invalid("missing committed receipt"));
-        }
+        };
         let mut preview;
         let g = match writer.as_mut() {
             Some(tx) => tx.graph(),
@@ -545,25 +646,10 @@ impl Database {
                 &mut preview
             }
         };
-        let mut seen = BTreeSet::new();
-        for (index, node) in nodes.iter().enumerate() {
-            report.row("node", index, upsert_node(g, node, &mut seen, budget))?;
-        }
-        let EdgePlan { rows, mut targets } = match_edges(g, edges, budget)?;
-        for (index, (edge, row)) in edges.iter().zip(rows).enumerate() {
-            budget.check()?;
-            let result = row.and_then(|slot| upsert_edge(g, edge, &mut targets[slot], budget));
-            report.row("edge", index, result)?;
-        }
-        budget.check()?;
+        batch.stage(g, &mut report, receipt, Ok)?;
         if report.status == ImportStatus::Rejected {
             return Ok(report);
         }
-        if !g.tables.contains_key(TABLE) {
-            g.create_table(schema(), false)?;
-            record(g, json!("format"), MAGIC)?;
-        }
-        record(g, key, &digest)?;
         // The writer validates against its pinned baseline under the lease.
         // Preview has no writer, so perform the same validation locally.
         let result = match mode {
