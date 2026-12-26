@@ -35,6 +35,7 @@ jobs:
           node-version: "24"
       - run: rustup show active-toolchain
       - run: python scripts/check-docs.py
+      - run: python -m unittest discover -s tools/acceptance -p test_registry.py
       - run: cargo fmt --all --check
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge

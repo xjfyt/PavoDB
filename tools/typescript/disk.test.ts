@@ -20,12 +20,13 @@ lines.on("line", line => {
 const commitSource = `
 const {readOnly, stage} = JSON.parse(process.argv[1]);
 const lines = require("node:readline").createInterface({input: process.stdin});
-const expected = ["open", "begin", "commit"];
+const expected = ["open", "begin", "commit", "close"];
 lines.on("line", line => {
   const req = JSON.parse(line);
   if (req.op !== expected.shift() || (req.op === "begin" && req.readOnly !== readOnly)) process.exit(1);
   if (req.op === "commit") {
     if (stage === "transport") process.exit(0);
+    if (stage === "storage") console.log(JSON.stringify({id: req.id, ok: false, stage, error: "write failed"}));
     return;
   }
   console.log(JSON.stringify({id: req.id, ok: true, columns: [], rows: [], more: false,
@@ -63,19 +64,38 @@ function peer(t: TestContext, reply: object | null) {
   }));
 }
 
-test("lost commit replies are uncertain only for a writer", async t => {
+test("storage errors and lost commit replies are uncertain only for a writer", async t => {
   for (const readOnly of [true, false]) {
-    for (const stage of ["transport", "timeout"]) {
+    for (const stage of ["transport", "timeout", "storage"]) {
       const { db, proc } = await openPeer(t, commitSource, { readOnly, stage },
         () => Session.open({ runner: process.execPath, timeoutMs: 1500 }));
+      const detail = stage === "storage" ? "write failed" : "commit failed.";
+      const hint = readOnly ? "" : " Check persisted data before retrying.";
       await assert.rejects(readOnly ? db.read(() => 1) : db.write(() => 1), {
         stage, commitUnknown: !readOnly,
-        message: readOnly ? /^(timeout|transport): commit failed\.$/ : /Check persisted data/,
+        message: `${stage}: ${detail}${hint}`,
       });
       if (stage === "transport") assert.equal(proc.exitCode, 0);
       await assert.rejects(db.query("RETURN 1"), /closed/);
     }
   }
+});
+
+test("a protected import receipt is rejected before the write can commit", async t => {
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const runner = process.env.PAVO_RUNNER ?? fileURLToPath(
+    new URL("../../target/debug/pavo-runner" + suffix, import.meta.url),
+  );
+  const db = await Session.open({ runner });
+  t.after(() => db.close());
+  let completed = false;
+  await assert.rejects(db.write(async tx => {
+    await tx.query("CREATE NODE TABLE PavoImportV1(ticket STRING PRIMARY KEY,digest STRING)");
+    await tx.query("CREATE (:PavoImportV1 {ticket:'format',digest:'pavodb/import/v1'})");
+    completed = true;
+  }), { stage: "import", commitUnknown: false });
+  assert.equal(completed, true);
+  await assert.rejects(db.query("RETURN 1"), /closed/);
 });
 
 test("unknown or legacy storage write errors close the peer cleanly", async t => {
