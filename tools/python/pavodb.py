@@ -8,8 +8,10 @@ from pathlib import Path
 import re
 import subprocess
 import threading
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, Iterator, Optional, Union
 
 __all__ = ["DiskSession", "PavoError", "Prepared", "Result", "Session"]
@@ -109,8 +111,69 @@ def _decode(frame: bytes, token: int, in_tx: bool) -> dict:
     return data
 
 
+class _Watchdog(threading.Thread):
+    """One serial session. A timeout is terminal, so the worker fires at most once."""
+
+    def __init__(self):
+        super().__init__(name="pavodb-watchdog", daemon=True)
+        self._condition = threading.Condition()
+        self._proc = None
+        self._expired = self._closed = False
+
+    def arm(self, proc, timeout):
+        with self._condition:
+            self._proc = proc
+            self._deadline = monotonic() + timeout
+            self._condition.notify()
+
+    def disarm(self):
+        # Disarming and claiming a timeout use the same lock. A late wakeup
+        # can only inspect the current deadline, never kill a later request.
+        with self._condition:
+            self._proc = None
+            return self._expired
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.notify()
+        if self.ident is not None:
+            self.join()
+
+    def run(self):
+        with self._condition:
+            while not self._closed:
+                if self._proc is None:
+                    self._condition.wait()
+                    continue
+                remaining = self._deadline - monotonic()
+                if remaining > 0:
+                    self._condition.wait(min(remaining, threading.TIMEOUT_MAX))
+                    continue
+                self._expired = True
+                proc = self._proc
+                break
+            else:
+                return
+        proc.kill()
+
+
 class _Child:
     """One blocking JSONL connection. Retire both ends on transport failure."""
+
+    def _launch(self, args, timeout):
+        self._owner = threading.current_thread()
+        self._pid, self._timeout = os.getpid(), timeout
+        self._watchdog = _Watchdog()
+        self._proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+        # The worker must not retain an abandoned session or its file lock.
+        self._cleanup = weakref.finalize(self, _Child._reap, self._pid, self._proc, self._watchdog)
+        try:
+            self._watchdog.start()
+        except BaseException:
+            self._dispose()
+            raise
 
     def _check_owner(self) -> None:
         if threading.current_thread() is not self._owner or self._pid != os.getpid():
@@ -118,9 +181,14 @@ class _Child:
 
     def _dispose(self) -> None:
         self._check_owner()
-        proc, self._proc = self._proc, None
-        if proc is None:
+        self._proc = None
+        self._cleanup()
+
+    @staticmethod
+    def _reap(pid, proc, watchdog):
+        if pid != os.getpid():
             return
+        watchdog.close()
         # Close stdin first so a healthy idle runner exits via EOF. Never flush a
         # broken frame after a timeout or interruption.
         try:
@@ -141,31 +209,24 @@ class _Child:
         if proc is None:
             raise RuntimeError("session is closed")
         # A stalled write can also block the caller, so guard both pipe directions.
-        expired = threading.Event()
-
-        def interrupt():
-            expired.set()
-            proc.kill()
-
-        timer = threading.Timer(self._timeout, interrupt)
-        timer.daemon = True
+        expired = False
         try:
-            timer.start()
+            self._watchdog.arm(proc, self._timeout)
             try:
                 proc.stdin.write(data)
                 proc.stdin.flush()
                 frame = proc.stdout.readline(_MAX_FRAME + 1)
             finally:
-                timer.cancel()
-                timer.join()
-            if expired.is_set():
+                expired = self._watchdog.disarm()
+            if expired:
                 raise TimeoutError()
             return decode(frame)
         except (ValueError, RecursionError, OSError) as error:
-            proc.kill()
+            if not expired:
+                proc.kill()
             self._dispose()
             uncertain = op in ("commit", "set")
-            if expired.is_set():
+            if expired:
                 raise PavoError("timeout", f"{op} timed out.", commit_unknown=uncertain) from error
             raise PavoError("transport", f"{op} failed.", commit_unknown=uncertain) from error
         except PavoError as error:
@@ -176,6 +237,7 @@ class _Child:
             proc.kill()
             self._dispose()
             raise
+
 
 class Session(_Child):
     """One runner, file owner and thread. Use as a context manager.
@@ -224,14 +286,10 @@ class Session(_Child):
                 flags["existing"] = True
             if read_only:
                 flags["readOnly"] = True
-        self._owner = threading.current_thread()
-        self._pid = os.getpid()
-        self._timeout = timeout
         self._seq = 0
         self._in_tx = False
         self._failed = False
-        self._proc = subprocess.Popen([str(Path(runner).absolute())], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._launch([str(Path(runner).absolute())], timeout)
         try:
             self._rpc("open", path=db, **flags)
         except BaseException:
@@ -412,10 +470,8 @@ class DiskSession(_Child):
             if type(max_graph_bytes) is not int or not 1 <= max_graph_bytes <= 2**32:
                 raise ValueError("invalid graph capacity")
             args.extend(["--max-graph-bytes", str(max_graph_bytes)])
-        self._owner = threading.current_thread()
-        self._pid, self._timeout, self._busy = os.getpid(), timeout, False
-        self._proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL)
+        self._busy = False
+        self._launch(args, timeout)
         try:
             self.info()
         except BaseException:
