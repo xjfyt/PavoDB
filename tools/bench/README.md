@@ -2,7 +2,7 @@
 
 > **对应代码** — [基础负载与进程协议](bench.py) · [内核对照](engine.py) · [提交中断探针](commit_crash.py)
 > **维护提示** — 同步维护 JSONL 协议、图生成、文件头与测量边界
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 ## 一、集中验证入口
 
@@ -99,3 +99,27 @@ python3 tools/bench/on_demand.py --cli target/release/pavo --large
 - [访问计划](planning.py)对比阈值计数、排序取前 20 条和指定右端主键的一跳查询。每组两个独立文件，每轮交换基线与候选的顺序。输出包含 SHA-256、原始时间和中位数，先核对独立预期，再计入样本。
 - [文件容量](on_demand.py)默认使用 12 个 1 MiB 文本，`--large` 在 64 位构建使用 260 个，至少预留 1168 MiB 临时磁盘空间，并为全量重开预留内存。额外创建两条从首节点到末节点的平行边。按需读取与完整重开对照计数、按主键返回大文本、单跳返回重复目标。两端使用同一个文件，分别运行独立子进程。macOS 另采集最大驻留内存。其他系统需单独采集内存。报告保留 CLI 摘要、规模、持久化索引是否可用、查询字节预算和观测结果，不保留数据库。
 - `tail` 通过 `--records` 定位最后一条记录。`diskCount` / `fullCount` 对比同一条 `count(*)`，`diskTail` / `full` 对比相同主键参数查出的 ID 和 1 MiB 文本。每项均检查列、行数、类型和值。`disk` 组通过 [`--disk-query`](../../docs/11-hosts/00-overview.md) 显式指定 512 MiB 累计查询字节预算，`full` 组通过 `--read-only` 完整重开。时间包含启动、重开、执行和输出，每项只测一次，不用于评估稳态吞吐。
+
+## 七、关系导入对照
+
+[合成示例](../../crates/pavodb/examples/import_edges.rs)仅计时内存库的 `import_batch` 调用。先建 4097 个节点，分别预览 4096 条链、出星、入星，再提交出星并预览已有的两条和全部关系。另在 5 万节点上预先写一条收据，预览追加 4095 和 4096 条链边，最后提交满批。每个阶段独立核对状态、插入数、未变数、拒绝列表和来源位置。既有关系没有提供属性，不计为改值测试。计时不含建图、构造输入、进程启动或磁盘同步。
+
+比较时使用同一示例与编译器，在不含示例的旧版本上只加测量入口。以下命令用于有 Git 历史的本地开发环境。Windows 用 `.exe` 文件名。先保留两份可执行文件，再运行[交替驱动](import_edges.py)。
+
+```bash
+set -eu
+out=$(mktemp -d)
+example=crates/pavodb/examples/import_edges.rs
+git worktree add --detach "$out/base" d52f1c0
+cp "$example" "$out/base/$example"
+(cd "$out/base" && cargo build --release --locked -p pavodb --example import_edges)
+cp "$out/base/target/release/examples/import_edges" "$out/before"
+cargo build --release --locked -p pavodb --example import_edges
+cp target/release/examples/import_edges "$out/after"
+python3 tools/bench/import_edges.py --baseline "$out/before" --candidate "$out/after" --rounds 16 --report "$out/import.json"
+cmp "$example" "$out/base/$example"
+rm "$out/base/$example"
+git worktree remove "$out/base"
+```
+
+每个程序先预热一次，再交替以旧版或新版开头，每次启动新进程。轮数须为不小于 2 的偶数。报告写入新文件，包含平台、二进制摘要、逐轮纳秒数、中位数及新版除以旧版的比值。比值小于 1 表示本次样本耗时更短。任一形状缺失、行数或位置不符、二进制在测量中发生变化均失败。对照不设硬性耗时阈值，不与按需磁盘会话的打开耗时合并。
