@@ -183,6 +183,8 @@ impl Index {
         budget: &Budget,
         mut clock: Option<Instant>,
     ) -> Result<(Self, IndexBuildTiming)> {
+        // An empty snapshot may reach finish without a single per-row debit.
+        budget.check()?;
         let mut lap = || {
             clock.as_mut().map_or(Duration::ZERO, |last| {
                 let now = Instant::now();
@@ -226,6 +228,7 @@ impl Index {
                 layers,
             },
             vectors,
+            budget,
         )?;
         Ok((
             index,
@@ -238,13 +241,14 @@ impl Index {
             },
         ))
     }
-    fn finish(data: Data, vectors: Vec<Vector>) -> Result<Self> {
+    fn finish(data: Data, vectors: Vec<Vector>, budget: &Budget) -> Result<Self> {
         let count = data.lengths.iter().filter(|&&l| l > 0).count();
         let sum = data
             .lengths
             .iter()
             .try_fold(0usize, |acc, n| acc.checked_add(*n))
             .ok_or_else(corrupt)?;
+        budget.check()?;
         Ok(Self {
             data,
             vectors,
@@ -264,6 +268,7 @@ impl Index {
         f.sync_all().map_err(io)
     }
     pub fn open(graph: &Graph, path: &Path, budget: &Budget) -> Result<Self> {
+        budget.check()?;
         if !path.symlink_metadata().map_err(io)?.is_file() {
             return Err(corrupt());
         }
@@ -307,7 +312,7 @@ impl Index {
         if check != data.lengths {
             return Err(corrupt());
         }
-        Self::finish(data, vectors)
+        Self::finish(data, vectors, budget)
     }
 
     fn lexical(&self, query: &str, k: usize, budget: &Budget) -> Result<Vec<(usize, f64)>> {
@@ -408,4 +413,36 @@ impl Index {
                 .collect(),
         ))
     }
+}
+
+#[test]
+fn empty_index_checks_cancellation_without_spending_quota() -> Result<()> {
+    let mut graph = Graph::default();
+    graph.create_table(
+        Schema {
+            name: "Doc".into(),
+            fields: vec![Field {
+                name: "title".into(),
+                ty: "STRING".into(),
+            }],
+            primary_key: Some("title".into()),
+            endpoints: vec![],
+            constraints: Default::default(),
+        },
+        false,
+    )?;
+    let budget = Budget::new(0, 0);
+    let build = || Index::build(&graph, "Doc", &["title"], None, &budget);
+    let timed = || Index::build_with_timing(&graph, "Doc", &["title"], None, &budget);
+    let index = build()?;
+    timed()?;
+    budget.cancel();
+    assert!(matches!(build(), Err(e) if e.stage == "cancelled"));
+    assert!(matches!(timed(), Err(e) if e.stage == "cancelled"));
+    // A cancelled request must stop before inspecting the supplied path.
+    let opened = Index::open(&graph, Path::new(""), &budget);
+    assert!(matches!(opened, Err(e) if e.stage == "cancelled"));
+    let searched = index.search(&Params::new(), &budget);
+    assert!(matches!(searched, Err(e) if e.stage == "cancelled"));
+    Ok(())
 }

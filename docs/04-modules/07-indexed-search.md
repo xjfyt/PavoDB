@@ -38,7 +38,7 @@ fn search(db: &Database) -> Result<()> {
 
 回查行并不保证检索排名，按 `nodeId` 关联原结果。读事务保持同一版本。自动提交模式下每次操作取当前快照，图提交后旧句柄会被拒绝。未提交写事务不能使用索引。索引 API 错误不会使读事务失效，Cypher 的错误处理沿用会话约定。
 
-要测一次实际构建，可将 `build_search_index` 换成参数相同的 `build_search_index_with_timing`。成功返回 `(SearchIndex, IndexBuildTiming)`。五段 `Duration` 分别为 `extract` 输入提取、`embeddings` 向量解码与归一化、`lexical` 词项与倒排、`hnsw` 邻接建图、`finalize` 汇总元数据。计时不含取得快照和写文件。仅在阶段边界采样时钟，普通构建不启用计时。超限或取消时没有可用的半成品。
+要测一次实际构建，可将 `build_search_index` 换成参数相同的 `build_search_index_with_timing`。成功返回 `(SearchIndex, IndexBuildTiming)`。五段 `Duration` 分别为 `extract` 输入提取、`embeddings` 向量解码与归一化、`lexical` 词项与倒排、`hnsw` 邻接建图、`finalize` 汇总元数据。计时不含取得快照和写文件。仅在阶段边界采样时钟，普通构建不启用计时。超限或取消时没有可用的半成品。普通构建、计时构建和重开索引在入口与汇总完成时都检查取消。空表没有逐行扣费，也会响应取消。已取消的重开请求在读取路径前返回 `cancelled`。
 
 ## 二、选项与代价
 
