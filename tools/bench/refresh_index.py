@@ -115,6 +115,14 @@ def _p95(values):
     return sorted(values)[(len(values) * 95 + 99) // 100 - 1]
 
 
+def _timed_p95(field, values):
+    # A short operation can fit between clock ticks. Keep those samples in
+    # the percentile, but an entirely unresolved v3 series has no timing.
+    if not any(values):
+        raise ValueError("no positive duration for " + field)
+    return _p95(values)
+
+
 def _identities(ids, size, seq):
     if (not isinstance(ids, list) or len(ids) != K
             or not all(type(n) is int and 0 <= n < size and n % 8 and (seq % 2 or n != 1)
@@ -142,7 +150,10 @@ def _profile(m, size):
         stages = sample.get("stages")
         for key, series in phases.items():
             series.append(_ns(stages, key))
-        if (sum(stages[k] for k in WINDOW) > sample["windowNs"]
+        elapsed = sum(stages[k] for k in WINDOW)
+        if not sample["windowNs"] or not elapsed:
+            raise ValueError("empty refresh timing window")
+        if (elapsed > sample["windowNs"]
                 or sum(stages[k] for k in INDEX) > stages["searchNs"]
                 or sum(stages[k] for k in PUBLISH) > stages["finishNs"]):
             raise ValueError("inconsistent refresh phase times")
@@ -183,17 +194,19 @@ def _profile(m, size):
                         raise ValueError("baseline overlap does not match reported identities")
                     matches[ef] += count
     denominator = UPDATES * PER_UPDATE * K
-    return dict(phaseP95Ns={key: _p95(series) for key, series in phases.items()},
-                authorityP95Ns=_p95(authoritative), exactP95Ns=_p95(durations[None]),
+    return dict(phaseP95Ns={key: _timed_p95(key, series) for key, series in phases.items()},
+                authorityP95Ns=_timed_p95("authorityNs", authoritative),
+                exactP95Ns=_timed_p95("exact", durations[None]),
                 exactStepsP95=_p95(steps[None]), exactChargedBytesP95=_p95(charged[None]),
-                widths=[dict(ef=ef, p95Ns=_p95(durations[ef]), stepsP95=_p95(steps[ef]),
+                widths=[dict(ef=ef, p95Ns=_timed_p95(f"ef={ef}", durations[ef]),
+                             stepsP95=_p95(steps[ef]),
                              chargedBytesP95=_p95(charged[ef]), matches=matches[ef],
                              denominator=denominator, recallAt10=matches[ef] / denominator)
                         for ef in WIDTHS])
 
 
 def summarize(m, suppliers=None, profile=None):
-    """Read v1/v2 or validate a v3 shared-query profile against the requested run."""
+    """Keep legacy v1/v2 windows. Only v3 measures phases and query timing series."""
     _expect(m, seed=42, k=K, ef=64, page=PAGE)
     version = m.get("version")
     if type(version) is not int or version not in (1, 2, 3):

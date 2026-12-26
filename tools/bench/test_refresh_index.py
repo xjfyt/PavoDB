@@ -201,6 +201,47 @@ class SupplierReport(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summarize(self.profile(size), size, True)
 
+    def test_v3_keeps_zero_ticks_but_requires_timed_refresh_windows(self):
+        m = self.shared_queries(128)
+        sample = m["samples"][-1]
+        sample["stages"].update(commitNs=0, staleNs=0, finalizeNs=0)
+        trial = sample["trials"][-1]
+        trial["authorityNs"] = 0
+        for run in trial["runs"]:
+            run["ns"] = 0
+        # Replacing 200 with 0 changes the 190th smallest value from 190 to 189.
+        self.assertEqual(summarize(m)["widths"][0]["p95Ns"], 189)
+
+        sample["stages"] = dict.fromkeys(sample["stages"], 0)
+        sample["stages"]["commitNs"] = 1  # outside the lag window
+        for window in (0, 100):
+            sample["windowNs"] = window
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "timing window"):
+                summarize(m)
+        for legacy in (self.report, self.profile(128)):
+            for sample in legacy["samples"]:
+                sample["windowNs"] = 0
+            self.assertEqual(summarize(legacy)["windowP95Ns"], 0)
+
+    def test_v3_rejects_individual_untimed_series(self):
+        m = self.shared_queries(128)
+        for key in ("commitNs", "replayNs", "hnswNs", "publishNs", "authorityNs",
+                    "exact", "ef=16", "ef=64", "ef=256"):
+            bad = deepcopy(m)
+            for sample in bad["samples"]:
+                if key in sample["stages"]:
+                    sample["stages"][key] = 0
+                    continue
+                for trial in sample["trials"]:
+                    if key == "authorityNs":
+                        trial[key] = 0
+                    else:
+                        for run in trial["runs"]:
+                            if key == ("exact" if run["ef"] is None else f"ef={run['ef']}"):
+                                run["ns"] = 0
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "duration for " + key):
+                summarize(bad)
+
     def test_inconsistent_or_downgraded_profiles_fail(self):
         m = self.shared_queries(128)
         for key, value in (("querySeed", 42), ("querySha256", "a" * 64),
