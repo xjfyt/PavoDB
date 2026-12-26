@@ -13,7 +13,7 @@ class Measurements(unittest.TestCase):
     def test_worker_status_and_output(self):
         with tempfile.TemporaryDirectory() as temp:
             metrics, output, diagnostic = execute(
-                [sys.executable, "-c", "print(input()); raise SystemExit(7)"],
+                [sys.executable, "-I", "-S", "-c", "print(input()); raise SystemExit(7)"],
                 temp, script="received")
             self.assertEqual((metrics["exit"], output.strip(), diagnostic), (7, b"received", ""))
             if sys.platform in ("linux", "win32"):

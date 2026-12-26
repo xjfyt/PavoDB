@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import workload_process
 
@@ -12,9 +13,11 @@ class StreamFiles(unittest.TestCase):
     def test_utf8_input_and_output(self):
         script = "图🦚\n"
         echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
-        with tempfile.TemporaryDirectory() as root:
+        # Only the fixture may write to the measured streams. Even a verbose
+        # parent and a site directory with startup hooks must not add bytes.
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", PYTHONVERBOSE="1"):
             metrics, data, error = workload_process.execute(
-                [sys.executable, "-c", echo], root, script=script, timeout=10)
+                [sys.executable, "-I", "-S", "-c", echo], root, script=script, timeout=10)
         self.assertEqual((metrics["exit"], data, error), (0, script.encode(), ""))
         count = len(script.encode())
         self.assertEqual(metrics["streamFileBytes"],
@@ -25,7 +28,7 @@ class StreamFiles(unittest.TestCase):
                 "sys.stderr.buffer.write(b'x' * 5000); sys.exit(7)")
         with tempfile.TemporaryDirectory() as root:
             metrics, data, error = workload_process.execute(
-                [sys.executable, "-c", fail], root, timeout=10)
+                [sys.executable, "-I", "-S", "-c", fail], root, timeout=10)
         self.assertEqual((metrics["exit"], data, error), (7, b"out", "x" * 4096))
         self.assertEqual(metrics["streamFileBytes"],
                          dict(stdin=0, stdout=3, stderr=5000, total=5003))
@@ -77,7 +80,6 @@ raise SystemExit(result.returncode)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux accounting")
     def test_reaped_child_io(self):
-        from unittest.mock import patch
         original = workload_process.io_sample
 
         def zombie_denied(path):
