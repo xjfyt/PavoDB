@@ -1,11 +1,13 @@
 """Exercise disk write errors over real pipes with a scripted local peer."""
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
-from pavodb import DiskSession, PavoError
+from pavodb import DiskSession, PavoError, Session
 
 
 PEER = """
@@ -22,6 +24,32 @@ for line in sys.stdin:
         sys.exit(1)
 """
 STORAGE = {"type": "error", "code": "storage", "message": "write failed"}
+
+
+class RunnerCommitErrors(unittest.TestCase):
+    def test_storage_failure_at_write_commit_is_conservatively_unknown(self):
+        for read_only, stage, unknown in [(False, "storage", True), (True, "storage", False),
+                                          (False, "constraint", False)]:
+            with self.subTest(read_only=read_only, stage=stage):
+                suffix = ".exe" if os.name == "nt" else ""
+                default = Path(__file__).resolve().parents[2] / "target/debug" / ("pavo-runner" + suffix)
+                with Session(runner=os.environ.get("PAVO_RUNNER", default)) as db:
+                    rpc = db._rpc
+
+                    def lose_ack(op, **fields):
+                        reply = rpc(op, **fields)
+                        if op == "commit":
+                            raise PavoError(stage, "simulated failure")
+                        return reply
+
+                    with patch.object(db, "_rpc", lose_ack), self.assertRaises(PavoError) as failure:
+                        with db.transaction(read_only=read_only):
+                            if not read_only:
+                                db.query("CREATE NODE TABLE V(id INT64 PRIMARY KEY)")
+                    self.assertEqual(failure.exception.stage, stage)
+                    self.assertIs(failure.exception.commit_unknown, unknown)
+                    with self.assertRaisesRegex(RuntimeError, "closed"):
+                        db.query("RETURN 1")
 
 
 class DiskWriteErrors(unittest.TestCase):

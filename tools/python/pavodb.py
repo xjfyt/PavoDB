@@ -359,6 +359,13 @@ class Session(_Child):
         else:
             try:
                 self._rpc("commit")
+            except PavoError as error:
+                self._dispose()
+                # The ordinary runner has no per-commit outcome field. A
+                # storage error alone cannot prove a write was rolled back.
+                if not read_only and error.stage == "storage" and not error.commit_unknown:
+                    raise PavoError(error.stage, error.message, commit_unknown=True) from error
+                raise
             except BaseException:
                 self._dispose()
                 raise
