@@ -222,3 +222,46 @@ fn top_k_ties_and_fusion_match_exhaustive_search() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn signed_zero_order_before_truncation_and_in_rank_fusion() -> Result<()> {
+    let mut s = Database::memory().session();
+    s.execute(
+        "CREATE NODE TABLE Doc(id INT64 PRIMARY KEY,name STRING,embedding STRING)",
+        Params::new(),
+    )?;
+    // Physical IDs 1..4. The text-only document offsets all vector positions.
+    s.execute(
+        "CREATE (:Doc {id:40,name:'echo'}), (:Doc {id:30,embedding:'[-0.0,-1]'}),
+                (:Doc {id:20,embedding:'[0,1]'}), (:Doc {id:10,embedding:'[0,1]'})",
+        Params::new(),
+    )?;
+    let b = Budget::default();
+    let index = s.build_search_index("Doc", &["name"], Some("embedding"), &b)?;
+    // Full-width traversal ties signed zeros. Vector output ranks +0 first,
+    // then physical ID. Truncating before the final sort would keep ID 2.
+    let top = s.search_index(&index, opt(json!({"vector":[1,0],"ef":3,"topK":1})), &b)?;
+    assert_eq!(top.rows.len(), 1);
+    assert_eq!(top.rows[0][0], 3);
+    assert_eq!(
+        top.rows[0][1].as_f64().unwrap().to_bits(),
+        0.0_f64.to_bits()
+    );
+
+    // RRF uses channel ranks. Text ID 1 and vector ID 2 both rank first.
+    let fused = s.search_index(
+        &index,
+        opt(json!({"query":"echo","vector":[1,0],"ef":3,"topK":2})),
+        &b,
+    )?;
+    assert_eq!(fused.rows.len(), 2);
+    assert_eq!(fused.rows[0][0], 1);
+    assert_eq!(fused.rows[1][0], 2);
+    assert_eq!(fused.rows[0][1], fused.rows[1][1]);
+    assert!(fused.rows[0][3].is_null() && fused.rows[1][2].is_null());
+    assert_eq!(
+        fused.rows[1][3].as_f64().unwrap().to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    Ok(())
+}
