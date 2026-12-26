@@ -71,7 +71,7 @@ try {
 
 在 Node.js 24+ 上使用同版本 `pavo` 打开已有索引的 v2 文件。每次请求默认超时 120 秒。一次只允许一个请求，提前退出迭代时等待取消应答。
 
-`query` 收齐所有批次并核对结束帧后才返回。用 `pages` 逐批读取时，正常迭代结束前的行都是暂定结果。中途报错请丢弃已收批次。查询每页 1 至 4096 行，空集保留一批列头。`explain: true` 始终单批返回计划，不受查询页长限制。
+`query` 收齐所有批次并核对结束帧后才返回。用 `pages` 逐批读取时，正常迭代结束前的行都是暂定结果。中途报错请丢弃已收批次。查询每页 1 至 4096 行，空集保留一批列头。`explain: true` 始终单批返回计划，计划行数可以超过指定页长。页长参数仍须为 1 至 4096。
 
 分页必须保持列名和顺序，结束帧的版本须匹配所读快照。缺少首批、列变化、批次越界、版本不符或提前退出时未收到有效取消确认，客户端报 `transport` 并关闭会话。请求超时仍报 `timeout`。正常取消和明确的 `budget` 错误后可以继续查询。
 
@@ -90,7 +90,7 @@ try {
 } finally { await db.close(); }
 ```
 
-默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、第二页取消后再查、预算耗尽、执行计划、读键计数、快照和持久化重开。
+默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、第二页取消后再查、预算耗尽、执行计划、读键计数、快照和持久化重开。对照脚本另提供一份可丢弃的文件，由独立 Node 测试进程在解码前丢弃实际写回复。两行写入分别覆盖末键无效与整批提交，两种情况均须报告 `commitUnknown`，停用旧会话，再从重开结果判断实际状态。只在该进程串行测试期间临时替换一次回复处理，客户端库本身没有故障开关。
 
 ### 1、在同一次读取中收集统计
 
@@ -115,4 +115,4 @@ try {
 } finally { await db.close(); }
 ```
 
-分页时提供 `onProfile(report, revision)` 即开启统计。回调只接收已核对的终帧。正常完成时 `report.complete` 为真。提前取消或执行失败时为假，修订为 `null`，需要丢弃暂存行。带报告的执行错误是 `PavoError` 的子类 `ProfileError`。类型 `DiskProfile`、`ProfiledResult` 与 `OpenAudit` 见 [disk.ts](disk.ts)。缺少必要统计、完成行数或页数与实收不符、计时矛盾均按传输失败处理。统计与 `explain: true` 互斥。
+分页时提供 `onProfile(report, revision)` 即开启统计。`pages` 或 `query` 启用 `timing: true` 时须同时提供 `onProfile`。逐页消费以及等待下一次迭代的时间计入 `consumerNs`。回调只接收已核对的终帧。正常完成时 `report.complete` 为真。提前取消或执行失败时为假，修订为 `null`，需要丢弃暂存行。带报告的执行错误是 `PavoError` 的子类 `ProfileError`。类型 `DiskProfile`、`ProfiledResult` 与 `OpenAudit` 见 [disk.ts](disk.ts)。缺少必要统计、完成行数或页数与实收不符、计时矛盾均按传输失败处理。统计与 `explain: true` 互斥。

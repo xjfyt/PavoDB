@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from unittest.mock import patch
 import shutil
 import subprocess
 import tempfile
@@ -80,13 +81,49 @@ def catalog(cli, path):
     return result
 
 
+def discard_receipt(cli, path, target):
+    """Mask exactly one real response at the decoder boundary on a disposable file."""
+    replies = []
+    with DiskSession(path, cli=cli, write=True) as writer:
+        send = writer._exchange
+
+        def intercept(op, data, decode):
+            def discard(frame):
+                replies.append(frame)
+                return decode(b"")
+
+            if op != "set":
+                raise RuntimeError("unexpected request while discarding set reply")
+            return send(op, data, discard)
+
+        updates = [{"key": 2, "value": 41}, {"key": target, "value": 31}]
+        with patch.object(writer, "_exchange", intercept):
+            try:
+                writer.set("V", "score", updates)
+            except PavoError as error:
+                stage, unknown = error.stage, error.commit_unknown
+            else:
+                raise RuntimeError("missing receipt treated as success")
+        if writer._proc is not None or len(replies) != 1:
+            raise RuntimeError("request repeated or connection not retired")
+    # The harness can inspect the actual response. The client never received it.
+    reply = json.loads(replies[0])
+    with DiskSession(path, cli=cli, write=True) as recovered:
+        rows = recovered.query(ALL).rows
+    return dict(stage=stage, unknown=unknown, actual=reply["type"], code=reply.get("code"),
+                changed=reply.get("changed"), rows=rows)
+
+
 def check(cli):
     with tempfile.TemporaryDirectory() as tmp:
         a, b = [Path(tmp) / (s + "图🦚.pavo") for s in ("py", "ts")]
         seed(cli, a)
-        shutil.copyfile(a, b)
+        c, d = [Path(tmp) / f"{kind}-lost.pavo" for kind in ("py", "ts")]
+        for path in (b, c, d):
+            shutil.copyfile(a, path)
         py = catalog(cli, a)
-        raw = subprocess.check_output(["node", TS, cli, b], timeout=90,
+        py["lost"] = [discard_receipt(cli, c, key) for key in (999, 3)]
+        raw = subprocess.check_output(["node", TS, cli, b, d], timeout=90,
                                       input=json.dumps(dict(all=ALL, point=POINT)).encode())
         ts = json.loads(raw, object_hook=lambda o: int(o["i64"]) if list(o) == ["i64"] else o)
         # Exact JSON type comparison (Python considers true == 1).
@@ -100,6 +137,13 @@ def check(cli):
                 and py["revision"] == py["changed"] == py["audits"] == 1
                 and (py["denied"], py["missing"], py["budget"]) == ("transaction", "bind", "budget")):
             raise RuntimeError(py)
+        changed = [rows[0], [2, "B", 41, False], [3, "C", 31, None]]
+        expected = [
+            dict(stage="transport", unknown=True, actual="error", code="bind", changed=None, rows=rows),
+            dict(stage="transport", unknown=True, actual="done", code=None, changed=2, rows=changed),
+        ]
+        if json.dumps(py["lost"], sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise RuntimeError("incorrect outcome after missing write receipt")
         p = py["profiles"]
         [(cancel, revision)] = p["reports"]
         if not (p["audit"]["primaryKeys"] == 3 and p["interrupted"] == py["pages"][:2]
@@ -115,6 +159,10 @@ def check(cli):
             with DiskSession(path, cli=cli) as db:
                 if vars(db.query(POINT, {"id": 1})) != py["now"]:
                     raise RuntimeError("reopen mismatch")
+        for path in (c, d):
+            with DiskSession(path, cli=cli) as db:
+                if json.dumps(db.query(ALL).rows) != json.dumps(changed):
+                    raise RuntimeError("lost-receipt reopen mismatch")
         return py
 
 

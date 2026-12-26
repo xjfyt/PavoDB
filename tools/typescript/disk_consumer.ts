@@ -2,8 +2,9 @@
 import { DiskSession, PavoError } from "./pavodb.ts";
 import { ProfileError } from "./disk.ts";
 import { readFileSync } from "node:fs";
+import { Wire } from "./wire.ts";
 
-const [, , cli, path] = process.argv;
+const [, , cli, path, receiptFile] = process.argv;
 const { all, point } = JSON.parse(readFileSync(0, "utf8"));
 async function rejected(task: Promise<unknown>) {
   try { await task; } catch (e) {
@@ -40,6 +41,48 @@ async function profilesFor(db: DiskSession) {
   return {audit, interrupted, reports, scan: {...rows, profile: counts}, miss, failures};
 }
 
+// This helper runs serially in its own Node process. Preserve the actual response
+// for the harness but give the real client decoder an empty frame exactly once.
+async function discardReceipt(file: string, target: number) {
+  const db = await DiskSession.open({ cli, path: file, write: true });
+  const replies: Buffer[] = [];
+  let stage: string, unknown: boolean;
+  const send = Wire.prototype.exchange;
+  try {
+    Wire.prototype.exchange = function<T>(this: Wire, op: string, line: string,
+        decode: (bytes: Buffer) => T): Promise<T> {
+      if (op !== "set") throw new Error("unexpected request while discarding set reply");
+      return send.call(this, op, line, (frame: Buffer) => {
+        replies.push(frame);
+        return decode(Buffer.alloc(0));
+      }) as Promise<T>;
+    };
+    try {
+      await db.set("V", "score", [{key: 2, value: 41}, {key: target, value: 31}]);
+      throw new Error("missing receipt treated as success");
+    } catch (error) {
+      if (!(error instanceof PavoError)) throw error;
+      stage = error.stage;
+      unknown = error.commitUnknown;
+    } finally {
+      Wire.prototype.exchange = send;
+    }
+    if (replies.length !== 1 || await rejected(db.info()) !== "transport") {
+      throw new Error("request repeated or connection not retired");
+    }
+  } finally { await db.close(); }
+  const reply = JSON.parse(replies[0].toString("utf8"));
+  const recovered = await DiskSession.open({ cli, path: file, write: true });
+  try {
+    const {rows} = await recovered.query(all);
+    return {stage, unknown, actual: reply.type, code: reply.code ?? null,
+      changed: reply.changed ?? null, rows};
+  } finally { await recovered.close(); }
+}
+
+const lost = receiptFile
+  ? [await discardReceipt(receiptFile, 999), await discardReceipt(receiptFile, 3)] : undefined;
+
 const read = await DiskSession.open({ cli, path, profileOpen: true });
 const updates = [{ key: 1, value: 9223372036854775806n }];
 try {
@@ -70,7 +113,7 @@ try {
     await writer.unpin();
     const {audits} = await writer.info();
     console.log(JSON.stringify({scan, denied, missing, pages, first, after, budget,
-      recovered, plan, revision, changed, before, now, audits, profiles},
+      recovered, plan, revision, changed, before, now, audits, profiles, lost},
       (_, v) => typeof v === "bigint" ? {i64: String(v)} : v));
   } finally { await writer.close(); }
 } finally { await read.close(); }

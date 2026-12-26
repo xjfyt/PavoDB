@@ -79,7 +79,7 @@ with DiskSession("graph.pavo", cli="target/release/pavo") as db:
             break  # 离开上下文时取消后续批次
 ```
 
-`query` 收齐所有批次并核对结束帧后才返回。用 `pages` 逐批读取时，正常迭代结束前的行都是暂定结果。中途报错请丢弃已收批次。查询每页 1 至 4096 行，空集保留一批列头。`explain=True` 始终单批返回计划，不受查询页长限制。
+`query` 收齐所有批次并核对结束帧后才返回。用 `pages` 逐批读取时，正常迭代结束前的行都是暂定结果。中途报错请丢弃已收批次。查询每页 1 至 4096 行，空集保留一批列头。`explain=True` 始终单批返回计划，计划行数可以超过指定页长。页长参数仍须为 1 至 4096。
 
 分页必须保持列名和顺序，结束帧的版本须匹配所读快照。缺少首批、列变化、批次越界、版本不符或提前退出时未收到有效取消确认，客户端报 `transport` 并关闭会话。请求超时仍报 `timeout`。正常取消和明确的 `budget` 错误后可以继续查询。
 
@@ -104,11 +104,13 @@ with DiskSession("graph.pavo", cli="target/release/pavo", profile_open=True) as 
                 break
 ```
 
-分页时提供 `on_profile(report, revision)` 即开启统计。退出上下文后，回调只接收已核对的终帧。正常完成时 `report["complete"]` 为真。提前取消或执行失败时为假，修订为 `None`，需要丢弃暂存行。执行出错时可查 `PavoError.profile`，未收到有效报告时为 `None`。缺少必要统计、完成行数或页数与实收不符、计时矛盾均按传输失败处理。统计与 `explain=True` 互斥。
+分页时提供 `on_profile(report, revision)` 即开启统计。`pages` 或 `query` 启用 `timing=True` 时须同时提供 `on_profile`。逐页消费以及等待下一次迭代的时间计入 `consumerNs`。退出上下文后，回调只接收已核对的终帧。正常完成时 `report["complete"]` 为真。提前取消或执行失败时为假，修订为 `None`，需要丢弃暂存行。执行出错时可查 `PavoError.profile`，未收到有效报告时为 `None`。缺少必要统计、完成行数或页数与实收不符、计时矛盾均按传输失败处理。统计与 `explain=True` 互斥。
 
 ### 2、跨客户端对照与快照
 
-[客户端对照](check_disk_clients.py)使用合成目录和 Node 24，逐项核对查询、计划、参数、分页、第二页取消、执行统计、写后读与错误恢复。下列[查看器](inspect_disk.py)把查询文本、结果和可折叠执行计划保存在本地 HTML，默认截取前 100 行。文件包含真实数据，保留在可信目录中。Windows 给程序名加 `.exe`。
+[客户端对照](check_disk_clients.py)使用合成目录和 Node 24，逐项核对查询、计划、参数、分页、第二页取消、执行统计、写后读与错误恢复。另取两份副本，分别在 Python 和 TypeScript 中让真实命令行先处理双行写请求，再向客户端解码器交付空帧。一次请求的第二个键不存在，另一次两行均可更新。两端都须将状态记作未知并停用原连接，重开分别读到全部旧值与全部新值。写进程在尚未读取回执时被中断的结果另见[恢复演练](../../docs/05-maintenance/02-recovery.md)。
+
+下列[查看器](inspect_disk.py)把查询文本、结果和可折叠执行计划保存在本地 HTML，默认截取前 100 行。文件包含真实数据，保留在可信目录中。Windows 给程序名加 `.exe`。
 
 ```bash
 python3 tools/python/check_disk_clients.py --cli target/release/pavo
