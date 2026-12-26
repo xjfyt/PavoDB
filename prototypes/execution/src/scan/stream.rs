@@ -24,6 +24,14 @@ pub enum StreamAccess<'a> {
     },
 }
 
+/// Fused operators can distinguish passing the residual filter from actually
+/// producing a row, even when a slice, aggregate or bounded sort follows.
+#[derive(Clone, Copy)]
+pub enum StreamEvent {
+    Matched,
+    Produced,
+}
+
 struct Root<'a> {
     label: String,
     key: Cow<'a, Value>,
@@ -173,7 +181,7 @@ impl<'a> StreamMatch<'a> {
             columns: vec!["operator".into(), "detail".into(), "estimatedReads".into()],
             rows: Vec::new(),
         };
-        let mut step = |operator: &str, detail: &str, estimate: Option<u64>| -> Result<()> {
+        let step = |operator: &str, detail: &str, estimate: Option<u64>| -> Result<()> {
             budget.charge(
                 operator
                     .len()
@@ -185,9 +193,23 @@ impl<'a> StreamMatch<'a> {
                 .push(vec![json!(operator), json!(detail), json!(estimate)]);
             Ok(())
         };
+        self.describe(access, indexed, nodes, edges, step)?;
+        Ok(output)
+    }
+
+    /// Describe the physical operators without running or charging a second
+    /// statement. Only the initial access and its hops visit storage.
+    pub fn describe(
+        &self,
+        access: StreamAccess<'_>,
+        indexed: bool,
+        nodes: u64,
+        edges: u64,
+        mut step: impl FnMut(&str, &str, Option<u64>) -> Result<()>,
+    ) -> Result<()> {
         if self.take == 0 {
             step("Empty", "", Some(0))?;
-            return Ok(output);
+            return Ok(());
         }
         match access {
             StreamAccess::Scan(label) => step("NodeScan", label.unwrap_or("*"), Some(nodes))?,
@@ -220,7 +242,7 @@ impl<'a> StreamMatch<'a> {
         if p.skip.is_some() || p.limit.is_some() {
             step("Slice", "", None)?;
         }
-        Ok(output)
+        Ok(())
     }
 
     pub fn direction(&self, depth: usize) -> Option<Direction> {
@@ -261,7 +283,22 @@ impl<'a> StreamMatch<'a> {
         budget: &Budget,
         source: impl FnOnce() -> Result<I>,
         batch_rows: usize,
+        consume: impl FnMut(Output) -> Result<()>,
+    ) -> Result<()>
+    where
+        I: Iterator<Item = Result<Value>>,
+    {
+        self.project_observed(budget, source, batch_rows, consume, |_| {})
+    }
+
+    /// Same execution loop as ordinary batches, with statement-local progress.
+    pub fn project_observed<I>(
+        &self,
+        budget: &Budget,
+        source: impl FnOnce() -> Result<I>,
+        batch_rows: usize,
         mut consume: impl FnMut(Output) -> Result<()>,
+        observe: impl Fn(StreamEvent),
     ) -> Result<()>
     where
         I: Iterator<Item = Result<Value>>,
@@ -292,10 +329,13 @@ impl<'a> StreamMatch<'a> {
             if !compatible(node, &self.target.label, &self.props) {
                 return Ok(false);
             }
-            match &self.plan.predicate {
-                Some(p) => Ok(p.evaluate(node, budget)? == Some(true)),
-                None => Ok(true),
+            if let Some(p) = &self.plan.predicate
+                && p.evaluate(node, budget)? != Some(true)
+            {
+                return Ok(false);
             }
+            observe(StreamEvent::Matched);
+            Ok(true)
         };
         let (skip, take) = (self.skip, self.take);
         match &self.plan.scan {
@@ -310,7 +350,9 @@ impl<'a> StreamMatch<'a> {
                         count += 1;
                     }
                 }
-                send(count_output(count, columns, budget)?)
+                let batch = count_output(count, columns, budget)?;
+                observe(StreamEvent::Produced);
+                send(batch)
             }
             Scan::Project(_, keys) => {
                 let mut rows = Vec::new();
@@ -320,6 +362,7 @@ impl<'a> StreamMatch<'a> {
                 // Never reserve based on an unchecked user-supplied batch size.
                 let mut emitted = 0usize;
                 let mut push = |row| -> Result<()> {
+                    observe(StreamEvent::Produced);
                     rows.push(row);
                     emitted += 1;
                     if rows.len() == batch_rows {

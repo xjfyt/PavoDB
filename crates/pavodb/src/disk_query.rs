@@ -8,6 +8,10 @@ use pavodb_language::Parsed;
 use std::borrow::Cow;
 use std::path::Path;
 
+mod profile;
+use profile::Trace;
+pub use profile::{DiskOperator, DiskProfile, DiskReads, DiskTiming};
+
 /// A read-only Cypher subset over one closed v2 file. Scans decode input
 /// incrementally. Choose materialized output or bounded batches. Unsupported
 /// statements fail rather than falling back to an unbounded in-memory open.
@@ -111,7 +115,9 @@ impl SnapshotQuery<'_> {
     /// filtered and skipped inputs, as well as projected values.
     pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
         self.with_plan(query, &params, budget, |plan, budget| {
-            let output = plan.project(budget, || self.candidates(plan, budget))?;
+            let output = plan.project(budget, || {
+                self.candidates(plan, plan.access(self.0.property_indexes()), budget, None)
+            })?;
             budget.check()?;
             Ok(output)
         })
@@ -132,7 +138,7 @@ impl SnapshotQuery<'_> {
         self.with_plan(query, &params, budget, |plan, budget| {
             plan.project_batches(
                 budget,
-                || self.candidates(plan, budget),
+                || self.candidates(plan, plan.access(self.0.property_indexes()), budget, None),
                 batch_rows,
                 consume,
             )
@@ -142,27 +148,28 @@ impl SnapshotQuery<'_> {
     fn candidates<'a>(
         &'a self,
         plan: &'a StreamMatch<'_>,
+        access: StreamAccess<'a>,
         budget: &'a Budget,
+        trace: Option<&'a Trace>,
     ) -> Result<Box<dyn Iterator<Item = Result<Value>> + 'a>> {
-        match plan.access(self.0.property_indexes()) {
-            StreamAccess::Scan(_) => Ok(Box::new(self.0.scan(RecordKind::Node, 0, budget)?)),
+        let reader = self.0.access(budget, trace.map(|t| t.open(0)));
+        match access {
+            StreamAccess::Scan(_) => Ok(Box::new(reader.scan(RecordKind::Node, 0)?)),
             StreamAccess::Property {
                 label,
                 field,
                 value,
                 ..
-            } => Ok(Box::new(
-                self.0.seek_property(label, field, value, 0, budget)?,
-            )),
+            } => Ok(Box::new(reader.seek_property(label, field, value, 0)?)),
             StreamAccess::Primary(label, key) => {
-                let root = self.0.get_by_primary_key(label, key, budget)?;
+                let root = reader.get_by_primary_key(label, key)?;
                 let Some(direction) = plan.direction(0) else {
                     return Ok(Box::new(root.into_iter().map(Ok)));
                 };
                 let Some(node) = root else {
                     return Ok(Box::new(std::iter::empty()));
                 };
-                let first = self.expand(node, direction, 0, plan, budget)?;
+                let first = self.expand(node, direction, 0, plan, budget, trace)?;
                 let Some(second) = plan.direction(1) else {
                     return Ok(Box::new(first));
                 };
@@ -170,7 +177,7 @@ impl SnapshotQuery<'_> {
                 // range open instead of silently discarding that path.
                 Ok(Box::new(first.flat_map(move |entry| {
                     let (rows, error) = match entry
-                        .and_then(|middle| self.expand(middle, second, 1, plan, budget))
+                        .and_then(|middle| self.expand(middle, second, 1, plan, budget, trace))
                     {
                         Ok(rows) => (Some(rows), None),
                         Err(e) => (None, Some(Err(e))),
@@ -188,11 +195,13 @@ impl SnapshotQuery<'_> {
         depth: usize,
         plan: &'a StreamMatch<'_>,
         budget: &'a Budget,
+        trace: Option<&'a Trace>,
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
         let id = node["_id"]
             .as_u64()
             .ok_or_else(|| Error::new("storage", "invalid node identity"))?;
-        let neighbors = self.0.checked_neighbors(id, direction, 0, budget)?;
+        let reader = self.0.access(budget, trace.map(|t| t.open(depth + 1)));
+        let neighbors = reader.checked_neighbors(id, direction, 0)?;
         Ok(neighbors.filter_map(move |entry| match entry {
             Ok((edge, node)) => plan.accepts_hop(depth, &edge, &node).then_some(Ok(node)),
             Err(e) => Some(Err(e)),

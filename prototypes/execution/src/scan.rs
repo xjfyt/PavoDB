@@ -6,7 +6,7 @@ use expr::order;
 mod predicate;
 mod stream;
 use predicate::Predicate;
-pub use stream::{StreamAccess, StreamMatch, read_match_stream};
+pub use stream::{StreamAccess, StreamEvent, StreamMatch, read_match_stream};
 
 struct Plan<'a> {
     projection: &'a Projection,

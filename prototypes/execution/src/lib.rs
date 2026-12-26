@@ -8,7 +8,8 @@ mod traversal;
 pub use traversal::{pattern_operator, start_operator};
 mod scan;
 pub use scan::{
-    StreamAccess, StreamMatch, read_match_stream, scan_operator, scan_operator_with_context,
+    StreamAccess, StreamEvent, StreamMatch, read_match_stream, scan_operator,
+    scan_operator_with_context,
 };
 mod updates;
 mod writes;

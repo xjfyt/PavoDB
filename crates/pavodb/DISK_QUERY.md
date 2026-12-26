@@ -8,7 +8,7 @@
 
 开发预览版 `pavodb::DiskQuery` 显式打开已关闭的 v2 文件。它持有只读句柄，复用同一快照的目录、绑定规则和记录校验。语句使用参数绑定，缺失参数报错。完成后释放句柄才能重新打开写者。
 
-启用 [`temporal`](../../prototypes/execution/TEMPORAL.md) 后，`explain`、`execute` 和 `execute_batches` 每次调用各自开始一条语句。该次调用的事务时刻与语句时刻一致，编译计划、分页求值和执行共用同一次采样。重复传入同一个预算会保留累计用量和取消状态，不继承上次调用的时刻。
+启用 [`temporal`](../../prototypes/execution/TEMPORAL.md) 后，`explain`、`execute`、`execute_batches`、`profile` 和 `profile_batches` 每次调用各自开始一条语句。该次调用的事务时刻与语句时刻一致，编译计划、分页求值和执行共用同一次采样。重复传入同一个预算会保留累计用量和取消状态，不继承上次调用的时刻。
 
 ```rust
 use pavodb::{Budget, Database, DiskQuery, Params, Result, json};
@@ -145,3 +145,37 @@ fn consume(reader: &DiskQuery, budget: &Budget) -> Result<usize> {
 ```bash
 cargo test --locked -p pavodb --test disk_query --test disk_plans --test disk_batches --test filtered_scans --test snapshot_query --test numeric_patterns
 ```
+
+## 五、只读执行统计
+
+开发预览版增加实验入口 `DiskQuery::profile` 和 `profile_batches`。借用读取器或固定快照得到的 `SnapshotQuery` 提供相同方法。[执行统计](src/disk_query/profile.rs)与结果共用一次绑定和一次执行。仅需看计划时继续用 `explain`。既有执行入口不采集读数或逐行时间。
+
+```rust
+use pavodb::{Budget, DiskProfile, DiskQuery, Output, Params, Result};
+
+fn measured(reader: &DiskQuery) -> Result<Output> {
+    let mut report = DiskProfile::default();
+    let result = reader.profile(
+        "MATCH (v:V {id:1}) RETURN v.id",
+        Params::new(), &Budget::default(), &mut report,
+    );
+    eprintln!("{}", report.to_json());
+    result
+}
+```
+
+`profile_batches` 在预算参数后依次接收批大小、`&mut DiskProfile` 和消费回调。每次调用重置统计，保留计时选择。只有返回 `Ok` 且 `complete` 为真时才可使用完整结果。取消、绑定失败、超限或回调报错均保留原错误阶段和不完整统计。执行前失败可能没有算子。
+
+| JSON 字段 | 计量口径 |
+|---|---|
+| `operators` | 依次列出与 `explain` 一致的 `operator`、`detail`、`estimatedReads`。估计为单次访问的候选读取量，未知为 `null` |
+| `calls`、`actualReads` | 本次执行实际开启该层访问的次数，以及这些访问累计探测的主键、遍历的属性或邻接项、扫描的实体数。已建索引时，有效主键探测未命中记一次，属性或邻接范围为空记零次。不可能命中的错误类型可提前返回。`Empty` 两项均为零 |
+| `nodeRecords`、`edgeRecords` | 成功解码的节点、边记录。含端点核对和重复解码。端点复用时不重复计数。非访问算子的四项访问统计均为 `null` |
+| `matchedRows` | 到达末端且通过模式和过滤的行数，在跳过、取页、聚合和 `count(字段)` 排空值之前。无序 `LIMIT` 可能提前停止 |
+| `rows`、`batches` | 已交给消费回调的行数和批数，含消费失败的最后一批。成功的空结果为零行一批 |
+| `steps`、`bytes` | 本次执行成功扣除的工作步数与累计计费字节，包括绑定与重复列头。外层使用同一预算的其他请求不计入 |
+| `timing` | 默认 `null`。用 `DiskProfile::with_timing()` 额外采集纳秒计时 |
+
+`firstRowNs`、`lastRowNs` 是从本次解析前至产出首行、末行的时间，没有产出时为 `null`。排序须等待排序窗口完成。产出不代表已经凑齐一批或被接收。`elapsedNs` 含执行与同步回调，`consumerNs` 是其中回调的累计耗时。两者均不含打开文件、最终报告编码或回调以外的消费。计时和计数均有开销，`bytes` 不代表进程内存。访问统计不包含磁盘页、操作系统缓存或文件读取字节。
+
+[命令行](../../docs/11-hosts/00-overview.md)和[本地会话](../../docs/11-hosts/03-disk-session.md)输出相同的 `profile`。报告省略参数值和查询文本，但算子详情可能包含表名和字段名。公开前应复查。用[逐项回归](tests/disk_profile.rs)对照估计、实耗、精确预算和失败边界。

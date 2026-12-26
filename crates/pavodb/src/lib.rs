@@ -22,7 +22,7 @@ pub use import::{ImportMode, ImportRejection, ImportReport, ImportStatus};
 #[doc(hidden)]
 pub use json_input::check_json_integers;
 mod disk_query;
-pub use disk_query::{DiskQuery, SnapshotQuery};
+pub use disk_query::{DiskOperator, DiskProfile, DiskQuery, DiskReads, DiskTiming, SnapshotQuery};
 mod explain;
 mod migration;
 pub use migration::{
