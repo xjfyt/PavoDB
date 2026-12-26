@@ -13,9 +13,10 @@ from pavodb import DiskSession, PavoError, Session
 PEER = """
 import json, sys
 script = json.loads(sys.argv[1])
-for line in sys.stdin:
+sys.stdout.reconfigure(newline="\\n")
+for line in sys.stdin.buffer:
     op = json.loads(line)["op"]
-    if op == "info":
+    if op == "info" and not (isinstance(script, list) and script and script[0][0] == "info"):
         print('{"type":"done","revision":0}')
         continue
     if isinstance(script, list):
@@ -31,7 +32,8 @@ for line in sys.stdin:
     if "repeat" in reply:
         reply["rows"] *= reply.pop("repeat")
     stop = reply.pop("exitAfter", False)
-    print(json.dumps(reply))
+    pad_to = reply.pop("padTo", 0)
+    print(json.dumps(reply).ljust(pad_to))
     if stop:
         break
 """
@@ -123,16 +125,17 @@ class RunnerCommitErrors(unittest.TestCase):
 
 
 class DiskPeer(unittest.TestCase):
-    def peer(self, reply):
+    def peer(self, reply, *, profile_open=False):
         spawn = subprocess.Popen
 
         def start(args, **kwargs):
             self.assertEqual(args[1], "--disk-session")
+            self.assertIs("--profile-open" in args, profile_open)
             return spawn([sys.executable, "-I", "-S", "-u", "-c", PEER, json.dumps(reply)], **kwargs)
 
         # Only the SDK's ordinary file preflight touches this local test file.
         with patch("pavodb.subprocess.Popen", start):
-            db = DiskSession(__file__, cli=sys.executable, write=True, timeout=5)
+            db = DiskSession(__file__, cli=sys.executable, write=True, timeout=5, profile_open=profile_open)
         self.addCleanup(db.close)
         return db
 
@@ -226,6 +229,123 @@ class DiskReadPages(DiskPeer):
             self.assert_retired(db, proc, failure)
 
 
+STEP = dict(operator="NodeScan", detail="V", estimatedReads=2, calls=1, actualReads=1,
+            nodeRecords=1, edgeRecords=0)
+PROFILE = dict(complete=True, operators=[STEP], rows=1, matchedRows=1, batches=1,
+               steps=5, bytes=49, timing=None)
+TIMING = dict(firstRowNs=1, lastRowNs=2, consumerNs=3, elapsedNs=5)
+
+
+class DiskProfiles(DiskPeer):
+    def test_disk_frame_limits_exclude_lf_and_count_utf8_bytes(self):
+        mib = 1024 * 1024
+        req = dict(op="profile", query="图", params={}, batchRows=256, pinned=False, timing=False)
+        size = len(json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode())
+        query = req["query"] + "x" * (mib - size)
+        exact = dict(DONE, profile=PROFILE, padTo=16 * mib)
+        script = [("profile", BATCH), ("next", exact),
+                  ("profile", BATCH), ("next", dict(exact, padTo=16 * mib + 1))]
+        with self.peer(script) as db:
+            with self.assertRaisesRegex(ValueError, "exceeds 1 MiB"):
+                db.profile(query + "x")
+            self.assertEqual(db.profile(query).profile, PROFILE)
+            observed = []
+            with self.assertRaises(PavoError) as failure:
+                db.query("q", on_profile=lambda *args: observed.append(args))
+            self.assertEqual(failure.exception.stage, "transport")
+            self.assertEqual(observed, [])
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                db.info()
+
+    def test_conflicting_replies_never_invoke_a_profile_callback(self):
+        success = dict(DONE, profile=PROFILE)
+        partial = dict(PROFILE, complete=False)
+        for page, reply in [
+                (BATCH, dict(success, code="budget", message="limit")),
+                (BATCH, dict(success, changed=0, encodedBytes=0)),
+                (BATCH, dict(success, rows=[])),
+                (BATCH, dict(success, complete=False)),
+                (BATCH, dict(BUDGET, revision=0, profile=partial)),
+                (dict(BATCH, error="failed"), success)]:
+            with self.subTest(page=page, reply=reply), self.peer([("profile", page), ("next", reply)]) as db:
+                observed = []
+                with self.assertRaises(PavoError) as failure:
+                    db.query("q", on_profile=lambda *args: observed.append(args))
+                self.assertEqual(failure.exception.stage, "transport")
+                self.assertFalse(failure.exception.commit_unknown)
+                self.assertEqual(observed, [])
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    db.info()
+
+    def test_success_cancellation_and_error_are_scoped_to_one_operation(self):
+        partial = dict(PROFILE, complete=False, rows=2, matchedRows=2, batches=2)
+        cancel = dict(type="error", code="cancelled", message="cancelled", profile=partial)
+        timed = dict(PROFILE, timing=TIMING)
+        script = [("profile", BATCH), ("next", BATCH), ("cancel", cancel),
+                  ("profile", BATCH), ("next", dict(DONE, profile=timed)),
+                  ("profile", BATCH), ("next", dict(BUDGET, profile=partial)),
+                  ("query", EMPTY), ("next", DONE)]
+        with self.peer(script) as db:
+            observed = []
+            with db.pages("q", page_size=1, on_profile=lambda *p: observed.append(p)) as pages:
+                next(pages).rows.clear()
+                next(pages).columns.reverse()
+                self.assertEqual(observed, [])
+            self.assertEqual(observed, [(partial, None)])
+            result = db.profile("q", timing=True)
+            self.assertEqual((result.rows, result.revision, result.profile), (BATCH["rows"], 0, timed))
+            # A callback for the next page exceeds the transport frame limit.
+            with self.assertRaises(PavoError) as error:
+                db.profile("q", page_size=1)
+            self.assertEqual((error.exception.stage, error.exception.profile), ("budget", partial))
+            self.assertEqual(db.query("empty").rows, [])
+
+    def test_inconsistent_success_never_reaches_the_caller(self):
+        invalid = [dict(complete=False), dict(rows=True), dict(batches=2), dict(bytes=-1),
+                   dict(steps=6), dict(bytes=50), dict(operators=[]), dict(operators=[dict(STEP, calls=None)]),
+                   dict(timing=dict(TIMING, firstRowNs=3)), dict(timing=dict(TIMING, consumerNs=6))]
+        replies = [DONE, dict(DONE, revision=1, profile=PROFILE)]
+        replies.extend(dict(DONE, profile=dict(PROFILE, **edits)) for edits in invalid)
+        for reply in replies:
+            timed = bool(reply.get("profile", {}).get("timing"))
+            with self.subTest(reply=reply), self.peer([("profile", BATCH), ("next", reply)]) as db:
+                with self.assertRaises(PavoError) as failure:
+                    db.profile("q", timing=timed, steps=5, byte_limit=49)
+                self.assertEqual(failure.exception.stage, "transport")
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    db.info()
+
+    def test_malformed_cancellation_cannot_deliver_a_successful_report(self):
+        cancel = dict(type="error", code="cancelled", message="cancelled")
+        for reply in [cancel, dict(cancel, profile=PROFILE), dict(cancel, profile=dict(PROFILE, complete=False, rows=0))]:
+            with self.peer([("profile", BATCH), ("cancel", reply)]) as db:
+                observed = []
+                with self.assertRaises(PavoError) as failure:
+                    with db.pages("q", on_profile=lambda *p: observed.append(p)) as pages:
+                        next(pages)
+                self.assertEqual(failure.exception.stage, "transport")
+                self.assertEqual(observed, [])
+
+    def test_open_audit_requires_consistent_counts_and_times(self):
+        audit = dict(nodes=1, edges=1, primaryKeys=1, propertyKeys=0, outgoingKeys=1, incomingKeys=1,
+                     endpointChecks=1, endpointHits=1, denseEdges=1, wideEdges=0, packedEdges=0,
+                     directEdges=0, nodePassNs=1, edgePassNs=2, finishNs=3, auditNs=6, openNs=8)
+        info = dict(DONE, nodes=1, edges=1, audits=1, propertyIndexes=[], openAudit=audit)
+        for edits in [dict(incomingKeys=0), dict(wideEdges=1), dict(endpointHits=2),
+                      dict(finishNs=4), dict(openNs=5), dict(propertyKeys=True)]:
+            with self.subTest(edits=edits), self.assertRaisesRegex(PavoError, "transport"):
+                self.peer([("info", dict(info, openAudit=dict(audit, **edits)))], profile_open=True)
+        changed = dict(info, openAudit=dict(audit, openNs=9))
+        script = [("info", info), ("info", info), ("info", info), ("info", changed)]
+        with self.peer(script, profile_open=True) as db:
+            db.info()["openAudit"]["openNs"] = 9
+            self.assertEqual(db.info()["openAudit"], audit)
+            with self.assertRaisesRegex(PavoError, "transport"):
+                db.info()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                db.info()
+
+
 class DiskWriteErrors(DiskPeer):
     def test_unknown_or_legacy_storage_error_closes_cleanly(self):
         for reply in (dict(STORAGE, commitUnknown=True), STORAGE):
@@ -251,6 +371,8 @@ class DiskWriteErrors(DiskPeer):
 
     def test_missing_or_invalid_receipt_is_uncertain(self):
         for reply in (None, dict(STORAGE, commitUnknown=0), dict(STORAGE, commitUnknown="false"),
+                      dict(STORAGE, changed=0, commitUnknown=False),
+                      dict(DONE, revision=1, changed=1, encodedBytes=32, code="storage"),
                       {"type": "done", "revision": 1},
                       {"type": "done", "revision": 1, "changed": True, "encodedBytes": 32},
                       {"type": "done", "revision": 1, "changed": 1, "encodedBytes": 0},

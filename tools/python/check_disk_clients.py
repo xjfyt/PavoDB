@@ -30,9 +30,31 @@ def rejected(fn, *args, **options):
     raise RuntimeError("request unexpectedly succeeded")
 
 
+def profiles(read):
+    audit = {k: v for k, v in read.info()["openAudit"].items() if not k.endswith("Ns")}
+    reports = []
+    with read.pages(ALL, page_size=1, on_profile=lambda *pair: reports.append(list(pair))) as pages:
+        interrupted = [next(pages).rows, next(pages).rows]
+    scan = read.profile(ALL, page_size=1, timing=True)
+    # Each client validates its own row times. Compare only deterministic fields.
+    if scan.profile.pop("timing") is None:
+        raise RuntimeError("missing row timing")
+    miss = read.profile(POINT, {"id": 99})
+    failures = []
+    for query, options in [(POINT, {}), (ALL, dict(steps=1))]:
+        try:
+            read.profile(query, **options)
+        except PavoError as e:
+            failures.append([e.stage, e.profile])
+        else:
+            raise RuntimeError("invalid profile succeeded")
+    return dict(audit=audit, interrupted=interrupted, reports=reports, scan=vars(scan),
+                miss=vars(miss), failures=failures)
+
+
 def catalog(cli, path):
     updates = [{"key": 1, "value": 2**63 - 2}]
-    with DiskSession(path, cli=cli) as read:
+    with DiskSession(path, cli=cli, profile_open=True) as read:
         page = inspect(read, ALL, {}, 1)
         if "已截断" not in page or "甲🦚" not in page or "<script>" in table(["<script>"], [["<script>"]]):
             raise RuntimeError("unsafe or unbounded snapshot")
@@ -45,13 +67,15 @@ def catalog(cli, path):
         result.update(after=vars(read.query(POINT, {"id": 1})),
                       budget=rejected(read.query, ALL, steps=1),
                       recovered=vars(read.query(POINT, {"id": 2})),
-                      plan=vars(read.query(POINT, {"id": 1}, explain=True)))
+                      plan=vars(read.query(POINT, {"id": 1}, explain=True)), profiles=profiles(read))
     with DiskSession(path, cli=cli, write=True) as writer:
         writer.pin()
         receipt = writer.set("V", "score", updates)
         result.update(revision=receipt["revision"], changed=receipt["changed"],
                       before=vars(writer.query(POINT, {"id": 1}, pinned=True)),
                       now=vars(writer.query(POINT, {"id": 1})), audits=writer.info()["audits"])
+        result["profiles"].update(before=vars(writer.profile(POINT, {"id": 1}, pinned=True)),
+                                  now=vars(writer.profile(POINT, {"id": 1})))
         writer.unpin()
     return result
 
@@ -76,6 +100,17 @@ def check(cli):
                 and py["revision"] == py["changed"] == py["audits"] == 1
                 and (py["denied"], py["missing"], py["budget"]) == ("transaction", "bind", "budget")):
             raise RuntimeError(py)
+        p = py["profiles"]
+        [(cancel, revision)] = p["reports"]
+        if not (p["audit"]["primaryKeys"] == 3 and p["interrupted"] == py["pages"][:2]
+                and not cancel["complete"] and cancel["rows"] == cancel["batches"] == 2 and revision is None
+                and p["scan"]["rows"] == rows and p["scan"]["profile"]["batches"] == 3
+                and p["scan"]["profile"]["operators"][0]["actualReads"] == 3
+                and p["miss"]["rows"] == [] and p["miss"]["profile"]["operators"][0]["nodeRecords"] == 0
+                and [stage for stage, report in p["failures"] if not report["complete"]] == ["bind", "budget"]
+                and p["before"]["rows"] == py["before"]["rows"] and p["before"]["revision"] == 0
+                and p["now"]["rows"] == py["now"]["rows"] and p["now"]["revision"] == 1):
+            raise RuntimeError(p)
         for path in (a, b):
             with DiskSession(path, cli=cli) as db:
                 if vars(db.query(POINT, {"id": 1})) != py["now"]:

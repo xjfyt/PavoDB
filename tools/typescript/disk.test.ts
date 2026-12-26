@@ -12,7 +12,7 @@ const script = JSON.parse(process.argv[1]);
 const lines = require("node:readline").createInterface({input: process.stdin});
 lines.on("line", line => {
   const {op} = JSON.parse(line);
-  if (op === "info") return console.log('{"type":"done","revision":0}');
+  if (op === "info" && script?.[0]?.[0] !== "info") return console.log('{"type":"done","revision":0}');
   let reply = script;
   if (Array.isArray(script)) {
     const [expected, frame] = script.shift();
@@ -20,9 +20,11 @@ lines.on("line", line => {
     reply = frame;
   } else if (op !== "set") process.exit(1);
   if (reply === null) process.exit(0);
-  const {exitAfter, repeat, ...frame} = reply;
+  const {exitAfter, repeat, padTo, ...frame} = reply;
   if (repeat) frame.rows = Array(repeat).fill(frame.rows[0]);
-  process.stdout.write(JSON.stringify(frame) + "\\n", () => { if (exitAfter) process.exit(0); });
+  const body = JSON.stringify(frame);
+  const pad = padTo ? " ".repeat(padTo - Buffer.byteLength(body)) : "";
+  process.stdout.write(body + pad + "\\n", () => { if (exitAfter) process.exit(0); });
 });
 `;
 const commitSource = `
@@ -69,10 +71,10 @@ async function openPeer<T extends Session | DiskSession>(
   }
 }
 
-function peer(t: TestContext, reply: object | null) {
+function peer(t: TestContext, reply: object | null, profileOpen = false) {
   // The path is used only for the SDK's ordinary file preflight.
   return openPeer(t, peerSource, reply, () => DiskSession.open({
-    cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000,
+    cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000, profileOpen,
   }));
 }
 
@@ -214,8 +216,118 @@ test("final revision matches the requested snapshot after a write and a no-op", 
   await assert.rejects(db.info(), /closed/);
 });
 
+const step = { operator: "NodeScan", detail: "V", estimatedReads: 2, calls: 1,
+  actualReads: 1, nodeRecords: 1, edgeRecords: 0 };
+const profile = { complete: true, operators: [step], rows: 1, matchedRows: 1, batches: 1,
+  steps: 5, bytes: 49, timing: null };
+const timing = { firstRowNs: 1, lastRowNs: 2, consumerNs: 3, elapsedNs: 5 };
+const cancelled = { type: "error", code: "cancelled", message: "cancelled" };
+
+test("disk frame limits exclude LF and count UTF-8 bytes", async t => {
+  const mib = 1024 * 1024;
+  const req = { op: "profile", query: "图", params: {}, batchRows: 256, pinned: false, timing: false };
+  const query = req.query + "x".repeat(mib - Buffer.byteLength(JSON.stringify(req)));
+  const exact = { ...done, profile, padTo: 16 * mib };
+  const { db } = await peer(t, [["profile", batch], ["next", exact],
+    ["profile", batch], ["next", { ...exact, padTo: 16 * mib + 1 }]]);
+  await assert.rejects(db.profile(query + "x"), /exceeds 1 MiB/);
+  assert.deepEqual((await db.profile(query)).profile, profile);
+  const observed: unknown[] = [];
+  await assert.rejects(db.query("q", {}, { onProfile: (...args) => observed.push(args) }), { stage: "transport" });
+  assert.deepEqual(observed, []);
+  await assert.rejects(db.info(), /closed/);
+});
+
+test("conflicting replies never invoke a profile callback", async t => {
+  const success = { ...done, profile };
+  const partial = { ...profile, complete: false };
+  for (const [page, reply] of [
+    [batch, { ...success, code: "budget", message: "limit" }],
+    [batch, { ...success, changed: 0, encodedBytes: 0 }],
+    [batch, { ...success, rows: [] }],
+    [batch, { ...success, complete: false }],
+    [batch, { ...budget, revision: 0, profile: partial }],
+    [{ ...batch, error: "failed" }, success],
+  ]) {
+    const { db } = await peer(t, [["profile", page], ["next", reply]]);
+    const observed: unknown[] = [];
+    await assert.rejects(db.query("q", {}, { onProfile: (...args) => observed.push(args) }),
+      { stage: "transport", commitUnknown: false });
+    assert.deepEqual(observed, []);
+    await assert.rejects(db.info(), /closed/);
+  }
+});
+
+test("profiled cancellation, success and failure belong to a single read each", async t => {
+  const partial = { ...profile, complete: false, rows: 2, matchedRows: 2, batches: 2 };
+  const timed = { ...profile, timing };
+  const { db } = await peer(t, [["profile", batch], ["next", batch], ["cancel", { ...cancelled, profile: partial }],
+    ["profile", batch], ["next", { ...done, profile: timed }],
+    ["profile", batch], ["next", { ...budget, profile: partial }], ["query", empty], ["next", done]]);
+  const observed: unknown[] = [];
+  let pages = 0;
+  for await (const page of db.pages("q", {}, { pageSize: 1, onProfile: (...args) => observed.push(args) })) {
+    assert.deepEqual(observed, []);
+    page.rows.length = 0;
+    page.columns.reverse();
+    if (++pages === 2) break;
+  }
+  assert.deepEqual(observed, [[partial, null]]);
+  assert.deepEqual(await db.profile("q", {}, { timing: true }),
+    { columns: batch.columns, rows: batch.rows, revision: 0, profile: timed });
+  // A callback for the next page exceeds the transport frame limit.
+  await assert.rejects(db.profile("q", {}, { pageSize: 1 }), { stage: "budget", profile: partial });
+  assert.deepEqual((await db.query("empty")).rows, []);
+});
+
+test("inconsistent profile completions cannot publish a result", async t => {
+  const invalid = [{ complete: false }, { rows: true }, { batches: 2 }, { bytes: -1 },
+    { steps: 6 }, { bytes: 50 }, { operators: [] }, { operators: [{ ...step, calls: null }] },
+    { timing: { ...timing, firstRowNs: 3 } }, { timing: { ...timing, consumerNs: 6 } }];
+  for (const reply of [done, { ...done, revision: 1, profile },
+    ...invalid.map(edits => ({ ...done, profile: { ...profile, ...edits } }))]) {
+    const { db } = await peer(t, [["profile", batch], ["next", reply]]);
+    const timed = "profile" in reply && !!reply.profile.timing;
+    await assert.rejects(db.profile("q", {}, { timing: timed, steps: 5, bytes: 49 }),
+      { stage: "transport", commitUnknown: false });
+    await assert.rejects(db.info(), /closed/);
+  }
+});
+
+test("malformed cancellation cannot publish a successful report", async t => {
+  for (const reply of [cancelled, { ...cancelled, profile },
+    { ...cancelled, profile: { ...profile, complete: false, rows: 0 } }]) {
+    const { db } = await peer(t, [["profile", batch], ["cancel", reply]]);
+    const observed: unknown[] = [];
+    await assert.rejects(async () => {
+      for await (const _ of db.pages("q", {}, { onProfile: (...args) => observed.push(args) })) break;
+    }, { stage: "transport" });
+    assert.deepEqual(observed, []);
+  }
+});
+
+test("opening audit counts and durations must agree", async t => {
+  const audit = { nodes: 1, edges: 1, primaryKeys: 1, propertyKeys: 0, outgoingKeys: 1, incomingKeys: 1,
+    endpointChecks: 1, endpointHits: 1, denseEdges: 1, wideEdges: 0, packedEdges: 0, directEdges: 0,
+    nodePassNs: 1, edgePassNs: 2, finishNs: 3, auditNs: 6, openNs: 8 };
+  const info = { ...done, nodes: 1, edges: 1, audits: 1, propertyIndexes: [], openAudit: audit };
+  for (const edits of [{ incomingKeys: 0 }, { wideEdges: 1 }, { endpointHits: 2 },
+    { finishNs: 4 }, { openNs: 5 }, { propertyKeys: true }]) {
+    await assert.rejects(peer(t, [["info", { ...info, openAudit: { ...audit, ...edits } }]], true),
+      { stage: "transport" });
+  }
+  const changed = { ...info, openAudit: { ...audit, openNs: 9 } };
+  const { db } = await peer(t, [["info", info], ["info", info], ["info", info], ["info", changed]], true);
+  (await db.info()).openAudit!.openNs = 9;
+  assert.deepEqual((await db.info()).openAudit, audit);
+  await assert.rejects(db.info(), { stage: "transport" });
+  await assert.rejects(db.info(), /closed/);
+});
+
 test("lost or malformed write replies leave the commit uncertain", async t => {
   for (const reply of [null, { ...storage, commitUnknown: 0 }, { ...storage, commitUnknown: "false" },
+    { ...storage, changed: 0, commitUnknown: false },
+    { ...done, revision: 1, changed: 1, encodedBytes: 32, code: "storage" },
     { type: "done", revision: 1 },
     { type: "done", revision: 1, changed: true, encodedBytes: 32 },
     { type: "done", revision: 1, changed: 1, encodedBytes: 0 },

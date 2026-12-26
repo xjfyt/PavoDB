@@ -6,6 +6,7 @@ export interface DiskOptions {
   cli: string;
   path: string;
   write?: boolean;
+  profileOpen?: boolean;
   maxGraphBytes?: number;
   timeoutMs?: number;
 }
@@ -15,11 +16,134 @@ export interface ReadOptions {
   explain?: boolean;
   steps?: number;
   bytes?: number;
+  timing?: boolean;
+  /** Opt in to one terminal report. Errors and cancellations have no revision. */
+  onProfile?: (report: DiskProfile, revision: number | null) => void;
 }
+// Disk limits count only the UTF-8 JSON payload. Wire buffers also include LF.
+const requestLine = 1024 * 1024 + 1;
+const responseLine = 16 * 1024 * 1024 + 1;
+type Count = number | bigint;
+type Operator = {
+  operator: string; detail: string; estimatedReads: Count | null;
+  calls: Count | null; actualReads: Count | null; nodeRecords: Count | null; edgeRecords: Count | null;
+};
+export type DiskProfile = {
+  complete: boolean; operators: Operator[]; steps: Count; bytes: Count;
+  matchedRows: Count; rows: Count; batches: Count;
+  timing: null | { firstRowNs: Count | null; lastRowNs: Count | null; consumerNs: Count; elapsedNs: Count };
+};
+export type ProfiledResult = Result & { revision: number; profile: DiskProfile };
+export type OpenAudit = {
+  nodes: Count; edges: Count; primaryKeys: Count; propertyKeys: Count; outgoingKeys: Count; incomingKeys: Count;
+  endpointChecks: Count; endpointHits: Count;
+  denseEdges: Count; packedEdges: Count; wideEdges: Count; directEdges: Count;
+  nodePassNs: Count; edgePassNs: Count; finishNs: Count; auditNs: Count; openNs: Count;
+};
+export class ProfileError extends PavoError {
+  readonly profile: DiskProfile;
+  constructor(code: string, message: string, profile: DiskProfile) {
+    super(code, message);
+    this.profile = profile;
+  }
+}
+
 type Done = { type: "done"; revision: number } & Params;
 type Batch = { type: "batch" } & Result;
-function decode(bytes: Buffer, op: string, revision: number | null, updates: number): Done | Batch {
+type Trace = {
+  timing: boolean; pageSize: number; rows: number; batches: number;
+  steps?: number; bytes?: number;
+  report?: DiskProfile; revision?: number;
+};
+
+function count(n: unknown): n is Count {
+  return typeof n === "bigint" ? n >= 0n && n < 2n ** 64n :
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+
+function checkAudit(info: Params, opening: Partial<OpenAudit>) {
+  const a = info.openAudit as OpenAudit;
+  const indexes = info.propertyIndexes as { nonNull: Count }[];
+  const paths = ["denseEdges", "packedEdges", "wideEdges", "directEdges"] as const;
+  const times = ["nodePassNs", "edgePassNs", "finishNs"] as const;
+  const fields = ["nodes", "edges", "primaryKeys", "propertyKeys", "outgoingKeys", "incomingKeys",
+    "endpointChecks", "endpointHits", "auditNs", "openNs", ...paths, ...times] as const;
+  if (!a || !fields.every(k => count(a[k])) || !count(info.nodes) || !count(info.edges) ||
+      info.audits !== 1 || !Array.isArray(indexes) || !indexes.every(i => count(i?.nonNull)) ||
+      info.nodes !== a.nodes || a.nodes !== a.primaryKeys ||
+      info.edges !== a.edges || a.edges !== a.outgoingKeys || a.edges !== a.incomingKeys ||
+      paths.reduce((n, k) => n + BigInt(a[k]), 0n) !== BigInt(a.edges) ||
+      indexes.reduce((n, i) => n + BigInt(i.nonNull), 0n) !== BigInt(a.propertyKeys) ||
+      a.endpointChecks < a.edges || BigInt(a.endpointChecks) > 2n * BigInt(a.edges) ||
+      a.endpointHits > a.endpointChecks ||
+      times.reduce((n, k) => n + BigInt(a[k]), 0n) > a.auditNs || a.auditNs > a.openNs) {
+    throw new Error("inconsistent disk audit");
+  }
+  // Keep an independent copy of the opening counters. A write may advance
+  // the revision, but it never repeats the initial audit.
+  if (opening.nodes === undefined) {
+    for (const key of fields) opening[key] = a[key];
+  } else if (fields.some(key => opening[key] !== a[key])) {
+    throw new Error("disk opening audit changed");
+  }
+}
+
+const access = new Set(["Empty", "NodeScan", "PrimaryKeySeek", "PrimaryKeyScan", "PropertySeek",
+  "AdjacencySeek", "EdgeScan"]);
+function validOperator(step: Operator, index: number) {
+  if (typeof step?.operator !== "string" || !step.operator || typeof step.detail !== "string" ||
+      (step.estimatedReads !== null && !count(step.estimatedReads))) return false;
+  const reads = [step.calls, step.actualReads, step.nodeRecords, step.edgeRecords];
+  return access.has(step.operator) ? reads.every(count) : index !== 0 && reads.every(v => v === null);
+}
+
+function finish(frame: Params, trace: Trace) {
+  const p = frame.profile as DiskProfile;
+  const done = frame.type === "done";
+  if (!p || p.complete !== done || ![p.steps, p.bytes, p.matchedRows, p.rows, p.batches].every(count) ||
+      !Array.isArray(p.operators) || (p.batches && !p.operators.length) || !p.operators.every(validOperator) ||
+      (count(trace.steps) && p.steps > trace.steps) || (count(trace.bytes) && p.bytes > trace.bytes)) {
+    throw new Error("invalid disk profile");
+  }
+  // A frame exceeding the output cap was offered to the callback but not sent.
+  const rejected = !done && frame.code === "budget" && p.batches === trace.batches + 1 &&
+    p.rows >= trace.rows && p.rows <= trace.rows + trace.pageSize;
+  if (!rejected && (p.rows !== trace.rows || p.batches !== trace.batches)) {
+    throw new Error("profile disagrees with received batches");
+  }
+  const t = p.timing;
+  if (trace.timing) {
+    if (!t || !count(t.consumerNs) || !count(t.elapsedNs) || t.consumerNs > t.elapsedNs) {
+      throw new Error("invalid disk timing");
+    }
+    const { firstRowNs: first, lastRowNs: last } = t;
+    // A failed read can have produced rows before the first batch was sent.
+    if (first === null && last === null) {
+      if (p.rows) throw new Error("missing row timing");
+    } else if (!count(first) || !count(last) || first > last || last > t.elapsedNs || (done && !p.rows)) {
+      throw new Error("inconsistent row timing");
+    }
+  } else if (t !== null) throw new Error("unexpected disk timing");
+  trace.report = p;
+  if (done) trace.revision = frame.revision as number;
+  return p;
+}
+
+function decode(bytes: Buffer, op: string, revision: number | null, updates: number,
+                trace?: Trace, opening?: Partial<OpenAudit>): Done | Batch {
+  if (bytes.length > responseLine) throw new Error("disk response exceeds 16 MiB");
   const data = parseFrame(bytes);
+  // A mixed response cannot confirm a write or deliver a profile callback.
+  // Only the standalone CLI uses a top-level complete flag.
+  if (data?.complete !== undefined || data?.error !== undefined ||
+      (data?.type !== "error" && (data?.code !== undefined || data?.message !== undefined)) ||
+      (data?.type !== "batch" && (data?.columns !== undefined || data?.rows !== undefined)) ||
+      (data?.type !== "done" && data?.revision !== undefined) ||
+      ((data?.type !== "done" || op !== "set") && (data?.changed !== undefined || data?.encodedBytes !== undefined))) {
+    throw new Error("conflicting disk response fields");
+  }
+  if (data?.profile !== undefined && (!trace || data.type === "batch")) throw new Error("unexpected profile");
+  if (data?.openAudit !== undefined && (!opening || data.type !== "done")) throw new Error("unexpected audit");
   if (op === "cancel" && (data?.type !== "error" || data.code !== "cancelled")) {
     throw new Error("invalid cancellation reply");
   }
@@ -28,6 +152,10 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
     throw new Error("invalid disk commit status");
   }
   if (data?.type === "error" && typeof data.code === "string" && typeof data.message === "string") {
+    // Unsupported or malformed requests can fail before profile dispatch.
+    if (trace && (data.profile !== undefined || trace.batches || data.code !== "protocol")) {
+      throw new ProfileError(data.code, data.message, finish(data, trace));
+    }
     // Old disk peers did not distinguish a rejected write from a failed refresh.
     const unknown = storageWrite && data.commitUnknown !== false;
     const hint = unknown ? " Commit outcome unknown. Reopen and check before retrying." : "";
@@ -42,17 +170,23 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
       if (data.changed !== 0) revision++;
     }
     // Even an empty read must deliver its column names before completion.
-    if (op === "query" || op === "explain" || data.revision !== revision) {
+    if (op === "query" || op === "explain" || op === "profile" || data.revision !== revision) {
       throw new Error("unexpected disk completion");
     }
+    if (trace) finish(data, trace);
+    if (opening) checkAudit(data, opening);
     return data;
   }
-  if (!["query", "explain", "next"].includes(op) || data?.type !== "batch" ||
+  if (!["query", "explain", "profile", "next"].includes(op) || data?.type !== "batch" ||
       !Array.isArray(data.columns) || data.columns.length === 0 ||
       !data.columns.every((c: unknown) => typeof c === "string") ||
       !Array.isArray(data.rows) || (op === "next" && data.rows.length === 0) ||
       !data.rows.every((row: unknown) => Array.isArray(row) && row.length === data.columns.length)) {
     throw new Error("invalid disk response");
+  }
+  if (trace) {
+    trace.rows += data.rows.length;
+    trace.batches++;
   }
   return data;
 }
@@ -60,6 +194,7 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
 /** A single audited, local, indexed v2 database. No implicit write access. */
 export class DiskSession {
   #wire: Wire;
+  #opening?: Partial<OpenAudit>;
   #busy = false;
   #closing = false;
   #revision = 0;
@@ -74,12 +209,16 @@ export class DiskSession {
         timeout <= 0 || timeout > 2147483647) throw new RangeError("invalid file or timeout");
     const args = ["--disk-session", file];
     if (options.write === true) args.push("--write");
+    const profileOpen = options.profileOpen;
+    if (profileOpen !== undefined && typeof profileOpen !== "boolean") throw new TypeError("invalid profileOpen");
+    if (profileOpen) args.push("--profile-open");
     if (options.maxGraphBytes !== undefined) {
       const limit = options.maxGraphBytes;
       if (!Number.isInteger(limit) || limit < 1 || limit > 2 ** 32) throw new RangeError("invalid capacity");
       args.push("--max-graph-bytes", String(limit));
     }
     const session = new DiskSession(new Wire(resolve(options.cli), timeout, args));
+    if (profileOpen) session.#opening = {};
     try {
       await session.info();
       return session;
@@ -95,12 +234,13 @@ export class DiskSession {
     return this.#wire.close(true);
   }
 
-  #send(op: string, fields: Params = {}, snapshot = false) {
+  #send(op: string, fields: Params = {}, snapshot = false, trace?: Trace) {
     const line = JSON.stringify(parameters({ ...fields, op })) + "\n";
-    if (Buffer.byteLength(line) > 1024 * 1024) throw new RangeError("request exceeds 1 MiB");
+    if (Buffer.byteLength(line) > requestLine) throw new RangeError("request exceeds 1 MiB");
     const revision = snapshot ? this.#pinnedRevision : this.#revision;
     const count = Array.isArray(fields.updates) ? fields.updates.length : 0;
-    return this.#wire.exchange(op, line, bytes => decode(bytes, op, revision, count));
+    const opening = op === "info" ? this.#opening : undefined;
+    return this.#wire.exchange(op, line, bytes => decode(bytes, op, revision, count, trace, opening));
   }
 
   async #done(op: string, fields: Params = {}): Promise<Done> {
@@ -122,7 +262,7 @@ export class DiskSession {
     } finally { this.#busy = false; }
   }
 
-  info() { return this.#done("info"); }
+  info(): Promise<Done & { openAudit?: OpenAudit }> { return this.#done("info"); }
   pin() { return this.#done("pin"); }
   unpin() { return this.#done("unpin"); }
   set(label: string, field: string, updates: { key: number | bigint | string; value: number | bigint }[]) {
@@ -134,13 +274,23 @@ export class DiskSession {
     const pageSize = options.pageSize ?? 256;
     const pinned = options.pinned ?? false;
     const explain = options.explain ?? false;
+    const { timing = false, onProfile } = options;
+    if (typeof timing !== "boolean" || (timing && !onProfile)) {
+      throw new TypeError("timing requires a profiled read");
+    }
+    if (onProfile !== undefined && (explain || typeof onProfile !== "function")) {
+      throw new TypeError("expected a profile callback without explain");
+    }
+    const { bytes, steps } = options;
+    const trace: Trace | undefined = onProfile && { timing, pageSize, bytes, steps, rows: 0, batches: 0 };
     const fields: Params = { query, params, batchRows: pageSize, pinned };
-    if (options.bytes !== undefined) fields.bytes = options.bytes;
-    if (options.steps !== undefined) fields.steps = options.steps;
+    if (trace) fields.timing = timing;
+    if (bytes !== undefined) fields.bytes = bytes;
+    if (steps !== undefined) fields.steps = steps;
     this.#busy = true;
     let pending = false;
     try {
-      let frame = await this.#send(explain ? "explain" : "query", fields);
+      let frame = await this.#send(trace ? "profile" : explain ? "explain" : "query", fields, pinned, trace);
       // Do not let callers editing a yielded page change the expected schema.
       let schema: string[] | undefined;
       let last = false;
@@ -156,18 +306,21 @@ export class DiskSession {
         pending = true;
         yield { columns, rows };
         pending = false;
-        frame = await this.#send("next", {}, pinned);
+        frame = await this.#send("next", {}, pinned, trace);
       }
     } finally {
       try {
         if (pending && !this.#closing) {
           try {
-            await this.#send("cancel");
+            await this.#send("cancel", {}, pinned, trace);
           } catch (e) {
             if (!(e instanceof PavoError && e.stage === "cancelled")) throw e;
           }
         }
-      } finally { this.#busy = false; }
+      } finally {
+        this.#busy = false;
+        if (trace?.report) await onProfile?.(trace.report, trace.revision ?? null);
+      }
     }
   }
 
@@ -178,5 +331,22 @@ export class DiskSession {
       for (const row of page.rows) result.rows.push(row);
     }
     return result;
+  }
+
+  /** Collect rows and measurements from the same read. Row timing is opt-in. */
+  async profile(query: string, params: Params = {},
+                options: Omit<ReadOptions, "explain" | "onProfile"> = {}): Promise<ProfiledResult> {
+    let measurement: { revision: number; profile: DiskProfile } | undefined;
+    const result = await this.query(query, params, {
+      ...options,
+      onProfile(profile, revision) {
+        if (revision !== null) measurement = { profile, revision };
+      },
+    });
+    if (!measurement) {
+      await this.#wire.abort();
+      throw new PavoError("transport", "missing profile completion");
+    }
+    return { ...result, ...measurement };
   }
 }

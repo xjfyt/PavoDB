@@ -88,4 +88,29 @@ try {
 } finally { await db.close(); }
 ```
 
-默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、取消后再查、预算耗尽、执行计划、快照和持久化重开。
+默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、第二页取消后再查、预算耗尽、执行计划、读键计数、快照和持久化重开。
+
+### 1、在同一次读取中收集统计
+
+使用配套的 [CLI](../../docs/11-hosts/03-disk-session.md)。`profileOpen: true` 在 `info()` 中保留首次完整审计的 `openAudit`。`profile()` 只执行一次，除列和行外还返回快照修订和执行统计。默认只计数。`timing: true` 增加首行、末行、总耗时及消费耗时，单位为纳秒。消费时间包含在总耗时内。空集的首末行时间为 `null`。
+
+```ts
+import { DiskSession } from "./pavodb.ts";
+import { ProfileError } from "./disk.ts";
+
+const db = await DiskSession.open({cli: "target/release/pavo", path: "graph.pavo", profileOpen: true});
+try {
+  console.log((await db.info()).openAudit);
+  const result = await db.profile("MATCH (v:V {id:$id}) RETURN v.id", {id: 1}, {timing: true});
+  console.log(result.revision, result.rows, result.profile.operators);
+  let count = 0;
+  for await (const page of db.pages("MATCH (v:V) RETURN v.id", {}, {pageSize: 1, onProfile: console.log})) {
+    if (++count === 2) break;
+  }
+} catch (e) {
+  if (e instanceof ProfileError) console.log(e.profile);
+  throw e;
+} finally { await db.close(); }
+```
+
+分页时提供 `onProfile(report, revision)` 即开启统计。回调只接收已核对的终帧。正常完成时 `report.complete` 为真。提前取消或执行失败时为假，修订为 `null`，需要丢弃暂存行。带报告的执行错误是 `PavoError` 的子类 `ProfileError`。类型 `DiskProfile`、`ProfiledResult` 与 `OpenAudit` 见 [disk.ts](disk.ts)。缺少必要统计、完成行数或页数与实收不符、计时矛盾均按传输失败处理。统计与 `explain: true` 互斥。

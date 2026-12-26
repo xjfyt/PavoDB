@@ -12,26 +12,31 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Callable, Iterator, Optional, Union
 
-__all__ = ["DiskSession", "PavoError", "Prepared", "Result", "Session"]
+__all__ = ["DiskSession", "PavoError", "Prepared", "ProfiledResult", "Result", "Session"]
 PathLike = Union[str, os.PathLike]
 Options = Optional[dict[str, Any]]
 _MAX_REQUEST = 4 * 1024 * 1024
 _MAX_FRAME = 16 * 1024 * 1024 + 1024
+# Disk limits count only the UTF-8 JSON payload. Our buffers also include LF.
+_DISK_REQUEST_LINE = 1024 * 1024 + 1
+_DISK_RESPONSE_LINE = 16 * 1024 * 1024 + 1
 _PROCEDURE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\.[A-Za-z_][A-Za-z_0-9]*")
 
 
 class PavoError(RuntimeError):
     """The stage is a runner error category, 'transport' or 'timeout'."""
 
-    def __init__(self, stage: str, message: str, *, commit_unknown: bool = False):
+    def __init__(self, stage: str, message: str, *, commit_unknown: bool = False,
+                 profile: Options = None):
         if commit_unknown:
             message += " Commit outcome unknown. Reopen and check before retrying."
         super().__init__(f"{stage}: {message}")
         self.stage = stage
         self.message = message
         self.commit_unknown = commit_unknown
+        self.profile = profile
 
 
 @dataclass
@@ -45,6 +50,13 @@ class Result:
             raise ValueError("use distinct column aliases for records()")
         for row in self.rows:
             yield dict(zip(self.columns, row))
+
+
+@dataclass
+class ProfiledResult(Result):
+    """Rows, the revision they came from and measurements from that same read."""
+    revision: int
+    profile: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -432,13 +444,121 @@ class Session(_Child):
             raise
 
 
-def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int) -> dict:
-    if not raw.endswith(b"\n") or len(raw) > _MAX_FRAME:
+def _count(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _audit(info: dict, opening: dict) -> None:
+    audit = info.get("openAudit")
+    paths = ("denseEdges", "packedEdges", "wideEdges", "directEdges")
+    times = ("nodePassNs", "edgePassNs", "finishNs")
+    fields = ("nodes", "edges", "primaryKeys", "propertyKeys", "outgoingKeys", "incomingKeys",
+              "endpointChecks", "endpointHits", "auditNs", "openNs", *paths, *times)
+    indexes = info.get("propertyIndexes")
+    if (not isinstance(audit, dict) or not all(_count(audit.get(k)) for k in fields)
+            or not all(_count(info.get(k)) for k in ("nodes", "edges", "audits"))
+            or info["audits"] != 1 or not isinstance(indexes, list)
+            or not all(isinstance(i, dict) and _count(i.get("nonNull")) for i in indexes)
+            or not info["nodes"] == audit["nodes"] == audit["primaryKeys"]
+            or not info["edges"] == audit["edges"] == audit["outgoingKeys"] == audit["incomingKeys"]
+            or sum(audit[k] for k in paths) != audit["edges"]
+            or sum(i["nonNull"] for i in indexes) != audit["propertyKeys"]
+            or not audit["edges"] <= audit["endpointChecks"] <= 2 * audit["edges"]
+            or audit["endpointHits"] > audit["endpointChecks"]
+            or not sum(audit[k] for k in times) <= audit["auditNs"] <= audit["openNs"]):
+        raise ValueError("inconsistent disk audit")
+    # Subsequent info replies describe this same open, even after a write.
+    # Save just the counters so callers can freely edit their returned frame.
+    if not opening:
+        opening.update((k, audit[k]) for k in fields)
+    elif any(opening[k] != audit[k] for k in fields):
+        raise ValueError("disk opening audit changed")
+
+
+def _check_operator(step: dict, first: bool) -> None:
+    counters = ("calls", "actualReads", "nodeRecords", "edgeRecords")
+    access = ("Empty", "NodeScan", "PrimaryKeySeek", "PrimaryKeyScan",
+              "PropertySeek", "AdjacencySeek", "EdgeScan")
+    if (not isinstance(step, dict) or not isinstance(step.get("operator"), str)
+            or not step["operator"] or not isinstance(step.get("detail"), str)
+            or "estimatedReads" not in step
+            or (step["estimatedReads"] is not None and not _count(step["estimatedReads"]))):
+        raise ValueError("invalid disk operator")
+    if step["operator"] in access:
+        if not all(_count(step.get(k)) for k in counters):
+            raise ValueError("missing disk read counters")
+    elif first or any(k not in step or step[k] is not None for k in counters):
+        raise ValueError("unexpected disk read counters")
+
+
+@dataclass
+class _Trace:
+    """Count what was actually received, before yielding mutable pages."""
+    timing: bool
+    page_size: int
+    steps: Optional[int]
+    byte_limit: Optional[int]
+    rows: int = 0
+    batches: int = 0
+    report: Options = None
+    revision: Optional[int] = None
+
+    def finish(self, frame: dict) -> None:
+        p = frame.get("profile")
+        done = frame["type"] == "done"
+        if (not isinstance(p, dict) or p.get("complete") is not done
+                or not all(_count(p.get(k)) for k in ("steps", "bytes", "matchedRows", "rows", "batches"))
+                or not isinstance(p.get("operators"), list) or (p["batches"] and not p["operators"])
+                or (_count(self.steps) and p["steps"] > self.steps)
+                or (_count(self.byte_limit) and p["bytes"] > self.byte_limit)
+                or "timing" not in p):
+            raise ValueError("invalid disk profile")
+        # An oversized frame can charge one attempted callback before serialization fails.
+        rejected = (not done and frame["code"] == "budget" and p["batches"] == self.batches + 1
+                    and self.rows <= p["rows"] <= self.rows + self.page_size)
+        if not rejected and (p["rows"] != self.rows or p["batches"] != self.batches):
+            raise ValueError("profile disagrees with received batches")
+        for i, step in enumerate(p["operators"]):
+            _check_operator(step, i == 0)
+        t = p["timing"]
+        if self.timing:
+            if (not isinstance(t, dict) or not _count(t.get("consumerNs")) or not _count(t.get("elapsedNs"))
+                    or t["consumerNs"] > t["elapsedNs"] or "firstRowNs" not in t or "lastRowNs" not in t):
+                raise ValueError("invalid disk timing")
+            first, last = t["firstRowNs"], t["lastRowNs"]
+            # A failed read may have produced rows without delivering its pending batch.
+            if first is None and last is None:
+                if p["rows"]:
+                    raise ValueError("missing row timing")
+            elif (not _count(first) or not _count(last) or not first <= last <= t["elapsedNs"]
+                  or (done and p["rows"] == 0)):
+                raise ValueError("inconsistent row timing")
+        elif t is not None:
+            raise ValueError("unexpected disk timing")
+        self.report = p
+        self.revision = frame["revision"] if done else None
+
+
+def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
+                trace: Optional[_Trace] = None, opening: Options = None) -> dict:
+    if not raw.endswith(b"\n") or len(raw) > _DISK_RESPONSE_LINE:
         raise ValueError("invalid disk frame")
     frame = json.loads(raw.decode("utf-8"))
     if not isinstance(frame, dict):
         raise ValueError("invalid disk response")
     kind = frame.get("type")
+    # An ambiguous terminal must never publish a profile or confirm a write.
+    # The disk session uses type, not the standalone CLI's complete flag.
+    if ("complete" in frame or "error" in frame
+            or (kind != "error" and ("code" in frame or "message" in frame))
+            or (kind != "batch" and ("columns" in frame or "rows" in frame))
+            or (kind != "done" and "revision" in frame)
+            or ((kind != "done" or op != "set") and ("changed" in frame or "encodedBytes" in frame))):
+        raise ValueError("conflicting disk response fields")
+    if "profile" in frame and (trace is None or kind == "batch"):
+        raise ValueError("unexpected disk profile")
+    if "openAudit" in frame and (opening is None or kind != "done"):
+        raise ValueError("unexpected disk audit")
     if op == "cancel" and (kind != "error" or frame.get("code") != "cancelled"):
         raise ValueError("invalid cancellation reply")
     storage_write = op == "set" and kind == "error" and frame.get("code") == "storage"
@@ -447,8 +567,11 @@ def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int) -> d
     if kind == "error" and isinstance(frame.get("code"), str) and isinstance(frame.get("message"), str):
         # Old disk peers did not distinguish a rejected write from a failed refresh.
         unknown = storage_write and frame.get("commitUnknown", True)
-        raise PavoError(frame["code"], frame["message"], commit_unknown=unknown)
-    if kind == "done" and type(frame.get("revision")) is int and frame["revision"] >= 0:
+        # A malformed or unsupported request can fail before profile dispatch.
+        if trace and ("profile" in frame or trace.batches or frame["code"] != "protocol"):
+            trace.finish(frame)
+        raise PavoError(frame["code"], frame["message"], commit_unknown=unknown, profile=frame.get("profile"))
+    if kind == "done" and _count(frame.get("revision")):
         if op == "set":
             changed, size = frame.get("changed"), frame.get("encodedBytes")
             if (revision is None or not 1 <= updates <= 4096
@@ -457,14 +580,21 @@ def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int) -> d
                 raise ValueError("invalid disk write receipt")
             revision += int(changed != 0)
         # Even an empty read must deliver its column names before completion.
-        if op in ("query", "explain") or frame["revision"] != revision:
+        if op in ("query", "explain", "profile") or frame["revision"] != revision:
             raise ValueError("unexpected disk completion")
+        if trace:
+            trace.finish(frame)
+        if opening is not None:
+            _audit(frame, opening)
         return frame
-    if kind == "batch" and op in ("query", "explain", "next"):
+    if kind == "batch" and op in ("query", "explain", "profile", "next"):
         columns, rows = frame.get("columns"), frame.get("rows")
         if (isinstance(columns, list) and columns and all(isinstance(c, str) for c in columns)
                 and isinstance(rows, list) and (op != "next" or rows)
                 and all(isinstance(r, list) and len(r) == len(columns) for r in rows)):
+            if trace:
+                trace.rows += len(rows)
+                trace.batches += 1
             return frame
     raise ValueError("invalid disk response")
 
@@ -473,7 +603,8 @@ class DiskSession(_Child):
     """One trusted indexed v2 file. Reads use a single audited handle."""
 
     def __init__(self, path: PathLike, *, cli: PathLike, write: bool = False,
-                 max_graph_bytes: Optional[int] = None, timeout: float = 120):
+                 max_graph_bytes: Optional[int] = None, timeout: float = 120,
+                 profile_open: bool = False):
         db = Path(path).absolute()
         if db.is_symlink() or not db.is_file():
             raise ValueError("expected an existing regular database file")
@@ -482,6 +613,11 @@ class DiskSession(_Child):
         args = [str(Path(cli).absolute()), "--disk-session", str(db)]
         if write:
             args.append("--write")
+        if type(profile_open) is not bool:
+            raise ValueError("invalid profile_open")
+        self._opening: Options = {} if profile_open else None
+        if profile_open:
+            args.append("--profile-open")
         if max_graph_bytes is not None:
             if type(max_graph_bytes) is not int or not 1 <= max_graph_bytes <= 2**32:
                 raise ValueError("invalid graph capacity")
@@ -511,16 +647,17 @@ class DiskSession(_Child):
         if self._proc is None or self._busy:
             raise RuntimeError("session closed or already streaming")
 
-    def _send(self, op, *, snapshot=False, **fields):
+    def _send(self, op, *, snapshot=False, trace=None, **fields):
         self._check_owner()
         _value(fields)
         line = json.dumps(dict(fields, op=op), ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-        if len(line) > 1024 * 1024:
+        if len(line) > _DISK_REQUEST_LINE:
             raise ValueError("request exceeds 1 MiB")
         revision = self._pinned_revision if snapshot else self._revision
         updates = fields.get("updates")
         count = len(updates) if isinstance(updates, (list, tuple)) else 0
-        return self._exchange(op, line, lambda raw: _disk_frame(raw, op, revision, count))
+        opening = self._opening if op == "info" else None
+        return self._exchange(op, line, lambda raw: _disk_frame(raw, op, revision, count, trace, opening))
 
     def _done(self, op, **fields):
         self._available()
@@ -547,17 +684,27 @@ class DiskSession(_Child):
     @contextmanager
     def pages(self, query: str, params: Options = None, *, page_size: int = 256,
               pinned: bool = False, explain: bool = False, steps: Optional[int] = None,
-              byte_limit: Optional[int] = None) -> Iterator[Iterator[Result]]:
-        """Closing the context cancels a pending batch and consumes its reply."""
+              byte_limit: Optional[int] = None, timing: bool = False,
+              on_profile: Optional[Callable[[dict, Optional[int]], None]] = None) -> Iterator[Iterator[Result]]:
+        """A pending batch is cancelled on exit. on_profile receives (report, revision or None)."""
         self._available()
+        if type(timing) is not bool or (timing and on_profile is None):
+            raise ValueError("timing requires a profiled read")
+        if on_profile is not None and (explain or not callable(on_profile)):
+            raise ValueError("expected a profile callback without explain")
         fields = dict(query=query, params=_params(params), batchRows=page_size, pinned=pinned)
+        trace = None
+        if on_profile is not None:
+            trace = _Trace(timing, page_size, steps, byte_limit)
+            fields["timing"] = timing
         if steps is not None:
             fields["steps"] = steps
         if byte_limit is not None:
             fields["bytes"] = byte_limit
 
         def stream():
-            frame = self._send("explain" if explain else "query", **fields)
+            op = "profile" if trace else ("explain" if explain else "query")
+            frame = self._send(op, trace=trace, **fields)
             # Keep the schema and whether the batch was empty independent
             # of mutations to the lists handed to the caller.
             columns = frame["columns"].copy()
@@ -573,12 +720,12 @@ class DiskSession(_Child):
                 except BaseException:
                     if self._proc is not None:
                         try:
-                            self._send("cancel")
+                            self._send("cancel", trace=trace)
                         except PavoError as error:
                             if error.stage != "cancelled":
                                 raise
                     raise
-                frame = self._send("next", snapshot=pinned)
+                frame = self._send("next", snapshot=pinned, trace=trace)
 
         it = stream()
         self._busy = True
@@ -589,6 +736,8 @@ class DiskSession(_Child):
                 it.close()
             finally:
                 self._busy = False
+                if trace and trace.report is not None:
+                    on_profile(trace.report, trace.revision)
 
     def query(self, query: str, params: Options = None, **options) -> Result:
         result = Result([], [])
@@ -597,3 +746,18 @@ class DiskSession(_Child):
                 result.columns = page.columns
                 result.rows.extend(page.rows)
         return result
+
+    def profile(self, query: str, params: Options = None, **options) -> ProfiledResult:
+        """Collect rows and measurements in one read. Add timing=True for row times."""
+        measurement = None
+
+        def capture(report, revision):
+            nonlocal measurement
+            measurement = (revision, report)
+
+        result = self.query(query, params, on_profile=capture, **options)
+        if measurement is None:
+            self.close()
+            raise PavoError("transport", "missing profile completion")
+        revision, report = measurement
+        return ProfiledResult(result.columns, result.rows, revision, report)
