@@ -188,18 +188,60 @@ class SoakEvidence(unittest.TestCase):
                     soak.run(binary, report, 1, 1, 0)
                 self.assertEqual(report.read_bytes(), raw)
 
+    def test_reader_requires_clean_exit_after_final_reply(self):
+        for code in (0, 101, soak.KILL_CODE, None):
+            with self.subTest(code=code), patch.object(soak, "DiskSession") as session, \
+                    patch.object(soak, "verify", return_value=4) as check:
+                context = session.return_value
+                db = context.__enter__.return_value
+                proc = db._proc = Mock(returncode=None)
+
+                def close(*args):
+                    db._proc = None
+                    proc.returncode = code
+                    return False
+
+                context.__exit__.side_effect = close
+                if code == 0:
+                    self.assertEqual(soak.verify_reader(None, None, 53, 3, allow_change=True), 4)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "unexpected reader exit"):
+                        soak.verify_reader(None, None, 53, 3, allow_change=True)
+                check.assert_called_once_with(db, 53, 3, allow_change=True)
+                context.__exit__.assert_called_once()
+
+    def test_interrupt_rejects_early_exit_and_unrelated_crashes(self):
+        proc = Mock(returncode=None)
+        proc.poll.return_value = 101
+        with self.assertRaisesRegex(RuntimeError, "unexpected early exit"):
+            soak.interrupt(proc)
+        proc.kill.assert_not_called()
+        proc.poll.return_value = None
+        for code in (0, 101, -11):
+            proc.wait.return_value = code
+            with self.subTest(code=code), self.assertRaisesRegex(RuntimeError, "unexpected interrupted"):
+                soak.interrupt(proc)
+        # Even a matching code is not an injected interruption if kill
+        # detected a process that had already exited.
+        proc.kill.side_effect = lambda: setattr(proc, "returncode", soak.KILL_CODE)
+        proc.wait.return_value = soak.KILL_CODE
+        with self.assertRaisesRegex(RuntimeError, "worker exited before interruption"):
+            soak.interrupt(proc)
+
     def test_probe_never_consumes_a_buffered_response(self):
         with patch.object(soak, "DiskSession") as session, patch.object(soak, "verify"):
             db = session.return_value.__enter__.return_value
             proc = db._proc
+            proc.returncode = None
             proc.poll.return_value = None
-            proc.wait.return_value = -9
+            proc.wait.return_value = soak.KILL_CODE
             db._watchdog.disarm.return_value = False
             soak.lose_receipt(None, None, 53, 0, {"sequence": 1})
             sent = json.loads(proc.stdin.write.call_args.args[0])
             self.assertEqual(sent["updates"], [{"key": 2, "value": 43}, {"key": 3, "value": 31}])
             proc.stdin.flush.assert_called_once()
             proc.kill.assert_called_once()
+            proc.wait.assert_called_once_with(timeout=10)
             self.assertEqual(proc.stdout.mock_calls, [])
 
 

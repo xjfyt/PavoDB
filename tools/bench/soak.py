@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,10 @@ from pavodb import DiskSession
 from check_disk_clients import ALL, POINT, seed
 from workload_process import windows_metrics
 from verify_soak import DAY, fingerprint, score_pair, validate
+
+
+# Popen.kill uses TerminateProcess(..., 1) on Windows and SIGKILL on POSIX.
+KILL_CODE = 1 if os.name == "nt" else -signal.SIGKILL
 
 
 def sample(proc):
@@ -48,12 +53,26 @@ def verify(db, expected, scores, *, allow_change=False):
     raise RuntimeError("incomplete graph or mixed lost-receipt update")
 
 
+def verify_reader(cli, path, expected, scores, *, allow_change=False):
+    with DiskSession(path, cli=cli) as db:
+        # close() clears db._proc and can force a stalled reader to exit.
+        proc = db._proc
+        actual = verify(db, expected, scores, allow_change=allow_change)
+    if proc.returncode != 0:
+        raise RuntimeError(f"unexpected reader exit: {proc.returncode}")
+    return actual
+
+
 def interrupt(proc):
     if proc.poll() is not None:
         raise RuntimeError("unexpected early exit")
     proc.kill()
-    if proc.wait(timeout=10) == 0:
-        raise RuntimeError("expected interrupted worker")
+    # Popen.kill can discover that the worker died between poll and kill.
+    if proc.returncode is not None:
+        raise RuntimeError(f"worker exited before interruption: {proc.returncode}")
+    code = proc.wait(timeout=10)
+    if code != KILL_CODE:
+        raise RuntimeError(f"unexpected interrupted worker exit: {code}")
 
 
 def lose_receipt(cli, path, expected, scores, cycle):
@@ -87,8 +106,7 @@ def exercise(cli, path, count, expected, stats, cycle):
             # A writable open performs redb recovery before the read-only audit.
             subprocess.run([cli, "--existing", path, "-c", "MATCH (n:V) RETURN n.id"],
                            check=True, timeout=60, stdout=subprocess.DEVNULL)
-            with DiskSession(path, cli=cli) as reopened:
-                actual = verify(reopened, expected, scores, allow_change=probe)
+            actual = verify_reader(cli, path, expected, scores, allow_change=probe)
         finally:
             took = time.perf_counter() - started
             cycle["probeRecoverySeconds" if probe else "recoverySeconds"] = took
@@ -142,8 +160,7 @@ def exercise(cli, path, count, expected, stats, cycle):
     with tempfile.TemporaryDirectory(dir=path.parent) as d:
         backup = Path(d) / "backup.pavo"
         shutil.copyfile(path, backup)
-        with DiskSession(backup, cli=cli) as copy:
-            verify(copy, expected, scores)
+        verify_reader(cli, backup, expected, scores)
         stats["backups"] += 1
         cycle["diskBytes"] = path.stat().st_size + backup.stat().st_size
     cycle.update(verifiedScore=expected, scores=score_pair(scores))
