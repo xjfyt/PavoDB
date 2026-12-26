@@ -52,6 +52,8 @@ python3 tools/python/graphrag.py --runner target/debug/pavo-runner
 | 应用场景 | 入口 |
 |---|---|
 | 按需查询已关闭的 v2 文件 | [磁盘 Cypher 子集](crates/pavodb/DISK_QUERY.md) · [主键与邻接索引](prototypes/storage/INDEX.md) · `pavo --disk-query database.pavo -c 'MATCH (n) RETURN count(*)'` |
+| 查清开库和查询的耗时 | [单次查询的计划与实耗](crates/pavodb/DISK_QUERY.md) · [会话开库统计](docs/11-hosts/03-disk-session.md) · [生成本地离线报告](tools/bench/profile-report.md) |
+| 导入前核对一批变更 | [只读试导入](docs/10-developer-api/02-resumable-import.md) · `pavo --disk-import-preview database.pavo --source crm --sequence 1 --input batch.json` |
 | 从现有客户端接入本地服务 | [Bolt 5.4 子集与授权](docs/11-hosts/02-bolt.md) · [HTTP 服务](docs/11-hosts/01-http.md) |
 | 追溯知识、更正和撤回 | [独立账本命令](crates/pavodb-knowledge/README.md) · [来源及双时间](docs/04-modules/08-knowledge-journal.md) · [撤权与检索](docs/04-modules/12-knowledge-search.md) |
 | 交换双语词表和核对质量 | [RDF 与 SKOS](docs/04-modules/09-rdf-skos.md) · [形状校验](docs/04-modules/11-validation.md) · [规则证明](docs/04-modules/10-inference.md) |
@@ -75,6 +77,7 @@ fi
 ## 三、使用边界
 
 - 仅使用可丢弃的合成数据或离线副本。磁盘 v2 增量提交，单条值上限 8 MiB，逻辑值默认总计 256 MiB，64 位进程可显式设置至 4 GiB。常规查询仍需载入全图。按需读取 v2 文件可用 [RecordReader](docs/10-developer-api/00-overview.md)、`pavo --records` 或上表的 `--disk-query` 子集。旧版 v1 只读，可用 `pavo --copy SOURCE NEW_DIRECTORY` 复制到新格式。
+- 试导入要求已有索引的 v2 文件，只检查一批新增数据，不写入图或推进收据。命令行输入上限为 4 MiB、4,096 行。`--disk-query` 默认不开统计。加 `--profile` 返回当前执行的计划和实耗，加 `--profile --timing` 同时记录耗时。
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
 - [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，HTTP 与 Bolt 为两种独立启动模式，均只用于可信本地验证，暂不提供生产部署和集群保证。
 - 版本 `0.1.0-preview.1` 面向开发试用。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。

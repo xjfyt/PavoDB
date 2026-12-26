@@ -9,4 +9,4 @@
 
 ## 二、中断模拟
 
-[SQLite 测试说明](https://www.sqlite.org/testing.html#crash_testing)用替换虚拟文件系统来模拟中断。在 PavoDB 已有的[恢复演练](../../05-maintenance/02-recovery.md)中，进程退出、受限内存文件系统空间不足和虚拟机中断按故障位置分别验证。下一轮可补同一提交内多个写入位置的定点故障，尤其区分收到确认前后。没有移植 SQLite 的文件系统或日志实现，设备本身掉电仍待验证。
+[SQLite 测试说明](https://www.sqlite.org/testing.html#crash_testing)用替换虚拟文件系统来模拟中断。在 PavoDB 已有的[恢复演练](../../05-maintenance/02-recovery.md)中，进程退出、受限内存文件系统空间不足和虚拟机中断按故障位置分别验证。连续演练在确认写之后中断仍有待续页的进程，还可单独发送一批两行更新后中断且不读回执。前者必须保留确认值，后者允许整批新值或整批旧值。按[报告复核实现](../../../tools/bench/verify_soak.py)逐轮检查状态与累计次数。尚未在同一提交内按写入位置注入故障。没有移植 SQLite 的文件系统或日志实现，设备本身掉电仍待验证。
