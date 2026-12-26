@@ -209,6 +209,8 @@ pub(crate) struct Audit<'a> {
     packed: Option<Packed>,
     edges: Vec<Endpoints>,
     limit: usize,
+    packed_edges: u64,
+    wide_edges: u64,
 }
 
 impl<'a> Audit<'a> {
@@ -227,6 +229,8 @@ impl<'a> Audit<'a> {
             packed: None,
             edges: Vec::new(),
             limit: 0,
+            packed_edges: 0,
+            wide_edges: 0,
         }
     }
 
@@ -263,6 +267,7 @@ impl<'a> Audit<'a> {
                 check_key(table, name, key(edge))?;
             }
         }
+        self.wide_edges += self.edges.len() as u64;
         self.edges.clear();
         Ok(())
     }
@@ -298,6 +303,7 @@ impl<'a> Audit<'a> {
             }
             if let Some(packed) = &mut self.packed {
                 if packed.push(src, dst, id, self.limit) {
+                    self.packed_edges += 1;
                     if packed.keys.len() == 3 * self.limit {
                         packed.flush(self.tables, self.budget)?;
                     }
@@ -327,7 +333,12 @@ impl<'a> Audit<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
+        self.finish_with(None)
+    }
+
+    pub(crate) fn finish_with(mut self, report: Option<&mut crate::IndexAudit>) -> Result<()> {
+        let dense_edges = self.dense.as_ref().map_or(0, |d| d.count as u64);
         if let Some(dense) = self.dense.take() {
             dense.verify(self.tables, self.budget)?;
         }
@@ -338,6 +349,17 @@ impl<'a> Audit<'a> {
         self.budget.check()?;
         if let Some(properties) = &self.tables.properties {
             properties.check_counts(&self.counts)?;
+        }
+        if let Some(profile) = report {
+            profile.dense_edges = dense_edges;
+            profile.packed_edges = self.packed_edges;
+            profile.wide_edges = self.wide_edges;
+            profile.direct_edges = profile
+                .edges
+                .checked_sub(dense_edges)
+                .and_then(|n| n.checked_sub(self.packed_edges))
+                .and_then(|n| n.checked_sub(self.wide_edges))
+                .ok_or_else(inconsistent)?;
         }
         Ok(())
     }

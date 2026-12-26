@@ -1,6 +1,6 @@
 //! Narrow v2 point updates. An exclusive owner verifies the file once. A
 //! mutation changes one unindexed scalar per node and preserves every row length.
-use super::{RecordReader, inconsistent};
+use super::{IndexAudit, RecordReader, inconsistent};
 use crate::{CommitStats, StoreOptions, disk, index, publish_after_commit, records, storage};
 use pavodb_contracts::{Budget, Error, Result, Value};
 use redb::{
@@ -84,7 +84,12 @@ impl Version {
         })
     }
 
-    fn audited(db: &Database, options: StoreOptions, budget: &Budget) -> Result<Self> {
+    fn audited(
+        db: &Database,
+        options: StoreOptions,
+        budget: &Budget,
+        report: Option<&mut IndexAudit>,
+    ) -> Result<Self> {
         let tx = db.begin_read().map_err(storage)?;
         let catalogue = tx.open_table(records::CATALOG).map_err(storage)?;
         check_catalogue(&catalogue, budget)?;
@@ -95,7 +100,11 @@ impl Version {
             ));
         }
         let version = Self::indexed(&tx, reader, catalogue)?;
-        version.reader.verify_indexes(budget)?;
+        if let Some(profile) = report {
+            *profile = version.reader.verify_indexes_profiled(budget)?;
+        } else {
+            version.reader.verify_indexes(budget)?;
+        }
         Ok(version)
     }
 
@@ -159,9 +168,30 @@ impl PointWriter {
         options: StoreOptions,
         budget: &Budget,
     ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), options, budget, None)
+    }
+
+    /// As for [Self::open_with_options], reporting the mandatory verification
+    /// of the initial snapshot. Subsequent snapshots do not repeat the audit.
+    pub fn open_profiled(
+        path: impl AsRef<Path>,
+        options: StoreOptions,
+        budget: &Budget,
+    ) -> Result<(Self, IndexAudit)> {
+        let mut report = IndexAudit::default();
+        let writer = Self::open_inner(path.as_ref(), options, budget, Some(&mut report))?;
+        Ok((writer, report))
+    }
+
+    fn open_inner(
+        path: &Path,
+        options: StoreOptions,
+        budget: &Budget,
+        report: Option<&mut IndexAudit>,
+    ) -> Result<Self> {
         budget.check()?;
-        let db = disk::open_maintenance(path.as_ref())?;
-        let version = Version::audited(&db, options, budget)?;
+        let db = disk::open_maintenance(path)?;
+        let version = Version::audited(&db, options, budget, report)?;
         Ok(Self {
             current: RwLock::new(Some(Arc::new(version))),
             writer: Mutex::new(()),

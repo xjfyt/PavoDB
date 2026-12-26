@@ -3,6 +3,27 @@
 use super::*;
 use redb::Durability;
 use std::ops::RangeInclusive;
+use std::time::{Duration, Instant};
+
+/// Work proven by one successful full verification of one snapshot.
+/// Node and edge times include the corresponding index checks performed
+/// in the walk. The final pass drains pending batches and checks totals.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct IndexAudit {
+    pub nodes: u64,
+    pub edges: u64,
+    pub property_keys: u64,
+    pub endpoint_checks: u64,
+    pub endpoint_hits: u64,
+    pub dense_edges: u64,
+    pub packed_edges: u64,
+    pub wide_edges: u64,
+    pub direct_edges: u64,
+    pub node_pass: Duration,
+    pub edge_pass: Duration,
+    pub finish: Duration,
+    pub elapsed: Duration,
+}
 
 mod endpoints;
 #[cfg(test)]
@@ -24,6 +45,16 @@ impl RecordReader {
         &self,
         budget: &Budget,
         edge_ids: Option<RangeInclusive<u64>>,
+        visit: impl FnMut(RecordKind, u64, &Value) -> Result<()>,
+    ) -> Result<()> {
+        self.walk_with(budget, edge_ids, None, visit)
+    }
+
+    fn walk_with(
+        &self,
+        budget: &Budget,
+        edge_ids: Option<RangeInclusive<u64>>,
+        mut report: Option<&mut IndexAudit>,
         mut visit: impl FnMut(RecordKind, u64, &Value) -> Result<()>,
     ) -> Result<()> {
         budget.check()?;
@@ -35,6 +66,7 @@ impl RecordReader {
             (RecordKind::Node, self.info.nodes),
             (RecordKind::Edge, self.info.edges),
         ] {
+            let started = report.as_ref().map(|_| Instant::now());
             let mut previous = 0;
             let mut count = 0;
             for pair in self.tables(kind).0.iter().map_err(storage)? {
@@ -61,7 +93,11 @@ impl RecordReader {
                 }
                 let (row, schema) = self.checked_value(kind, id, raw.value(), budget)?;
                 if kind == RecordKind::Edge {
-                    endpoints.check_edge(schema, &row, budget)?;
+                    let (checked, hits) = endpoints.check_edge(schema, &row, budget)?;
+                    if let Some(profile) = report.as_deref_mut() {
+                        profile.endpoint_checks += checked;
+                        profile.endpoint_hits += hits;
+                    }
                 }
                 budget.check()?;
                 visit(kind, id, &row)?;
@@ -71,6 +107,18 @@ impl RecordReader {
             }
             if count != expected {
                 return Err(inconsistent());
+            }
+            if let (Some(t), Some(profile)) = (started, report.as_deref_mut()) {
+                match kind {
+                    RecordKind::Node => {
+                        profile.nodes = count;
+                        profile.node_pass = t.elapsed();
+                    }
+                    RecordKind::Edge => {
+                        profile.edges = count;
+                        profile.edge_pass = t.elapsed();
+                    }
+                }
             }
         }
         if bytes != self.entity_bytes {
@@ -85,7 +133,25 @@ impl RecordReader {
         self.verify_batched(budget, index::REBUILD_ROWS)
     }
 
+    /// Verify the same indexes as [Self::verify_indexes], with per-pass timing
+    /// and access counts. No per-record clocks. Errors never yield a report.
+    pub fn verify_indexes_profiled(&self, budget: &Budget) -> Result<IndexAudit> {
+        let mut report = IndexAudit::default();
+        self.audit_with(budget, index::REBUILD_ROWS, Some(&mut report))?;
+        Ok(report)
+    }
+
     fn verify_batched(&self, budget: &Budget, rows: usize) -> Result<()> {
+        self.audit_with(budget, rows, None)
+    }
+
+    fn audit_with(
+        &self,
+        budget: &Budget,
+        rows: usize,
+        mut report: Option<&mut IndexAudit>,
+    ) -> Result<()> {
+        let started = report.as_ref().map(|_| Instant::now());
         budget.check()?;
         let tables = self
             .indexes
@@ -97,10 +163,20 @@ impl RecordReader {
             rows,
             span.as_ref(),
         );
-        self.walk(budget, span, |kind, id, row| {
+        self.walk_with(budget, span, report.as_deref_mut(), |kind, id, row| {
             audit.check(kind == RecordKind::Node, id, row)
         })?;
-        audit.finish()
+        if let (Some(t), Some(profile)) = (started, report) {
+            let finish = Instant::now();
+            audit.finish_with(Some(profile))?;
+            // check_counts has compared each non-null count with actual hits.
+            profile.property_keys = self.property_indexes().map(|(_, _, n, _)| n).sum();
+            profile.finish = finish.elapsed();
+            profile.elapsed = t.elapsed();
+            Ok(())
+        } else {
+            audit.finish()
+        }
     }
 
     /// Exclusively rebuild derived tables on a closed v2 file. Entity records

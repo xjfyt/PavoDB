@@ -358,3 +358,49 @@ fn audit_rejects_substituted_edge_ids_in_dense_streams() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn profiled_audit_accounts_for_every_edge_and_charges_the_same_budget() -> Result<()> {
+    for (rows, other, counts) in [
+        (0, 2, [0, 0, 0, 7]),
+        (1, 2, [0, 7, 0, 0]),
+        (2, 2, [7, 0, 0, 0]),
+        (2, WIDE + 1, [0, 3, 4, 0]),
+        (index::REBUILD_ROWS, WIDE + 1, [0, 0, 0, 7]),
+    ] {
+        let f = audit_fixture(DENSE, other)?;
+        let r = RecordReader::open(&f.0)?;
+        let (budget, ordinary) = Budget::default().metered();
+        r.verify_batched(&budget, rows)?;
+        let (steps, bytes) = ordinary.used();
+        let mut a = IndexAudit::default();
+        let (budget, measured) = Budget::new(steps, bytes).metered();
+        r.audit_with(&budget, rows, Some(&mut a))?;
+        assert_eq!(measured.used(), ordinary.used());
+        assert_eq!((a.nodes, a.edges, a.property_keys), (3, 7, 0));
+        assert_eq!(
+            [a.dense_edges, a.packed_edges, a.wide_edges, a.direct_edges],
+            counts
+        );
+        // Two loops count once each. SHORT and WIDE fall outside the stamp pages.
+        assert_eq!(a.endpoint_checks, 12);
+        assert_eq!(a.endpoint_hits, if other == 2 { 8 } else { 6 });
+        assert!(a.node_pass + a.edge_pass + a.finish <= a.elapsed);
+        assert_eq!(
+            r.audit_with(&Budget::new(steps - 1, bytes), rows, Some(&mut a))
+                .unwrap_err()
+                .stage,
+            "budget"
+        );
+    }
+    let f = audit_fixture(DENSE, 2)?;
+    substitute_key(&f, "ix1_out", (1, 3), (2, 3))?;
+    let r = RecordReader::open(&f.0)?;
+    assert_eq!(
+        r.verify_indexes_profiled(&Budget::default())
+            .unwrap_err()
+            .stage,
+        "storage"
+    );
+    Ok(())
+}

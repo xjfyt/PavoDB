@@ -114,15 +114,25 @@ impl<'r> CheckedNodes<'r> {
         Ok(Cow::Owned(name))
     }
 
-    pub(super) fn check_edge(&self, schema: &Schema, row: &Value, budget: &Budget) -> Result<()> {
+    // Report the number of endpoint checks and the subset served by stamps.
+    pub(super) fn check_edge(
+        &self,
+        schema: &Schema,
+        row: &Value,
+        budget: &Budget,
+    ) -> Result<(u64, u64)> {
         let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
         let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
         // As in decode without an anchor: destination first, self-loop once.
         let to = self.label(dst, budget)?;
+        let cached = u64::from(matches!(to, Cow::Borrowed(_)));
         if src == dst {
-            RecordReader::check_endpoints(schema, &to, &to)
+            RecordReader::check_endpoints(schema, &to, &to)?;
+            Ok((1, cached))
         } else {
-            RecordReader::check_endpoints(schema, &self.label(src, budget)?, &to)
+            let from = self.label(src, budget)?;
+            RecordReader::check_endpoints(schema, &from, &to)?;
+            Ok((2, cached + u64::from(matches!(from, Cow::Borrowed(_)))))
         }
     }
 }

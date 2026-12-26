@@ -15,6 +15,7 @@ mod point_write;
 mod seek;
 
 pub use access::{ReadAccess, ReadCounts};
+pub use maintenance::IndexAudit;
 pub use point_write::{PointSnapshot, PointWriter};
 
 type Table = ReadOnlyTable<u64, &'static [u8]>;

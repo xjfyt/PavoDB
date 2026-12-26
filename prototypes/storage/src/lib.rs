@@ -6,7 +6,8 @@ mod index;
 mod reader;
 mod records;
 pub use reader::{
-    PointSnapshot, PointWriter, ReadAccess, ReadCounts, RecordInfo, RecordKind, RecordReader,
+    IndexAudit, PointSnapshot, PointWriter, ReadAccess, ReadCounts, RecordInfo, RecordKind,
+    RecordReader,
 };
 
 use std::path::Path;
