@@ -58,7 +58,7 @@ impl Session {
                 step(&mut out, 0, "Procedure", &name)
             }
             Parsed::Single(s) => {
-                let bound = pavodb_binder::plan(s, graph, params)?;
+                let bound = pavodb_binder::plan_with_budget(s, graph, params, budget)?;
                 describe(&mut out, 0, &bound, graph, params);
             }
             Parsed::Union { branches, mode } => {

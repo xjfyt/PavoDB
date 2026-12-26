@@ -4,6 +4,7 @@
 mod aggregate;
 mod expr;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use expr::Kind;
@@ -15,6 +16,8 @@ type Scope = BTreeMap<String, Kind>;
 struct Binder<'a> {
     graph: &'a Graph,
     params: &'a Params,
+    checked: &'a RefCell<BTreeSet<&'a str>>,
+    budget: &'a Budget,
     subqueries: bool,
 }
 
@@ -52,12 +55,26 @@ pub fn plan<'a>(
     graph: &Graph,
     params: &Params,
 ) -> Result<std::borrow::Cow<'a, Statement>> {
+    plan_with_budget(stmt, graph, params, &Budget::default())
+}
+
+/// Validate a used list or map once per statement, including repeated
+/// references across nested scopes. Scalar parameters need no extra walk.
+pub fn plan_with_budget<'a>(
+    stmt: &'a Statement,
+    graph: &Graph,
+    params: &Params,
+    budget: &Budget,
+) -> Result<std::borrow::Cow<'a, Statement>> {
     use std::borrow::Cow;
+    budget.check()?;
     #[cfg(feature = "temporal")]
     params.values().try_for_each(|v| external(v, 0))?;
     let binder = Binder {
         graph,
         params,
+        checked: &RefCell::default(),
+        budget,
         subqueries: false,
     };
     let mut expanded = Cow::Borrowed(stmt);
@@ -141,6 +158,8 @@ pub fn union_plans<'a>(
     let binder = Binder {
         graph,
         params,
+        checked: &RefCell::default(),
+        budget,
         subqueries: false,
     };
     let mut types = Vec::new();

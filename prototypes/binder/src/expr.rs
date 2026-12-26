@@ -146,11 +146,41 @@ impl Kind {
     }
 }
 
+// Containers retain dynamic element types. Check their numeric domain
+// before evaluation so an out-of-range unsigned integer can never be
+// implicitly treated as a rounded DOUBLE in comparisons or DISTINCT.
+fn check_container(value: &Value, depth: usize, budget: &pavodb_contracts::Budget) -> Result<()> {
+    if depth > 128 {
+        return Err(invalid("input value exceeds maximum depth"));
+    }
+    match value {
+        Value::Array(items) => {
+            budget.tick(items.len())?;
+            items
+                .iter()
+                .try_for_each(|v| check_container(v, depth + 1, budget))
+        }
+        Value::Object(map) => {
+            budget.tick(map.len())?;
+            map.values()
+                .try_for_each(|v| check_container(v, depth + 1, budget))
+        }
+        Value::Number(_) => Kind::value(value).map(drop),
+        _ => Ok(()),
+    }
+}
+
 impl Binder<'_> {
     pub(super) fn parameter(&self, key: &str) -> Result<&Value> {
-        self.params
-            .get(key)
-            .ok_or_else(|| invalid(format!("missing parameter ${key}")))
+        let (name, value) = self
+            .params
+            .get_key_value(key)
+            .ok_or_else(|| invalid(format!("missing parameter ${key}")))?;
+        if (value.is_array() || value.is_object()) && !self.checked.borrow().contains(key) {
+            check_container(value, 0, self.budget)?;
+            self.checked.borrow_mut().insert(name);
+        }
+        Ok(value)
     }
 
     fn list_item(&self, scope: &Scope, values: &[Expr]) -> Result<Kind> {
@@ -197,6 +227,9 @@ impl Binder<'_> {
             Expr::Literal(value) => {
                 #[cfg(feature = "temporal")]
                 super::external(value, 0)?;
+                if value.is_array() || value.is_object() {
+                    check_container(value, 0, self.budget)?;
+                }
                 Kind::value(value)
             }
             Expr::Param(key) => Kind::value(self.parameter(key)?),

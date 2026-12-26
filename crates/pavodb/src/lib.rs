@@ -327,7 +327,7 @@ impl Session {
             {
                 return procedures::run(name, args, params, graph, budget);
             }
-            let plan = pavodb_binder::plan(stmt, graph, params)?;
+            let plan = pavodb_binder::plan_with_budget(stmt, graph, params, budget)?;
             let stmt = plan.as_ref();
             let output = match stmt {
                 Statement::Call { name, args } => metadata(graph, name, args, params)?,
@@ -340,7 +340,7 @@ impl Session {
             let Parsed::Single(stmt) = stmt else {
                 return Err(Error::new("unsupported", "updating UNION branches"));
             };
-            let plan = pavodb_binder::plan(stmt, writer.view(), params)?;
+            let plan = pavodb_binder::plan_with_budget(stmt, writer.view(), params, budget)?;
             let stmt = plan.as_ref();
             let output = match stmt {
                 Statement::CreateTable {

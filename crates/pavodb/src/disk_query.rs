@@ -88,7 +88,8 @@ impl SnapshotQuery<'_> {
             ));
         };
         let graph = self.0.catalogue();
-        if let Cow::Owned(expanded) = pavodb_binder::plan(&stmt, graph, params)? {
+        if let Cow::Owned(expanded) = pavodb_binder::plan_with_budget(&stmt, graph, params, budget)?
+        {
             stmt = expanded;
         }
         let plan = StreamMatch::compile(&mut stmt, graph, params, budget)?;
