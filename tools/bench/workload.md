@@ -139,7 +139,7 @@ python3 tools/bench/disk_session.py --workspace large-long-tail --scale large --
 
 ### 1、交替比较两份 CLI
 
-[开库对照驱动](compare_sessions.py)依次启动原会话驱动，每次独立限额、建立副本并校验全部请求。使用同一系统的两个 release 程序，源码提交必须通过构建记录另行核实。以下环境变量分别指向程序和对应完整 Git 提交，输出目录须不存在。
+[开库对照驱动](compare_sessions.py)依次启动原会话驱动，每次独立限额、建立副本并校验全部请求。使用同一系统的两个 release 程序，源码提交必须通过构建记录另行核实。为每个版本单独设置新目录 `CARGO_TARGET_DIR` 和 `CARGO_BUILD_BUILD_DIR`，保留各自的构建日志与程序摘要。仅切换源码目录并复制最终程序仍可能复用另一版的路径依赖。以下环境变量分别指向程序和对应完整 Git 提交，输出目录须不存在。
 
 ```bash
 python3 -m unittest discover -s tools/bench -p test_compare_sessions.py

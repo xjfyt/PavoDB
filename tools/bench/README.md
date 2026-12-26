@@ -112,10 +112,10 @@ out=$(mktemp -d)
 example=crates/pavodb/examples/import_edges.rs
 git worktree add --detach "$out/base" d52f1c0
 cp "$example" "$out/base/$example"
-(cd "$out/base" && cargo build --release --locked -p pavodb --example import_edges)
-cp "$out/base/target/release/examples/import_edges" "$out/before"
-cargo build --release --locked -p pavodb --example import_edges
-cp target/release/examples/import_edges "$out/after"
+(cd "$out/base" && CARGO_TARGET_DIR="$out/old" CARGO_BUILD_BUILD_DIR="$out/old" cargo build --release --locked -p pavodb --example import_edges)
+cp "$out/old/release/examples/import_edges" "$out/before"
+CARGO_TARGET_DIR="$out/new" CARGO_BUILD_BUILD_DIR="$out/new" cargo build --release --locked -p pavodb --example import_edges
+cp "$out/new/release/examples/import_edges" "$out/after"
 python3 tools/bench/import_edges.py --baseline "$out/before" --candidate "$out/after" --rounds 16 --report "$out/import.json"
 cmp "$example" "$out/base/$example"
 rm "$out/base/$example"
@@ -123,3 +123,16 @@ git worktree remove "$out/base"
 ```
 
 每个程序先预热一次，再交替以旧版或新版开头，每次启动新进程。轮数须为不小于 2 的偶数。报告写入新文件，包含平台、二进制摘要、逐轮纳秒数、中位数及新版除以旧版的比值。比值小于 1 表示本次样本耗时更短。任一形状缺失、行数或位置不符、二进制在测量中发生变化均失败。对照不设硬性耗时阈值，不与按需磁盘会话的打开耗时合并。
+
+## 八、跨版本构建和重开检索索引
+
+[比较驱动](compare_index.py)使用本地 Git 中两个可信的提交。需要带 `tarfile.data_filter` 的 Python、Git 和两版已缓存的锁定依赖。`--baseline` 和 `--candidate` 接收提交摘要或 `HEAD`，仅构建已提交内容。驱动解开两个 Git 归档，分别设置空的 Cargo 目标和构建目录，离线编译默认特性的 `pavodb` 库，再用同一份[独立程序](index_probe.rs)和同版 Rust 链接。报告须为新路径。只在临时目录创建合成库及派生文件。
+
+```bash
+python3 -m unittest discover -s tools/bench -p test_compare_index.py
+python3 tools/bench/compare_index.py --baseline d58983b --candidate HEAD --pairs 4 --report index-ab.json
+```
+
+测量采用 112、1,120、4,480 份文档，每份有标题和 16 维向量。文档按固定种子生成，部分重复基向量产生同分，查询使用独立种子。每档旧版与候选交替先后，`--pairs` 接受 2 至 16 的偶数。每次在同一只读事务中先构建并保存一次，再计时构建五次。48 组查询每组分别执行 `ef=16/64/256` 的向量检索、词法检索、`ef=64` 混合检索，均取前十。第一轮保存全部结果，后三轮计时且必须逐行一致。四对运行时，每版每档有 20 个构建和每种检索 576 个计时样本。报告保留纳秒序列、中位数和按升序取第 ⌈0.95n⌉ 项的 p95。
+
+每档全部索引文件必须同长且 SHA-256 相同，再双向重开对方最后一次保存的文件。读回、各次预热和所有计时轮都要核对节点、次序及各路得分。重开不计入查询时延。报告另记工具、库、编译器和提交身份。此项核对两版行为是否相同，近邻遗漏另用[授权范围内的精确检索](../../docs/04-modules/12-knowledge-search.md)评估。
