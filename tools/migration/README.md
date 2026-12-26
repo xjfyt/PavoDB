@@ -1,7 +1,7 @@
 # 逻辑迁移原型
 
 > **维护提示** — 修改分片、字段映射、恢复规则或进程协议时更新
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 ## 一、隔离验证
 
@@ -15,6 +15,8 @@ python3 tools/migration/roundtrip.py \
   --source-runner 'python3 tools/conformance/reference.py kuzu' \
   --runner target/debug/pavo-runner
 ```
+
+`--runner` 与 `--source-runner` 各接收一条可信命令，以参数列表启动，不执行 shell 展开。Windows 可直接传 `target\debug\pavo-runner.exe`，单个已存在的 `.exe` 路径可以含空格。多参数命令请在传入值内用单引号或双引号包住带空格的片段。片段含单引号时用双引号包住整个片段。反斜杠按路径字符保留，不用于转义引号。Python 调用方可以用 `shlex.join` 生成命令。其他系统继续按 `shlex.split` 的 POSIX 规则拆分。
 
 `roundtrip.py` 从原版建两张节点表和一张双端点关系表，含重复业务键分属不同节点表、两个完全相同的平行边、大整数、Unicode 和空值。导入候选并重开，重复恢复，再导回独立原版库。C32 校对候选的端点与重数，C31、C33 校对回导值与平行边，C34 破坏末片并核实写前拒绝，C35 核实失败后原件摘要。标准输出每个编号一个布尔值，出错即停止。只有 `true` 代表对应检查完成，`false` 包含未运行项，具体中断原因见标准错误。全部完成退出码为 0。
 

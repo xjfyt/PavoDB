@@ -60,9 +60,31 @@ class Session:
         self.call("execute", query=query, params=params)
 
 
+def runner_argv(command, *, windows=sys.platform == "win32"):
+    """Parse the trusted runner command without invoking a shell."""
+    if windows:
+        # A shell can strip the outer quotes from a single executable path.
+        if command.lower().endswith(".exe") and '"' not in command:
+            try:
+                if Path(command).is_file():
+                    return [command]
+            except OSError:
+                pass  # A whole command with arguments may not be a valid path.
+        # Keep shlex.join's quote grouping, but never eat Windows separators.
+        lexer = shlex.shlex(command, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        lexer.escape = ""
+        argv = list(lexer)
+    else:
+        argv = shlex.split(command)
+    require(argv and argv[0], "missing runner executable")
+    return argv
+
+
 @contextmanager
 def connect(runner, path):
-    with subprocess.Popen(shlex.split(runner), stdin=subprocess.PIPE,
+    with subprocess.Popen(runner_argv(runner), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as proc:
         db = Session(proc)
         stop = threading.Event()

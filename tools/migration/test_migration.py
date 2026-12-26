@@ -3,12 +3,13 @@
 from contextlib import nullcontext
 import copy
 from pathlib import Path
+import shlex
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from bundle import Bundle, catalog, check_row, part_path, write_bundle
-from migrate import describe, insert, restore, verified_prefix
+from migrate import describe, insert, restore, runner_argv, verified_prefix
 
 
 SCHEMA = [
@@ -30,6 +31,37 @@ DATA = {
 
 def reader(data):
     return lambda tables, name, pair: iter(data[(name, *(pair or []))])
+
+
+class RunnerTests(unittest.TestCase):
+    def test_windows_paths_and_quoted_arguments(self):
+        command = (r'D:\tools\python.exe "C:\图 数据\reference.py" kuzu '
+                   r'--dir \\host\share\fixtures #1')
+        self.assertEqual(runner_argv(command, windows=True),
+                         [r'D:\tools\python.exe', r'C:\图 数据\reference.py', 'kuzu',
+                          '--dir', r'\\host\share\fixtures', '#1'])
+
+    def test_single_executable_after_outer_quotes_are_stripped(self):
+        with TemporaryDirectory() as directory:
+            runner = Path(directory) / "图 O'Brien test.exe"
+            runner.touch()
+            self.assertEqual(runner_argv(str(runner), windows=True), [str(runner)])
+
+    def test_generated_commands_still_roundtrip(self):
+        argv = [r"C:\Program Files\工具\python.exe", r"D:\O'Brien\ref.py",
+                'a"b', '', 'value & arg', 'C:\\']
+        for windows in (True, False):
+            self.assertEqual(runner_argv(shlex.join(argv), windows=windows), argv)
+
+    def test_posix_escapes_are_preserved(self):
+        self.assertEqual(runner_argv(r'./test\ runner --dir "a b"', windows=False),
+                         ['./test runner', '--dir', 'a b'])
+
+    def test_malformed_command(self):
+        for windows in (True, False):
+            for command in ('', '  ', '"" foo', '"unfinished'):
+                with self.subTest(windows=windows, command=command), self.assertRaises(ValueError):
+                    runner_argv(command, windows=windows)
 
 
 class MigrationTests(unittest.TestCase):
