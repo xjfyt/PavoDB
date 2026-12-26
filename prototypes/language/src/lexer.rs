@@ -112,7 +112,9 @@ pub(super) fn unquote(raw: &str, start: usize) -> Result<String> {
 }
 
 pub(super) fn lex(source: &str) -> Result<Vec<Token>> {
-    let mut tokens = Vec::new();
+    // A short projection such as RETURN $x AS value needs six slots
+    // including End. Avoid growing the buffer for these common statements.
+    let mut tokens = Vec::with_capacity(8);
     let mut start = 0;
     while start < source.len() {
         let s = &source[start..];

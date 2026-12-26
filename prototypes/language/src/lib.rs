@@ -50,7 +50,10 @@ pub fn parse(query: &str) -> Result<Statement> {
 /// Extract parameter tokens without interpreting strings, comments or quoted identifiers.
 /// This is a lexical operation. Use parse_compound to validate the full syntax.
 pub fn parameter_names(query: &str) -> Result<Vec<String>> {
-    let mut parser = Parser::new(query)?;
+    collect_parameters(&mut Parser::new(query)?)
+}
+
+fn collect_parameters(parser: &mut Parser<'_>) -> Result<Vec<String>> {
     let mut names = std::collections::BTreeSet::new();
     while parser.token().kind != Kind::End {
         if parser.take("$") {
@@ -65,7 +68,27 @@ pub fn parameter_names(query: &str) -> Result<Vec<String>> {
 /// Parse one statement, optionally consisting of a chain of UNION branches.
 /// The lexer, source positions and input limits are shared by all branches.
 pub fn parse_compound(query: &str) -> Result<Parsed> {
+    compound(&mut Parser::new(query)?)
+}
+
+/// Parse a complete statement and collect sorted, distinct parameter names.
+/// Validate the grammar first so errors match [`parse_compound`]. Both
+/// operations use the same tokens and byte offsets from the original input.
+pub fn parse_with_parameters(query: &str) -> Result<(Parsed, Vec<String>)> {
     let mut parser = Parser::new(query)?;
+    let parsed = compound(&mut parser)?;
+    let names = if query.as_bytes().contains(&b'$') {
+        // The lexer stores immutable spans. Only name extraction needs to
+        // walk the tokens again, without reparsing the statement.
+        parser.pos = 0;
+        collect_parameters(&mut parser)?
+    } else {
+        Vec::new()
+    };
+    Ok((parsed, names))
+}
+
+fn compound(parser: &mut Parser<'_>) -> Result<Parsed> {
     let first = parser.statement()?;
     if !parser.take("UNION") {
         parser.end()?;

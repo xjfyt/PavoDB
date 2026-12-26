@@ -199,14 +199,9 @@ impl Session {
         )
     }
     pub fn prepare(&self, query: &str) -> Result<Prepared> {
-        let stmt = pavodb_language::parse_compound(query)?;
-        let names = if query.as_bytes().contains(&b'$') {
-            pavodb_language::parameter_names(query)?
-        } else {
-            Vec::new()
-        };
+        let (parsed, names) = pavodb_language::parse_with_parameters(query)?;
         Ok(Prepared {
-            parsed: stmt,
+            parsed,
             names,
             bytes: query.len(),
         })

@@ -387,3 +387,48 @@ fn case_requires_complete_arms_and_respects_expression_limits() {
     let operators = format!("RETURN CASE {} END", "WHEN 1=1 THEN 1 ".repeat(65));
     assert!(parse(&operators).is_err());
 }
+
+#[test]
+fn combined_parse_preserves_parameter_names_and_error_order() {
+    use pavodb_language::{Parsed, parameter_names, parse_compound, parse_with_parameters};
+
+    fn separate(text: &str) -> Result<(Parsed, Vec<String>)> {
+        let parsed = parse_compound(text)?;
+        let names = if text.as_bytes().contains(&b'$') {
+            parameter_names(text)?
+        } else {
+            Vec::new()
+        };
+        Ok((parsed, names))
+    }
+
+    let union = "RETURN $编号, $`a``b`, '$fake' AS `$alias` // $line\n\
+                 UNION ALL RETURN $ /* $hidden */ x, $编号, $`two words`;";
+    // A later malformed parameter must not mask the first syntax error.
+    let first = "RETURN '中', ) UNION RETURN $123";
+    for text in [
+        "RETURN 42",
+        "RETURN '$x' AS `$quoted` /* $comment */",
+        "MATCH (n:V {id:$id}) WHERE n.score > $min RETURN n.id LIMIT $limit",
+        "CREATE (:V {id:$key, score:$key})",
+        "RETURN $x UNION RETURN $`x` UNION ALL RETURN $X",
+        union,
+        first,
+        "RETURN $ok UNION ALL RETURN $",
+        "RETURN $``",
+        "RETURN $'quoted'",
+        "RETURN $x; RETURN $bad",
+        "RETURN $x /*",
+    ] {
+        assert_eq!(parse_with_parameters(text), separate(text), "{text}");
+    }
+    assert_eq!(
+        parse_with_parameters(union).unwrap().1,
+        ["a`b", "two words", "x", "编号"]
+    );
+    let error = parse_with_parameters(first).unwrap_err();
+    assert_eq!(
+        error.message,
+        format!("byte {}: expected identifier", first.find(')').unwrap())
+    );
+}

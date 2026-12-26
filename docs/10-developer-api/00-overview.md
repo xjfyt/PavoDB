@@ -26,7 +26,7 @@ fn main() -> Result<()> {
 }
 ```
 
-`prepare` 缓存解析结果。`run` 在每次执行前按新快照和参数重新绑定。`Output` 的列名和行保留顺序及重数，无 `ORDER BY` 的行序不作保证。类型使用 JSON 值，属性支持 INT64、DOUBLE、BOOL、STRING 和非主键 NULL。节点含 `_id` 和 `_label`，边另含 `_src` 与 `_dst`，路径含 `_nodes` 与 `_rels`。物理身份不可作为跨库业务键。
+`prepare` 返回由调用方持有的 `Prepared`。解析语句和提取参数名复用一次分词结果，保留原始 UTF-8 字节位置的错误诊断。每次 `run` 都按当次快照、参数和缺参策略重新绑定。`execute` 每次重新准备语句。`Output` 的列名和行保留顺序及重数，无 `ORDER BY` 的行序不作保证。类型使用 JSON 值，属性支持 INT64、DOUBLE、BOOL、STRING 和非主键 NULL。节点含 `_id` 和 `_label`，边另含 `_src` 与 `_dst`，路径含 `_nodes` 与 `_rels`。物理身份不可作为跨库业务键。
 
 ## 二、事务与失败
 
