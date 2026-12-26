@@ -91,4 +91,13 @@ python3 scripts/package-preview.py --revision "$(git rev-parse HEAD)"
 
 [打包脚本](../../scripts/package-preview.py)只接受当前架构的默认 release 配置。使用已复核的干净源码，保持仓库版本、源码提交、锁文件和实际二进制一致。另跑核心与知识验收、千万边按需会话以及[连续恢复](../05-maintenance/02-recovery.md)，分别记录平台、运行时长和差异。工作区测试会重新编译部分可执行文件，先冻结候选，再以副本验收。Windows 程序使用 `.exe`，Linux 另核对实际引用的 glibc 符号。
 
+在带[离线核对工具](../../scripts/check_preview.py)的可信源码目录中，用独立取得的外层 SHA-256 和完整提交复查收到的包。Python 3.11 及以上可在任一平台核对两种归档，版本、锁定工具链、锁文件及默认包清单应与目标构建一致。
+
+```bash
+python3 -m unittest discover -s scripts -p test_check_preview.py
+python3 scripts/check_preview.py "$ARCHIVE" --sha256 "$EXPECTED_SHA256" --revision "$SOURCE_COMMIT"
+```
+
+离线核对先查外层摘要，再查内部目录与普通文件集合、清单、版本、目标、构建配置、锁文件和逐文件摘要。Linux 还核对程序可执行位、归档结束块和 gzip 校验。成功返回 0，检查失败返回 1，参数或 Python 版本不符返回 2。工具不解包到磁盘、不启动待测程序，无法证明编译来源、签名或运行兼容性。使用同一待测包现算摘要填入参数无法核对交付身份。
+
 发布前解开归档，逐个核对 `manifest.json`、程序摘要、动态库、Windows 导入库、头文件和客户端，运行版本、查询、双客户端和恢复测试。明确预览限制并生成外层 SHA256SUMS。仅在授权后为相同源码提交创建 GitHub 预发布，上传两端包和摘要，下载后再核验一次。CI 重编译和本地实测包按摘要区分。
