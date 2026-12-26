@@ -1,7 +1,6 @@
 """Single-host endurance drill on disposable v2 data. No user database accepted."""
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import math
 import os
@@ -12,11 +11,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from pavodb import DiskSession
 from check_disk_clients import ALL, POINT, seed
 from workload_process import windows_metrics
+from verify_soak import DAY, fingerprint, score_pair, validate
 
 
 def sample(proc):
@@ -33,70 +34,149 @@ def sample(proc):
     return len(list((root / "fd").iterdir())), int(peak.split()[1]) * 1024
 
 
-def verify(db, expected):
+def verify(db, expected, scores, *, allow_change=False):
     rows = db.query(ALL, page_size=2).rows
-    want = [[1, "甲🦚", expected, True], [2, "B", 42, False], [3, "C", 30, None]]
-    if rows != want or db.info()["audits"] != 1:
-        raise RuntimeError("incomplete graph or repeated audit")
+    audits = db.info()["audits"]
+    if type(audits) is not int or audits != 1:
+        raise RuntimeError("repeated or missing audit")
+    candidates = (scores, scores + 1) if allow_change else (scores,)
+    for index in candidates:
+        pair = score_pair(index)
+        want = [[1, "甲🦚", expected, True], [2, "B", pair[0], False], [3, "C", pair[1], None]]
+        if json.dumps(rows) == json.dumps(want):
+            return index
+    raise RuntimeError("incomplete graph or mixed lost-receipt update")
 
 
-def exercise(cli, path, count, expected, stats):
+def interrupt(proc):
+    if proc.poll() is not None:
+        raise RuntimeError("unexpected early exit")
+    proc.kill()
+    if proc.wait(timeout=10) == 0:
+        raise RuntimeError("expected interrupted worker")
+
+
+def lose_receipt(cli, path, expected, scores, cycle):
+    # A separate two-record write. One small frame to an idle pipe, with
+    # no read of stdout. Even a fully buffered reply remains unobserved.
     with DiskSession(path, cli=cli, write=True) as db:
-        verify(db, expected)
+        verify(db, expected, scores)
+        proc = db._proc
+        cycle["probePid"] = proc.pid
+        updates = [{"key": k, "value": v} for k, v in enumerate(score_pair(scores + 1), 2)]
+        data = json.dumps(dict(op="set", label="V", field="score", updates=updates)).encode() + b"\n"
+        db._watchdog.arm(proc, 10)
+        try:
+            proc.stdin.write(data)
+            proc.stdin.flush()
+        finally:
+            expired = db._watchdog.disarm()
+        if expired:
+            raise TimeoutError("stalled lost-receipt write")
+        if cycle["sequence"] % 2 == 0:
+            time.sleep(0.005)
+        interrupt(proc)
+
+
+def exercise(cli, path, count, expected, stats, cycle):
+    scores = stats["unconfirmedNew"]
+
+    def recover(*, probe=False):
+        started = time.perf_counter()
+        try:
+            # A writable open performs redb recovery before the read-only audit.
+            subprocess.run([cli, "--existing", path, "-c", "MATCH (n:V) RETURN n.id"],
+                           check=True, timeout=60, stdout=subprocess.DEVNULL)
+            with DiskSession(path, cli=cli) as reopened:
+                actual = verify(reopened, expected, scores, allow_change=probe)
+        finally:
+            took = time.perf_counter() - started
+            cycle["probeRecoverySeconds" if probe else "recoverySeconds"] = took
+            stats["slowestRecoverySeconds"] = max(stats["slowestRecoverySeconds"], took)
+        if took > 60:
+            raise RuntimeError("recovery exceeded target")
+        return actual
+
+    with DiskSession(path, cli=cli, write=True) as db:
+        cycle["writerPid"] = db._proc.pid
+        verify(db, expected, scores)
         for _ in range(count):
             with db.pages(ALL, page_size=1) as pages:
-                if next(pages).rows[0][2] != expected:
+                if json.dumps(next(pages).rows) != json.dumps([[1, "甲🦚", expected, True]]):
                     raise RuntimeError("wrong head before cancellation")
             stats["cancelled"] += 1
             db.pin()
             changed = db.set("V", "score", [{"key": 1, "value": expected - 1}])
-            if changed["changed"] != 1 or db.query(POINT, {"id": 1}, pinned=True).rows != [[expected]]:
-                raise RuntimeError("bad receipt or snapshot")
+            if type(changed["changed"]) is not int or changed["changed"] != 1:
+                raise RuntimeError("bad receipt")
             stats["acknowledged"] += 1
+            if json.dumps(db.query(POINT, {"id": 1}, pinned=True).rows) != json.dumps([[expected]]):
+                raise RuntimeError("bad snapshot")
             db.unpin()
             expected -= 1
-            verify(db, expected)
+            verify(db, expected, scores)
             handles, peak = sample(db._proc)
-            stats["maxHandles"] = max(stats["maxHandles"], handles)
-            stats["maxPeakRssBytes"] = max(stats["maxPeakRssBytes"], peak)
+            if not handles or not peak:
+                raise RuntimeError("missing writer process metrics")
+            cycle["handles"] = max(cycle["handles"], handles)
+            cycle["peakRssBytes"] = max(cycle["peakRssBytes"], peak)
         # Disconnect with an unread continuation after a confirmed write.
-        if db._send("query", query=ALL, batchRows=1)["type"] != "batch":
+        pending = db._send("query", query=ALL, batchRows=1)
+        if (pending["type"] != "batch"
+                or json.dumps(pending["rows"]) != json.dumps([[1, "甲🦚", expected, True]])):
             raise RuntimeError("missing pending batch")
-        db._proc.kill()
-        db._proc.wait(timeout=10)
+        interrupt(db._proc)
     stats["disconnects"] += 1
-    started = time.monotonic()
-    # A full writable open performs redb recovery before the read-only audit.
-    subprocess.run([cli, "--existing", path, "-c", "MATCH (n:V) RETURN n.id"],
-                   check=True, timeout=60, stdout=subprocess.DEVNULL)
-    with DiskSession(path, cli=cli) as reopened:
-        verify(reopened, expected)
-    took = time.monotonic() - started
-    stats["slowestRecoverySeconds"] = max(stats["slowestRecoverySeconds"], took)
-    if took > 60:
-        raise RuntimeError("recovery exceeded target")
+    recover()
+    if stats["lostReceipt"]:
+        lose_receipt(cli, path, expected, scores, cycle)
+        stats["disconnects"] += 1
+        actual = recover(probe=True)
+        if actual == scores:
+            cycle["outcome"] = "old"
+            stats["unconfirmedOld"] += 1
+        else:
+            cycle["outcome"] = "new"
+            stats["unconfirmedNew"] += 1
+        scores = actual
     with tempfile.TemporaryDirectory(dir=path.parent) as d:
         backup = Path(d) / "backup.pavo"
         shutil.copyfile(path, backup)
         with DiskSession(backup, cli=cli) as copy:
-            verify(copy, expected)
+            verify(copy, expected, scores)
         stats["backups"] += 1
-        usage = path.stat().st_size + backup.stat().st_size
-        stats["maxDiskBytes"] = max(stats["maxDiskBytes"], usage)
+        cycle["diskBytes"] = path.stat().st_size + backup.stat().st_size
+    cycle.update(verifiedScore=expected, scores=score_pair(scores))
+    stats["maxDiskBytes"] = max(stats["maxDiskBytes"], cycle["diskBytes"])
+    stats["maxHandles"] = max(stats["maxHandles"], cycle["handles"])
+    stats["maxPeakRssBytes"] = max(stats["maxPeakRssBytes"], cycle["peakRssBytes"])
     return expected
 
 
-def run(cli, report, seconds, batch, pause):
-    start = time.monotonic()
-    stats = dict(status="running", platform=platform.platform(), started=datetime.now(timezone.utc).isoformat(),
-                 binarySha256=hashlib.sha256(cli.read_bytes()).hexdigest(), requestedSeconds=seconds,
+def run(cli, report, seconds, batch, pause, lost_receipt=False):
+    stats = dict(status="running", platform=platform.platform(), schemaVersion=2, driverPid=os.getpid(),
+                 runId=uuid.uuid4().hex, lostReceipt=lost_receipt, unconfirmedOld=0, unconfirmedNew=0,
+                 cycle=None, binarySha256=fingerprint(cli), requestedSeconds=seconds,
                  batch=batch, pauseSeconds=pause, elapsedSeconds=0, maxHandles=0, maxDiskBytes=0,
                  maxPeakRssBytes=0, acknowledged=0, cancelled=0, disconnects=0, backups=0,
                  slowestRecoverySeconds=0, completed24h=False, longestCycleSeconds=0)
     with report.open("x", encoding="utf-8") as out:
+        stats["started"] = datetime.now(timezone.utc).isoformat()
+        wall, start = time.time(), time.perf_counter()
+        previous = None
+
         def record():
-            stats["elapsedSeconds"] = time.monotonic() - start
-            print(json.dumps(stats), file=out, flush=True)
+            nonlocal previous
+            stats["elapsedSeconds"] = time.perf_counter() - start
+            stats["wallSeconds"] = time.time() - wall
+            if stats["cycle"] is not None:
+                duration = stats["elapsedSeconds"] - stats["cycle"]["startedSeconds"]
+                stats["longestCycleSeconds"] = max(stats["longestCycleSeconds"], duration)
+            if stats["status"] != "fail":
+                validate(stats, previous)
+            print(json.dumps(stats, allow_nan=False), file=out, flush=True)
+            previous = stats.copy()
+
         record()
         try:
             with tempfile.TemporaryDirectory(prefix="pavo-soak-") as root:
@@ -104,22 +184,26 @@ def run(cli, report, seconds, batch, pause):
                 seed(cli, path)
                 value = 2**63 - 1
                 while True:
-                    cycle = time.monotonic()
-                    value = exercise(cli, path, batch, value, stats)
-                    stats["longestCycleSeconds"] = max(stats["longestCycleSeconds"], time.monotonic() - cycle)
+                    cycle = dict(sequence=stats["backups"] + 1, startedSeconds=time.perf_counter() - start,
+                                 handles=0, peakRssBytes=0, probePid=None, probeRecoverySeconds=None,
+                                 outcome=None)
+                    stats["cycle"] = cycle
+                    value = exercise(cli, path, batch, value, stats, cycle)
+                    if fingerprint(cli) != stats["binarySha256"]:
+                        raise RuntimeError("binary changed")
                     record()
-                    remaining = seconds - (time.monotonic() - start)
+                    stats["cycle"] = None
+                    remaining = seconds - stats["elapsedSeconds"]
                     if remaining <= 0:
                         break
                     time.sleep(min(pause, remaining))
-            if stats["longestCycleSeconds"] > 180 or hashlib.sha256(cli.read_bytes()).hexdigest() != stats["binarySha256"]:
-                raise RuntimeError("unexpected pause or binary changed")
-            stats.update(status="pass", completed24h=seconds >= 86400)
-        except BaseException as e:
-            stats.update(status="fail", error=type(e).__name__)
-            raise
-        finally:
+            stats.update(status="pass", completed24h=seconds >= DAY)
             record()
+        except BaseException as e:
+            # Preserve any partial attempt for diagnosis, never as a successful cycle.
+            stats.update(status="fail", completed24h=False, error=type(e).__name__)
+            record()
+            raise
     return stats
 
 
@@ -130,8 +214,11 @@ if __name__ == "__main__":
     p.add_argument("--seconds", type=int, default=86400)
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--pause", type=float, default=30)
+    p.add_argument("--lost-receipt", action="store_true",
+                   help="also interrupt a two-row write without consuming its reply in each cycle")
     args = p.parse_args()
     if not (0 < args.seconds <= 604800 and 1 <= args.batch <= 1024 and
             math.isfinite(args.pause) and 0 <= args.pause <= 60):
         p.error("invalid duration or load")
-    print(json.dumps(run(args.cli.resolve(), args.report, args.seconds, args.batch, args.pause)))
+    print(json.dumps(run(args.cli.resolve(), args.report, args.seconds, args.batch, args.pause,
+                         args.lost_receipt)))

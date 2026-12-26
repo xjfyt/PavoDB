@@ -1,6 +1,6 @@
 # 升级、回退与恢复演练
 
-> **对应代码** — [模式迁移](../../crates/pavodb/src/migration.rs) · [变更账本](../../crates/pavodb-knowledge/src/ledger.rs) · [双路径演练](../../tools/bench/recovery_drill.py)
+> **对应代码** — [模式迁移](../../crates/pavodb/src/migration.rs) · [变更账本](../../crates/pavodb-knowledge/src/ledger.rs) · [双路径演练](../../tools/bench/recovery_drill.py) · [连续恢复](../../tools/bench/soak.py) · [离线复核](../../tools/bench/verify_soak.py)
 > **维护提示** — 文件格式、确认点、索引策略、授权或恢复目标变化时重做冷副本、丢失回执和切换后回退验证
 > **最后验证** — 2026-12-26
 
@@ -56,6 +56,23 @@ Windows 上为最后一项的运行器路径补 `.exe`。中断命令仅结束�
 
 ## 六、单机连续恢复
 
-[连续恢复工具](../../tools/bench/soak.py)只在临时目录创建合成 v2 副本。使用锁定的候选程序执行 `python3 tools/bench/soak.py --cli target/release/pavo --report soak.jsonl`，Windows 加 `.exe`。默认持续 86400 秒，每轮做 32 次分页取消、固定快照和确认批写，随后在待续页断开子进程，按可写模式恢复，复核全部内容，再读冷备并暂停 30 秒。每轮留一条 JSONL，记录程序摘要、句柄或文件描述符、峰值驻留内存、两份数据文件的最大合计大小、最慢恢复和累计确认数。
+### 1、确认写与丢失回执
 
-短测可指定 `--seconds 30 --pause 1`。只认可末行成功且 `completed24h=true` 的完整长测。缺尾、超时、休眠、程序变更或任一核对失败均须单列。此项测量覆盖单机循环，不能代替设备掉电或最低系统版本实测。
+[连续恢复工具](../../tools/bench/soak.py)只在临时目录创建合成 v2 副本。锁定同一候选程序并指定新报告路径。默认运行 86400 秒，每轮做 32 次分页取消、固定快照和确认写，随后在待续页中断写进程，按可写模式恢复，再经只读审计复核全部内容。每轮另查一份已关闭的冷备，轮间默认暂停 30 秒。
+
+可选 `--lost-receipt` 在每轮首次恢复后单独发送一批两行更新。奇数轮立即中断，偶数轮等待约 5 毫秒再中断。驱动不读取写回执，即使响应已在管道中，结果仍按调用方未知处理。第二次重开后，两行必须同为旧值或同为新值，先前已确认的第一行也必须完整。将实际旧值和新值次数分别记入 `unconfirmedOld` 和 `unconfirmedNew`，均不计入 `acknowledged`。一次运行未必遇到两种结果。需要区分完整、部分或缺失的管道回执时另用[提交中断演练](../../tools/bench/commit_crash.py)。
+
+### 2、离线复核
+
+下列命令先短测，再独立复核正式长测。Windows 的候选程序加 `.exe`。复核工具只读日志，提供 `--cli` 时另对比程序摘要，不启动候选进程。
+
+```bash
+python tools/bench/soak.py --cli target/release/pavo --report short.jsonl --seconds 30 --pause 1 --lost-receipt
+python tools/bench/verify_soak.py short.jsonl --cli target/release/pavo
+python tools/bench/soak.py --cli target/release/pavo --report soak.jsonl --lost-receipt
+python tools/bench/verify_soak.py soak.jsonl --cli target/release/pavo --require-24h
+```
+
+版本 2 日志有一条初始记录、每轮一条完整记录和唯一终态。驱动在开始和每轮结束核对候选程序 SHA-256。复核工具按运行标识、进程、参数、时序与批数核对每行，重算已确认写、取消、断开、冷备及可选回执分类。它还从每轮采样重算主写进程的最大句柄或文件描述符数、峰值驻留内存、两份数据文件的最大合计大小、最慢恢复和最长周期。每次恢复限 60 秒，单轮工作限 180 秒。准备夹具最多 60 秒，轮间计划暂停和收尾各容许 5 秒额外延迟，墙钟与单调时钟的累计差异不得超过 5 秒。容差内的短暂停顿和未被采样发现的程序替换无法据此排除。
+
+复核通过返回 0。缺尾、损坏、错序、失败或候选不符返回 1。指定 `--require-24h` 后，完整短测和缺少逐轮证据的旧格式报告返回 2。只有同次版本 2 运行的计划和最后一轮实测均达到 86400 秒、终态成功且全程复核通过，才认可 `completed24h=true`。请保留原始报告，禁止拼接短测。此项测量只覆盖单机合成循环，设备掉电和最低系统版本另验。
