@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use disk::{Disk, Mode};
-use pavodb_contracts::{Error, Graph, Result};
+use pavodb_contracts::{Budget, Error, Graph, Result};
 
 fn storage(err: impl std::fmt::Display) -> Error {
     Error::new("storage", err.to_string())
@@ -252,7 +252,19 @@ impl WriteTxn {
         self.commit_with_stats().map(drop)
     }
 
-    pub fn commit_with_stats(mut self) -> Result<CommitStats> {
+    pub fn commit_with_stats(self) -> Result<CommitStats> {
+        self.commit_inner(None)
+    }
+
+    /// As for commit(), but let a cancelled import stop after validation,
+    /// before staging any changes. A durable commit is never interrupted.
+    #[doc(hidden)]
+    pub fn commit_with_budget(self, budget: &Budget) -> Result<()> {
+        budget.check()?;
+        self.commit_inner(Some(budget)).map(drop)
+    }
+
+    fn commit_inner(mut self, budget: Option<&Budget>) -> Result<CommitStats> {
         // The writer lease makes this baseline stable until publication.
         let baseline = self
             .lease
@@ -266,6 +278,9 @@ impl WriteTxn {
             return Ok(CommitStats::default());
         }
         self.graph.validate_for_commit(&baseline)?;
+        if let Some(budget) = budget {
+            budget.check()?;
+        }
         // A typed SET to the existing value, a write with no matches, and
         // CREATE IF NOT EXISTS can all request a mutable graph without any
         // changes. Committed schemas cannot be replaced. Empty journals
@@ -295,6 +310,9 @@ impl WriteTxn {
             {
                 index::verify_snapshot(db, &baseline, owner.options)?;
                 owner.indexes_verified.store(true, Ordering::Release);
+                if let Some(budget) = budget {
+                    budget.check()?;
+                }
             }
             let (txn, stats) = disk.stage(&baseline, &self.graph, self.lease.0.options)?;
             Arc::make_mut(&mut self.graph).forget_changes();
@@ -355,3 +373,27 @@ impl<T> Drop for PendingCommit<'_, T> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn cancelled_import_releases_the_writer_before_publication() -> Result<()> {
+    let fixture = tests::Fixture::new();
+    let db = Store::create_new(&fixture.0)?;
+    let mut tx = db.begin()?;
+    tests::seed(tx.graph())?;
+    let budget = Budget::default();
+    budget.cancel();
+    assert_eq!(
+        tx.commit_with_budget(&budget).unwrap_err().stage,
+        "cancelled"
+    );
+    assert!(db.snapshot()?.tables.is_empty());
+    drop(db);
+    let db = Store::open_existing(&fixture.0)?;
+    assert!(db.snapshot()?.tables.is_empty());
+    let mut retry = db.begin()?;
+    tests::seed(retry.graph())?;
+    retry.commit_with_budget(&Budget::default())?;
+    assert_eq!(db.snapshot()?.edges.len(), 3);
+    Ok(())
+}

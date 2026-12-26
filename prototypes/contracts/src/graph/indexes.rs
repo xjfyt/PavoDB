@@ -214,21 +214,35 @@ impl Indexes {
 }
 
 impl Graph {
-    /// For storage's comparison with a previously validated, pinned graph.
-    /// Records are ordered by physical ID and each directed EdgeIds bucket
-    /// is ordered by edge ID, including after a split, deletion or merge.
+    /// Exact degree and ordered incident IDs, without fetching the opposite
+    /// node for callers that only need to match existing relationships.
     #[doc(hidden)]
-    pub fn ordered_adjacency_keys(&self, outgoing: bool) -> impl Iterator<Item = (u64, u64)> + '_ {
+    pub fn directed_edge_ids(
+        &self,
+        id: u64,
+        outgoing: bool,
+    ) -> (usize, impl Iterator<Item = u64> + '_) {
         let index = if outgoing {
             &self.indexes.outgoing
         } else {
             &self.indexes.incoming
         };
+        let edges = index.get(&id);
+        (
+            edges.map_or(0, |ids| ids.len()),
+            edges.into_iter().flat_map(|ids| ids.iter().copied()),
+        )
+    }
+
+    /// For storage's comparison with a previously validated, pinned graph.
+    /// Records are ordered by physical ID and each directed EdgeIds bucket
+    /// is ordered by edge ID, including after a split, deletion or merge.
+    #[doc(hidden)]
+    pub fn ordered_adjacency_keys(&self, outgoing: bool) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.nodes.iter().flat_map(move |(&node, _)| {
-            index
-                .get(&node)
-                .into_iter()
-                .flat_map(move |edges| edges.iter().map(move |&edge| (node, edge)))
+            self.directed_edge_ids(node, outgoing)
+                .1
+                .map(move |edge| (node, edge))
         })
     }
 

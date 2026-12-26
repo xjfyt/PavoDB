@@ -2,6 +2,8 @@ use pavodb::{
     Budget, BulkEdge, BulkNode, Database, ImportMode::*, ImportStatus::*, Params, Result,
     StoreOptions, json,
 };
+mod support;
+use support::Temp;
 
 fn schema(db: &Database) -> Result<()> {
     for ddl in [
@@ -209,8 +211,8 @@ fn full_star_import_and_correction_fit_one_scan_of_existing_edges() -> Result<()
     }
     let mut second = star(100);
     second.reverse();
-    // Two targets must share a single walk. Their matching state must fit
-    // without copying the other 4094 outgoing keys.
+    // Two targets have one inbound edge each. Six preparation steps per row
+    // plus two visits suffice, without scanning 4094 unrelated edges.
     let probe = |steps| {
         db.import_batch(
             "star",
@@ -221,8 +223,8 @@ fn full_star_import_and_correction_fit_one_scan_of_existing_edges() -> Result<()
             &Budget::new(steps, 4096),
         )
     };
-    assert_eq!(probe(4000).unwrap_err().stage, "budget");
-    assert_eq!(probe(5000)?.updated, 2);
+    assert_eq!(probe(13).unwrap_err().stage, "budget");
+    assert_eq!(probe(14)?.updated, 2);
     assert_eq!(db.import_position("star")?, 1);
     let r = db.import_batch(
         "star",
@@ -247,6 +249,173 @@ fn full_star_import_and_correction_fit_one_scan_of_existing_edges() -> Result<()
     assert_eq!(rows.len(), 4096);
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row, &[json!(i + 1), json!(i + 101)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_incoming_bucket_keeps_sources_labels_and_parallel_edges_distinct() -> Result<()> {
+    let db = Database::memory();
+    schema(&db)?;
+    let mut session = db.session();
+    session.execute(
+        "CREATE REL TABLE F(FROM V TO V, weight INT64)",
+        Params::new(),
+    )?;
+    let link = |src: i64, dst: i64, label: &'static str, weight| BulkEdge {
+        source: ("V", json!(src)),
+        target: ("V", json!(dst)),
+        label,
+        ..edge(weight)
+    };
+    let rows = |n: i64| {
+        [
+            link(2, 0, "E", n + 1),
+            link(1, 0, "F", n + 2),
+            link(3, 0, "E", n + 3),
+            link(0, 0, "E", n + 4),
+            link(1, 0, "E", n + 5),
+        ]
+    };
+    let seed = rows(0)
+        .into_iter()
+        .chain((1..=2).flat_map(|src| (0..8).map(move |k| link(src, 4, "E", k))));
+    session.bulk_insert(
+        (0..=4).map(|i| node(i, &i.to_string())),
+        seed,
+        &Budget::default(),
+    )?;
+    // Five incoming IDs shared by sources 1 and 2. The self-loop and
+    // source 3 each use their own outgoing bucket, despite overlap.
+    let run = |steps| {
+        db.import_batch(
+            "common",
+            1,
+            &[],
+            &rows(10),
+            Commit,
+            &Budget::new(steps, 1 << 20),
+        )
+    };
+    assert_eq!(run(36).unwrap_err().stage, "budget");
+    assert_eq!(db.import_position("common")?, 0);
+    let report = run(37)?;
+    assert_eq!((report.status, report.updated), (Committed, 5));
+    let weights = || {
+        db.session()
+            .execute(
+                "MATCH ()-[r]->(:V {id:0}) RETURN r.weight ORDER BY id(r)",
+                Params::new(),
+            )
+            .map(|out| json!(out.rows))
+    };
+    assert_eq!(weights()?, json!([[11], [12], [13], [14], [15]]));
+    session.bulk_insert([], [link(2, 0, "E", 30)], &Budget::default())?;
+    for mode in [Preview, Commit] {
+        let r = db.import_batch("common", 2, &[], &rows(20), mode, &Budget::default())?;
+        assert_eq!(r.status, Rejected);
+        assert_eq!(r.rejections.len(), 1);
+        assert_eq!(r.rejections[0].row, Some(1));
+        assert_eq!(r.rejections[0].error.message, "ambiguous parallel edges");
+        assert_eq!(db.import_position("common")?, 1);
+        assert_eq!(weights()?, json!([[11], [12], [13], [14], [15], [30]]));
+    }
+    Ok(())
+}
+
+#[test]
+fn no_op_does_not_materialize_unspecified_large_properties() -> Result<()> {
+    let db = Database::memory();
+    let mut s = db.session();
+    s.execute(
+        "CREATE NODE TABLE V(id INT64 PRIMARY KEY, value STRING)",
+        Params::new(),
+    )?;
+    s.execute(
+        "CREATE REL TABLE E(FROM V TO V, value STRING)",
+        Params::new(),
+    )?;
+    let large = "a".repeat(1 << 20);
+    let rel = BulkEdge {
+        properties: Params::from_iter([("value".into(), json!(large))]),
+        ..edge(0)
+    };
+    s.bulk_insert([node(1, &large), node(2, "b")], [rel], &Budget::default())?;
+    let key = BulkNode {
+        label: "V",
+        properties: Params::from_iter([("id".into(), json!(1))]),
+    };
+    let rel = BulkEdge {
+        properties: Params::new(),
+        ..edge(0)
+    };
+    for mode in [Preview, Commit] {
+        let r = db.import_batch(
+            "no-op",
+            1,
+            std::slice::from_ref(&key),
+            std::slice::from_ref(&rel),
+            mode,
+            &Budget::new(100, 4096),
+        )?;
+        assert_eq!((r.unchanged, r.updated, r.inserted), (2, 0, 0));
+    }
+    assert_eq!(db.import_position("no-op")?, 1);
+    let values = s.execute(
+        "MATCH (a:V)-[r:E]->() RETURN a.value,r.value",
+        Params::new(),
+    )?;
+    assert_eq!(values.rows, vec![vec![json!(large), json!(large)]]);
+    Ok(())
+}
+
+#[test]
+fn full_disk_append_and_receipt_reopen_or_roll_back_together() -> Result<()> {
+    let tmp = Temp::new();
+    let path = tmp.0.join("full-import.pavo");
+    let full = (1..=4096)
+        .map(|i| BulkEdge {
+            source: ("V", json!(i - 1)),
+            target: ("V", json!(i)),
+            ..edge(i)
+        })
+        .collect::<Vec<_>>();
+    let apply =
+        |db: &Database, mode| db.import_batch("disk", 2, &[], &full, mode, &Budget::default());
+    {
+        let db = Database::create_new(&path)?;
+        schema(&db)?;
+        db.session().bulk_insert(
+            (0..=4096).map(|i| node(i, &i.to_string())),
+            [],
+            &Budget::default(),
+        )?;
+        let first = db.import_batch("disk", 1, &[node(0, "0")], &[], Commit, &Budget::default())?;
+        assert_eq!(first.status, Committed);
+        assert_eq!(apply(&db, Preview)?.inserted, 4096);
+        let mut invalid = full.clone();
+        invalid[4095].target.1 = json!(4097);
+        let bad = db.import_batch("disk", 2, &[], &invalid, Commit, &Budget::default())?;
+        assert_eq!(bad.status, Rejected);
+        assert_eq!(bad.rejections[0].row, Some(4096));
+    }
+    {
+        let db = Database::open_existing(&path)?;
+        assert_eq!(db.import_position("disk")?, 1);
+        assert_eq!(read(&db)?, json!([]));
+        let r = apply(&db, Commit)?;
+        assert_eq!((r.status, r.position, r.inserted), (Committed, 2, 4096));
+    }
+    {
+        let db = Database::open_existing(&path)?;
+        assert_eq!(apply(&db, Commit)?.status, Duplicate);
+        assert_eq!(db.import_position("disk")?, 2);
+        assert_eq!(
+            db.session()
+                .execute("MATCH ()-[:E]->() RETURN count(*)", Params::new())?
+                .rows,
+            vec![vec![json!(4096)]]
+        );
     }
     Ok(())
 }

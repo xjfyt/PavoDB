@@ -3,6 +3,7 @@
 use super::*;
 use pavodb_contracts::{Field, Schema};
 use sha2::{Digest, Sha256};
+use std::borrow::BorrowMut;
 use std::collections::BTreeSet;
 
 const TABLE: &str = "PavoImportV1";
@@ -248,7 +249,11 @@ enum EdgeMatch {
     Used,
 }
 
-type Target<'a> = (EdgeKey<'a>, EdgeMatch);
+struct Target<'a> {
+    key: EdgeKey<'a>,
+    row: usize,
+    found: EdgeMatch,
+}
 
 impl<'a> EdgeKey<'a> {
     fn resolve(g: &Graph, e: &BulkEdge<'a>, b: &Budget) -> Result<Self> {
@@ -269,61 +274,124 @@ impl<'a> EdgeKey<'a> {
             label: e.label,
         })
     }
-
-    fn find<'s>(&self, targets: &'s mut [Target<'_>]) -> Option<&'s mut EdgeMatch> {
-        let index = targets.binary_search_by(|(k, _)| k.cmp(self)).ok()?;
-        Some(&mut targets[index].1)
-    }
 }
 
 struct EdgePlan<'a> {
-    rows: Vec<Result<EdgeKey<'a>>>,
+    // Each valid row refers to one slot, shared by all duplicates.
+    rows: Vec<Result<usize>>,
     targets: Vec<Target<'a>>,
+}
+
+fn scan_matches<'a>(
+    g: &Graph,
+    group: &mut [impl BorrowMut<Target<'a>>],
+    ids: impl Iterator<Item = u64>,
+    b: &Budget,
+) -> Result<()> {
+    let mut remaining = group.len();
+    for id in ids {
+        b.tick(1)?;
+        let malformed = || invalid("malformed existing edge");
+        let rel = g.edges.get(&id).ok_or_else(malformed)?;
+        let key = EdgeKey {
+            src: rel["_src"].as_u64().ok_or_else(malformed)?,
+            dst: rel["_dst"].as_u64().ok_or_else(malformed)?,
+            label: rel["_label"].as_str().ok_or_else(malformed)?,
+        };
+        let Ok(index) = group.binary_search_by(|target| target.borrow().key.cmp(&key)) else {
+            continue;
+        };
+        let found = &mut group[index].borrow_mut().found;
+        if matches!(found, EdgeMatch::Missing) {
+            *found = EdgeMatch::One(id);
+        } else if matches!(found, EdgeMatch::One(_)) {
+            *found = EdgeMatch::Ambiguous;
+            remaining -= 1;
+            // No later edge can resolve an ambiguity.
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Compare each source with the combined inbound degree of its distinct
+// destinations. Then merge inbound walks shared by multiple sources.
+fn match_existing(g: &Graph, targets: &mut [Target<'_>], b: &Budget) -> Result<()> {
+    let mut reverse = Vec::new();
+    let count = targets.len();
+    let same_dst = |a: &Target<'_>, b: &Target<'_>| a.key.dst == b.key.dst;
+    for group in targets.chunk_by_mut(|a, b| a.key.src == b.key.src) {
+        b.check()?;
+        let (degree, outgoing) = g.directed_edge_ids(group[0].key.src, true);
+        if degree == 0 {
+            continue;
+        }
+        let mut cost: usize = 0;
+        for dst in group.chunk_by(same_dst) {
+            cost = cost.saturating_add(g.directed_edge_ids(dst[0].key.dst, false).0);
+            if cost >= degree {
+                break;
+            }
+        }
+        if cost >= degree {
+            scan_matches(g, group, outgoing, b)?;
+        } else if cost != 0 {
+            if reverse.is_empty() {
+                b.charge(count * size_of::<&mut Target>())?;
+                reverse.reserve_exact(count);
+            }
+            reverse.extend(group);
+        }
+    }
+    // Within a fixed destination the remaining (source, label) order is
+    // identical to the original key order used by scan_matches.
+    reverse.sort_unstable_by_key(|t| (t.key.dst, t.key.src, t.key.label));
+    for group in reverse.chunk_by_mut(|a, b| same_dst(a, b)) {
+        let (_, incoming) = g.directed_edge_ids(group[0].key.dst, false);
+        scan_matches(g, group, incoming, b)?;
+    }
+    Ok(())
 }
 
 // Node upserts are complete, so resolve each endpoint only once. Keep row
 // errors in input order and match only the requested keys against the graph.
 fn match_edges<'a>(g: &Graph, edges: &[BulkEdge<'a>], b: &Budget) -> Result<EdgePlan<'a>> {
-    b.charge(edges.len() * (size_of::<Result<EdgeKey>>() + size_of::<Target>()))?;
+    b.charge(edges.len() * (size_of::<Result<usize>>() + size_of::<Target>()))?;
     let mut rows = Vec::with_capacity(edges.len());
     let mut targets = Vec::with_capacity(edges.len());
     for edge in edges {
         b.check()?;
-        let row = EdgeKey::resolve(g, edge, b);
-        match row {
-            Ok(key) => targets.push((key, EdgeMatch::Missing)),
-            Err(ref e) if row_rejection(e) => (),
+        match EdgeKey::resolve(g, edge, b) {
+            Ok(key) => {
+                targets.push(Target {
+                    key,
+                    row: rows.len(),
+                    found: EdgeMatch::Missing,
+                });
+                rows.push(Ok(targets.len() - 1));
+            }
+            Err(e) if row_rejection(&e) => rows.push(Err(e)),
             Err(e) => return Err(e),
         }
-        rows.push(row);
     }
-    targets.sort_unstable_by_key(|t| t.0);
-    targets.dedup_by_key(|t| t.0);
-    for group in targets.chunk_by_mut(|a, b| a.0.src == b.0.src) {
-        let src = group[0].0.src;
-        let mut remaining = group.len();
-        for (rel, _) in g.neighbors(src, Direction::Out) {
-            b.tick(1)?;
-            let malformed = || invalid("malformed existing edge");
-            let key = EdgeKey {
-                src,
-                dst: rel["_dst"].as_u64().ok_or_else(malformed)?,
-                label: rel["_label"].as_str().ok_or_else(malformed)?,
-            };
-            let Some(found) = key.find(group) else {
-                continue;
-            };
-            if matches!(found, EdgeMatch::Missing) {
-                *found = EdgeMatch::One(rel["_id"].as_u64().ok_or_else(malformed)?);
-            } else if matches!(found, EdgeMatch::One(_)) {
-                *found = EdgeMatch::Ambiguous;
-                remaining -= 1;
-                // No later edge can resolve an ambiguity.
-                if remaining == 0 {
-                    break;
-                }
+    if !targets.is_sorted_by(|a, b| a.key < b.key) {
+        targets.sort_unstable_by_key(|t| t.key);
+        let mut previous = None;
+        let mut slots = 0;
+        targets.retain(|t| {
+            let distinct = previous != Some(t.key);
+            if distinct {
+                previous = Some(t.key);
+                slots += 1;
             }
-        }
+            rows[t.row] = Ok(slots - 1);
+            distinct
+        });
+    }
+    if !g.edges.is_empty() {
+        match_existing(g, &mut targets, b)?;
     }
     Ok(EdgePlan { rows, targets })
 }
@@ -331,24 +399,25 @@ fn match_edges<'a>(g: &Graph, edges: &[BulkEdge<'a>], b: &Budget) -> Result<Edge
 fn upsert_edge(
     g: &mut Graph,
     e: &BulkEdge,
-    key: EdgeKey,
-    targets: &mut [Target<'_>],
+    target: &mut Target<'_>,
     b: &Budget,
 ) -> Result<RowChange> {
-    let found = key
-        .find(targets)
-        .ok_or_else(|| invalid("missing edge target"))?;
-    match *found {
+    match target.found {
         EdgeMatch::Ambiguous => Err(invalid("ambiguous parallel edges")),
         EdgeMatch::Used => Err(invalid("duplicate business key in batch")),
         EdgeMatch::One(id) => {
-            *found = EdgeMatch::Used;
+            target.found = EdgeMatch::Used;
             update(g, id, None, &e.properties, b)
         }
         EdgeMatch::Missing => {
-            g.insert_edge_id(e.label, key.src, key.dst, e.properties.clone())?;
+            g.insert_edge_id(
+                e.label,
+                target.key.src,
+                target.key.dst,
+                e.properties.clone(),
+            )?;
             // A failed insertion did not create a business key.
-            *found = EdgeMatch::Used;
+            target.found = EdgeMatch::Used;
             Ok(RowChange::Inserted)
         }
     }
@@ -386,6 +455,11 @@ fn update(
     props: &Params,
     b: &Budget,
 ) -> Result<RowChange> {
+    // Node lookup already required the primary key. With no other supplied
+    // property there is no materialization, even for a very large old row.
+    if props.is_empty() || (pk.is_some() && props.len() == 1) {
+        return Ok(RowChange::Unchanged);
+    }
     let old = if pk.is_none() {
         &g.edges[&id]
     } else {
@@ -478,7 +552,7 @@ impl Database {
         let EdgePlan { rows, mut targets } = match_edges(g, edges, budget)?;
         for (index, (edge, row)) in edges.iter().zip(rows).enumerate() {
             budget.check()?;
-            let result = row.and_then(|key| upsert_edge(g, edge, key, &mut targets, budget));
+            let result = row.and_then(|slot| upsert_edge(g, edge, &mut targets[slot], budget));
             report.row("edge", index, result)?;
         }
         budget.check()?;
@@ -490,15 +564,21 @@ impl Database {
             record(g, json!("format"), MAGIC)?;
         }
         record(g, key, &digest)?;
-        if let Err(e) = g.validate_for_commit(&before) {
+        // The writer validates against its pinned baseline under the lease.
+        // Preview has no writer, so perform the same validation locally.
+        let result = match mode {
+            ImportMode::Preview => g.validate_for_commit(&before).and_then(|()| budget.check()),
+            ImportMode::Commit => writer
+                .expect("commit mode acquired a writer before taking the snapshot")
+                .commit_with_budget(budget),
+        };
+        if let Err(e) = result {
             if e.stage == "constraint" {
                 return Ok(report.batch_error(e));
             }
             return Err(e);
         }
-        budget.check()?;
-        if let Some(tx) = writer {
-            tx.commit()?;
+        if mode == ImportMode::Commit {
             report.position = sequence;
             report.status = ImportStatus::Committed;
         }
