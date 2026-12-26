@@ -8,10 +8,12 @@ mod compile;
 mod graph;
 mod incremental;
 mod pairs;
+mod qualified;
 pub use incremental::{CheckScope, ValidatedGraph};
 mod types;
 use graph::Graph;
 use pairs::Pair;
+use qualified::Qualified;
 const SH: &str = "<http://www.w3.org/ns/shacl#";
 fn short(v: &str) -> Option<&str> {
     v.strip_prefix(SH)?.strip_suffix('>')
@@ -76,6 +78,7 @@ struct Shape {
     links: Vec<String>,
     disabled: bool,
     property: Option<PropertyPath>,
+    qualified: Option<Qualified>,
     severity: String,
     constraints: Vec<Constraint>,
 }
@@ -154,6 +157,11 @@ impl Shape {
         } else {
             values.insert(focus);
         }
+        // Both bounds use the same set of distinct qualifying value nodes.
+        let qualified = match &self.qualified {
+            Some(q) => q.count(shapes, &values, data, b)?,
+            None => 0,
+        };
         for c in &self.constraints {
             b.tick(1)?;
             let mut emit = |value: Option<&str>, unexpected: Option<&str>| -> Result<()> {
@@ -240,6 +248,16 @@ impl Shape {
                 }
                 Test::Count(n) if c.field == "maxCount" => {
                     if values.len() > *n {
+                        issue(None)?;
+                    }
+                }
+                Test::Count(n) if c.field == "qualifiedMinCount" => {
+                    if qualified < *n {
+                        issue(None)?;
+                    }
+                }
+                Test::Count(n) if c.field == "qualifiedMaxCount" => {
+                    if qualified > *n {
                         issue(None)?;
                     }
                 }

@@ -23,6 +23,12 @@ fn starts_shape(id: &str, predicate: &str) -> bool {
     let Some(name) = short(predicate) else {
         return false;
     };
+    // A data node may carry sh:nodeShape metadata in a combined document.
+    // It is neither a Core target nor a constraint. Still reject it when
+    // attached to an actual shape, like any other unsupported predicate.
+    if name == "nodeShape" {
+        return false;
+    }
     !(id.starts_with("_:")
         && matches!(
             name,
@@ -63,6 +69,9 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
     let mut disabled = false;
     let mut severity = sh("Violation");
     let mut property = None;
+    let mut qualifier = None;
+    let mut disjoint = None;
+    let mut qualified_count = false;
     let mut closed = None;
     let mut ignored = None;
     let mut typed_node = false;
@@ -162,6 +171,18 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
                 "minCount" | "maxCount" | "minLength" | "maxLength" => {
                     Test::Count(types::count(v)?)
                 }
+                "qualifiedValueShape" => {
+                    qualifier = Some(v);
+                    continue;
+                }
+                "qualifiedValueShapesDisjoint" => {
+                    disjoint = Some(types::boolean(v)?);
+                    continue;
+                }
+                "qualifiedMinCount" | "qualifiedMaxCount" => {
+                    qualified_count = true;
+                    Test::Count(types::count(v)?)
+                }
                 "class" => Test::Class(iri(v)?),
                 "datatype" => {
                     types::datatype(v)?;
@@ -239,6 +260,25 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
     {
         return Err(invalid("incompatible node and property shape parameters"));
     }
+    let qualified = match (qualifier, qualified_count, disjoint) {
+        (None, false, None) => None,
+        // Node shapes cannot carry sh:qualifiedValueShape. A bound or
+        // the optional flag alone cannot instantiate either component.
+        // Their lexical types have already been checked above.
+        (None, _, _) if property.is_none() => {
+            constraints
+                .retain(|c| !matches!(c.field.as_str(), "qualifiedMinCount" | "qualifiedMaxCount"));
+            None
+        }
+        (Some(target), true, exclude) if property.is_some() => {
+            Some(Qualified::new(g, id, target, exclude.unwrap_or(false), b)?)
+        }
+        _ => {
+            return Err(invalid(
+                "qualified counts require a property shape, sh:qualifiedValueShape and a bound",
+            ));
+        }
+    };
     if ignored.is_some() && closed.is_none() {
         return Err(invalid("sh:ignoredProperties requires sh:closed"));
     }
@@ -268,6 +308,7 @@ fn compile_shape(g: &Graph<'_>, id: &str, b: &Budget) -> Result<Shape> {
     Ok(Shape {
         id: id.into(),
         property,
+        qualified,
         targets,
         links,
         severity,
@@ -303,6 +344,14 @@ fn check_depth<'a>(
             .filter(|s| s.property.is_some())
             .ok_or_else(|| invalid("missing or invalid sh:property shape"))?;
         height = height.max(1 + check_depth(child, items, heights, depth + 1, budget)?);
+    }
+    if let Some(q) = &shape.qualified {
+        for id in q.references() {
+            let child = items
+                .get(id)
+                .ok_or_else(|| invalid("missing qualified shape reference"))?;
+            height = height.max(1 + check_depth(child, items, heights, depth + 1, budget)?);
+        }
     }
     for c in &shape.constraints {
         if let Test::Reference(ids) = &c.test {
@@ -345,7 +394,8 @@ impl Shapes {
         let mut nested = false;
         for shape in compiled.values() {
             check_depth(shape, &compiled, &mut heights, 0, budget)?;
-            nested |= (shape.property.is_some() && !shape.links.is_empty())
+            nested |= shape.qualified.is_some()
+                || (shape.property.is_some() && !shape.links.is_empty())
                 || shape
                     .constraints
                     .iter()
