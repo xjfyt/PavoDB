@@ -12,9 +12,11 @@ jobs:
         include:
           - os: windows-2022
             cli: target/release/pavo.exe
+            runner: target/release/pavo-runner.exe
             server: target/release/pavodb-server.exe
           - os: ubuntu-24.04
             cli: target/release/pavo
+            runner: target/release/pavo-runner
             server: target/release/pavodb-server
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -37,6 +39,12 @@ jobs:
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge
       - run: python crates/pavodb-server/tests/split_request.py ${{ matrix.server }}
+      - run: python -m unittest discover -s tools/python
+        env:
+          PAVO_RUNNER: ${{ matrix.runner }}
+      - run: node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
+        env:
+          PAVO_RUNNER: ${{ matrix.runner }}
       - run: python tools/python/check_disk_clients.py --cli ${{ matrix.cli }}
       - run: python tools/bench/recovery_drill.py --bin-dir target/release --report drill.json
       - run: python tools/bench/soak.py --cli ${{ matrix.cli }} --seconds 30 --pause 1 --report soak.jsonl

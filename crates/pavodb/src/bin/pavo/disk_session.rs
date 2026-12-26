@@ -91,6 +91,20 @@ impl<R: BufRead, W: Write> Channel<R, W> {
         self.output.flush().map_err(transport)
     }
 
+    fn send_error(&mut self, error: Error, commit_unknown: Option<bool>) -> Result<()> {
+        // Leave room for worst-case JSON escaping in diagnostics.
+        let message = if error.message.len() > RESPONSE / 8 {
+            "diagnostic exceeds size limit"
+        } else {
+            &error.message
+        };
+        let mut frame = json!({"type":"error","code":error.stage,"message":message});
+        if let Some(unknown) = commit_unknown {
+            frame["commitUnknown"] = Value::Bool(unknown);
+        }
+        self.send(frame)
+    }
+
     fn receive(&mut self) -> Result<Option<Params>> {
         let mut raw = Vec::new();
         let len = (&mut self.input)
@@ -290,22 +304,28 @@ impl Session<'_> {
 
     fn serve(mut self, mut io: Channel<impl BufRead, impl Write>) -> Result<()> {
         loop {
+            let mut writing = false;
             let reply = match io.receive() {
                 Ok(None) => break,
-                Ok(Some(request)) => self.request(request, &mut io),
+                Ok(Some(request)) => {
+                    writing = request.get("op").and_then(Value::as_str) == Some("set");
+                    self.request(request, &mut io)
+                }
                 Err(err) => Err(err),
             };
             if let Err(e) = reply.and_then(|frame| io.send(frame)) {
                 if e.stage == "io" {
                     return Err(e);
                 }
-                // Leave room for worst-case JSON escaping in diagnostics.
-                let message = if e.message.len() > RESPONSE / 8 {
-                    "diagnostic exceeds size limit"
-                } else {
-                    &e.message
-                };
-                io.send(json!({"type":"error","code":e.stage,"message":message}))?;
+                // This session is the only writer. Once commit starts, any
+                // error seals its current snapshot, even if an old pin lives.
+                // Checking the handle does no I/O and never parses diagnostics.
+                let unknown =
+                    (writing && e.stage == "storage").then(|| self.owner.current().is_err());
+                io.send_error(e, unknown)?;
+                if unknown == Some(true) {
+                    break;
+                }
             }
         }
         Ok(())
@@ -362,6 +382,23 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_error_frames_distinguish_commit_outcome_from_diagnostics() {
+        for status in [None, Some(false), Some(true)] {
+            let mut io = Channel {
+                input: &[][..],
+                output: Vec::new(),
+            };
+            io.send_error(Error::new("storage", "write failed"), status)
+                .unwrap();
+            let frame: Value = std::str::from_utf8(&io.output).unwrap().parse().unwrap();
+            assert_eq!(frame["type"], "error");
+            assert_eq!(frame["code"], "storage");
+            assert_eq!(frame["message"], "write failed");
+            assert_eq!(frame.get("commitUnknown").cloned(), status.map(Value::Bool));
+        }
+    }
 
     #[test]
     fn oversized_escaped_frame_emits_no_prefix_and_consumes_no_ack() {

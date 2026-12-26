@@ -2,7 +2,7 @@
 
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`scripts/check-docs.py`、`tools/`
 > **维护提示** — 工作区成员、构建工具或校验脚本改变时更新
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、集中检查
 
@@ -36,7 +36,7 @@ python3 -m unittest discover -s tools/bench
 python3 -m unittest discover -s tools/python
 python3 -m unittest discover -s tools/rdf
 python3 -m unittest discover -s tools/mcp
-node --test tools/typescript/pavodb.test.ts
+node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
 cargo run --locked --example indexed_search
 python3 tools/bench/commit_crash.py --runner target/debug/pavo-runner
 python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
@@ -79,7 +79,7 @@ python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 
 ## 四、首个预览包
 
-[Preview build](../../.github/workflows/preview.yml) 仅手动触发，在 Windows x64 与 Ubuntu x86_64 上跑默认工作区、双客户端、恢复及短测，随后上传 CI 构建产物。任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本校验随仓保存的[固定上游 MIT 声明](../../scripts/Oxigraph-LICENSE-MIT.txt)及源提交，可离线打包。
+[Preview build](../../.github/workflows/preview.yml) 仅手动触发，在 Windows x64 与 Ubuntu x86_64 上跑默认工作区、双客户端单元与批写故障测试、恢复及短测，随后上传 CI 构建产物。任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本校验随仓保存的[固定上游 MIT 声明](../../scripts/Oxigraph-LICENSE-MIT.txt)及源提交，可离线打包。
 
 ```bash
 cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge

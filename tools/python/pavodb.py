@@ -23,10 +23,13 @@ _PROCEDURE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\.[A-Za-z_][A-Za-z_0-9]*")
 class PavoError(RuntimeError):
     """The stage is a runner error category, 'transport' or 'timeout'."""
 
-    def __init__(self, stage: str, message: str):
+    def __init__(self, stage: str, message: str, *, commit_unknown: bool = False):
+        if commit_unknown:
+            message += " Commit outcome unknown. Reopen and check before retrying."
         super().__init__(f"{stage}: {message}")
         self.stage = stage
         self.message = message
+        self.commit_unknown = commit_unknown
 
 
 @dataclass
@@ -146,7 +149,6 @@ class _Child:
 
         timer = threading.Timer(self._timeout, interrupt)
         timer.daemon = True
-        uncertain = " Commit outcome unknown; reopen and check before retrying." if op in ("commit", "set") else ""
         try:
             timer.start()
             try:
@@ -162,10 +164,13 @@ class _Child:
         except (ValueError, RecursionError, OSError) as error:
             proc.kill()
             self._dispose()
+            uncertain = op in ("commit", "set")
             if expired.is_set():
-                raise PavoError("timeout", f"{op} timed out.{uncertain}") from error
-            raise PavoError("transport", f"{op} failed.{uncertain}") from error
-        except PavoError:
+                raise PavoError("timeout", f"{op} timed out.", commit_unknown=uncertain) from error
+            raise PavoError("transport", f"{op} failed.", commit_unknown=uncertain) from error
+        except PavoError as error:
+            if error.commit_unknown:
+                self._dispose()
             raise
         except BaseException:
             proc.kill()
@@ -360,18 +365,28 @@ class Session(_Child):
             raise
 
 
-def _disk_frame(raw: bytes) -> dict:
+def _disk_frame(raw: bytes, op: str) -> dict:
     if not raw.endswith(b"\n") or len(raw) > _MAX_FRAME:
         raise ValueError("invalid disk frame")
     frame = json.loads(raw.decode("utf-8"))
     if not isinstance(frame, dict):
         raise ValueError("invalid disk response")
     kind = frame.get("type")
+    storage_write = op == "set" and kind == "error" and frame.get("code") == "storage"
+    if "commitUnknown" in frame and (not storage_write or type(frame["commitUnknown"]) is not bool):
+        raise ValueError("invalid disk commit status")
     if kind == "error" and isinstance(frame.get("code"), str) and isinstance(frame.get("message"), str):
-        raise PavoError(frame["code"], frame["message"])
-    if kind == "done" and type(frame.get("revision")) is int:
+        # Old disk peers did not distinguish a rejected write from a failed refresh.
+        unknown = storage_write and frame.get("commitUnknown", True)
+        raise PavoError(frame["code"], frame["message"], commit_unknown=unknown)
+    if kind == "done" and type(frame.get("revision")) is int and frame["revision"] >= 0:
+        if op == "set":
+            changed, size = frame.get("changed"), frame.get("encodedBytes")
+            if (type(changed) is not int or not 0 <= changed <= 4096
+                    or type(size) is not int or size < 0 or (changed == 0) != (size == 0)):
+                raise ValueError("invalid disk write receipt")
         return frame
-    if kind == "batch":
+    if kind == "batch" and op != "set":
         columns, rows = frame.get("columns"), frame.get("rows")
         if (isinstance(columns, list) and all(isinstance(c, str) for c in columns)
                 and isinstance(rows, list)
@@ -428,7 +443,7 @@ class DiskSession(_Child):
         line = json.dumps(dict(fields, op=op), ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
         if len(line) > 1024 * 1024:
             raise ValueError("request exceeds 1 MiB")
-        return self._exchange(op, line, _disk_frame)
+        return self._exchange(op, line, lambda raw: _disk_frame(raw, op))
 
     def _done(self, op, **fields):
         self._available()

@@ -18,13 +18,25 @@ export interface ReadOptions {
 }
 type Done = { type: "done"; revision: number } & Params;
 type Batch = { type: "batch" } & Result;
-function decode(bytes: Buffer): Done | Batch {
+function decode(bytes: Buffer, op: string): Done | Batch {
   const data = parseFrame(bytes);
-  if (data?.type === "error" && typeof data.code === "string" && typeof data.message === "string") {
-    throw new PavoError(data.code, data.message);
+  const storageWrite = op === "set" && data?.type === "error" && data.code === "storage";
+  if (data?.commitUnknown !== undefined && (!storageWrite || typeof data.commitUnknown !== "boolean")) {
+    throw new Error("invalid disk commit status");
   }
-  if (data?.type === "done" && Number.isSafeInteger(data.revision)) return data;
-  if (data?.type !== "batch" || !Array.isArray(data.columns) ||
+  if (data?.type === "error" && typeof data.code === "string" && typeof data.message === "string") {
+    // Old disk peers did not distinguish a rejected write from a failed refresh.
+    const unknown = storageWrite && data.commitUnknown !== false;
+    const hint = unknown ? " Commit outcome unknown. Reopen and check before retrying." : "";
+    throw new PavoError(data.code, data.message + hint, unknown);
+  }
+  if (data?.type === "done" && Number.isSafeInteger(data.revision) && data.revision >= 0) {
+    if (op === "set" && (!Number.isSafeInteger(data.changed) || data.changed < 0 || data.changed > 4096 ||
+        !Number.isSafeInteger(data.encodedBytes) || data.encodedBytes < 0 ||
+        (data.changed === 0) !== (data.encodedBytes === 0))) throw new Error("invalid disk write receipt");
+    return data;
+  }
+  if (op === "set" || data?.type !== "batch" || !Array.isArray(data.columns) ||
       !data.columns.every((c: unknown) => typeof c === "string") ||
       !Array.isArray(data.rows) || !data.rows.every((row: unknown) =>
         Array.isArray(row) && row.length === data.columns.length)) throw new Error("invalid disk response");
@@ -68,7 +80,7 @@ export class DiskSession {
   #send(op: string, fields: Params = {}) {
     const line = JSON.stringify(parameters({ ...fields, op })) + "\n";
     if (Buffer.byteLength(line) > 1024 * 1024) throw new RangeError("request exceeds 1 MiB");
-    return this.#wire.exchange(op, line, decode);
+    return this.#wire.exchange(op, line, bytes => decode(bytes, op));
   }
 
   async #done(op: string, fields: Params = {}): Promise<Done> {
@@ -81,6 +93,9 @@ export class DiskSession {
         throw new PavoError("transport", "expected completion");
       }
       return frame;
+    } catch (error) {
+      if (error instanceof PavoError && error.commitUnknown) await this.#wire.close(true);
+      throw error;
     } finally { this.#busy = false; }
   }
 

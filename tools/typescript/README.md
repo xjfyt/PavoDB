@@ -1,8 +1,8 @@
 # Node.js 与 TypeScript 客户端
 
-> **对应代码** — [会话与事务](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts)
+> **对应代码** — [会话与事务](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts) · [磁盘会话](disk.ts) · [批写故障测试](disk.test.ts)
 > **维护提示** — 变更运行器版本、文件打开、整数、事务、分页或子进程语义时同步更新
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、运行示例
 
@@ -11,7 +11,7 @@
 ```bash
 cargo build --locked -p pavodb-runner
 node tools/typescript/graphrag.ts
-node --test tools/typescript/pavodb.test.ts
+node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
 ```
 
 示例构建内存图，以“树冠覆盖”为主题起点，返回两篇文章和“图 1”“第 6 页”。示例与测试默认使用本仓 `target/debug/pavo-runner`，可用 `PAVO_RUNNER` 覆盖。接入外部项目需显式传递可信的运行器路径或设置该环境变量。保留 `pavodb.ts` 与 `wire.ts` 的相对位置，使用 ESM 加载。本目录尚未发布到注册表。
@@ -65,7 +65,9 @@ try {
 
 ## 五、按需会话
 
-在 Node.js 24+ 上使用同版本 `pavo` 打开已有索引的 v2 文件。每次请求默认超时 120 秒。一次只允许一个请求，提前退出迭代时等待取消应答。写失败且 `commitUnknown` 为真时，需要重开并核对实际值。
+在 Node.js 24+ 上使用同版本 `pavo` 打开已有索引的 v2 文件。每次请求默认超时 120 秒。一次只允许一个请求，提前退出迭代时等待取消应答。
+
+`DiskSession.set` 失败时检查 `PavoError.commitUnknown`。为真表示写入可能已落盘，客户端已关闭会话。请重开文件，按主键核对整批实际值，再决定是否重试。提交阶段出错、提交后刷新快照失败、超时或应答丢失都按此处理。旧版 [CLI](../../docs/11-hosts/03-disk-session.md) 的 `set` 存储错误缺少 `commitUnknown` 时也按结果不明处理。明确标记为 `false` 的提交前存储错误及参数或权限拒绝允许继续使用会话。
 
 ```ts
 import { DiskSession } from "./pavodb.ts";

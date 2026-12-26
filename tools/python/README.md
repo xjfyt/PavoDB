@@ -1,8 +1,8 @@
 # Python 本地客户端
 
-> **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)与[集成用例](test_pavodb.py)
+> **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)与[磁盘批写故障用例](test_disk_session.py)
 > **维护提示** — 修改进程协议、事务、错误或过程参数时更新
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、启动与接入
 
@@ -74,6 +74,8 @@ with DiskSession("graph.pavo", cli="target/release/pavo") as db:
 ```
 
 `query` 收集所有批次。加 `explain=True` 查看计划。写会话可用 `pin()`、`set("V", "score", [{"key": 1, "value": 42}])`、`query(..., pinned=True)` 和 `unpin()` 核对前后值。快照只在当前进程有效。
+
+`DiskSession.set` 失败时检查 `PavoError.commit_unknown`。为真表示写入可能已落盘，客户端已关闭会话。请重开文件，按主键核对整批实际值，再决定是否重试。提交阶段出错、提交后刷新快照失败、超时或应答丢失都按此处理。旧版 [CLI](../../docs/11-hosts/03-disk-session.md) 的 `set` 存储错误缺少 `commitUnknown` 时也按结果不明处理。明确标记为 `false` 的提交前存储错误及参数或权限拒绝允许继续使用会话。
 
 [客户端对照](check_disk_clients.py)使用合成目录和 Node 24，逐项核对查询、计划、参数、分页、取消、写后读与错误恢复。下列[查看器](inspect_disk.py)把查询文本、结果和可折叠执行计划保存在本地 HTML，默认截取前 100 行。文件包含真实数据，保留在可信目录中。Windows 给程序名加 `.exe`。
 
