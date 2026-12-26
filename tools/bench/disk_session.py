@@ -126,6 +126,9 @@ def run(args, report):
         exact(fingerprint(cli), report["cliSha256"], "binary changed")
         validate(plan, raw, report)
         exact(metrics["exit"], 0, "worker exit")
+        sizes = metrics["streamFileBytes"]
+        exact(sizes["stdin"], len(script.encode()), "stdin length")
+        exact(sizes["stdout"], len(raw), "stdout length")
 
 
 def main():
@@ -139,7 +142,8 @@ def main():
     args = p.parse_args()
     report = dict(status="FAIL", revision=args.revision or revision(),
                   utc=datetime.now(timezone.utc).isoformat(), os=platform.system(),
-                  arch=platform.machine(), driverSha256=fingerprint(Path(__file__)))
+                  arch=platform.machine(), driverSha256=fingerprint(Path(__file__)),
+                  meterSha256=fingerprint(Path(__file__).with_name("workload_process.py")))
     with args.report.open("x", encoding="utf-8") as output:
         try:
             run(args, report)

@@ -66,6 +66,10 @@ python3 tools/bench/workload.py --workspace graph-big --scale large --stage conc
 
 Windows 进程字节用 `GetProcessIoCounters`，峰值用工作集。Linux 进程字节按 `ioSource` 标注的 `rchar/wchar` 口径，峰值用 `wait4` 的 RSS。进程计数包括输出和工作副本，并发副本大小单列 `writerCopyBytes`。系统页缓存、文件系统和统计对象的差异会影响数值。Linux 可用时另列内核记账的存储层读写量。跨平台比较需保留各自计数来源，不把进程写入量等同于设备实际写入量。
 
+[进程计量](workload_process.py)在子进程退出后通过三个临时文件描述符读取逻辑长度。`process.streamFileBytes` 中的 `stdin`、`stdout`、`stderr`、`total` 分别为标准输入、输出、诊断和合计字节数。诊断字段最多展示前 4,096 字节，计量保留完整长度。合计不含驱动自己的报告、其他文件或分配块，不能推算文件系统总峰值或物理 I/O。
+
+正常退出或返回错误码的 Windows 和 Linux 子进程分别记录 `userCpuSeconds`、`systemCpuSeconds` 和 `cpuSource`。Windows 用 [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes) 汇总用户态与内核态时间，Linux 取 [wait4](https://man7.org/linux/man-pages/man2/wait4.2.html) 返回的 [ru_utime 与 ru_stime](https://docs.python.org/3/library/resource.html#resource.getrusage)。测量时须直接启动本机程序。Windows 虚拟环境等启动器可能另起进程，原句柄无法反映实际工作进程的成本。这些数值针对整个子进程，包含初始化、请求和退出，不等于某个算子的时延。短进程可能记为零，多线程合计可能超过经过时间。超时后由驱动终止的进程没有这三个字段。
+
 ## 四、前后版本的短写对照
 
 在同一台机器上按相同构建参数分别保留两份 `workload` 可执行文件。设置 `BEFORE`、`AFTER` 及其源码提交 `REV_A`、`REV_B`。使用同一份已关闭且经核对的工作集，按 A、B、B、A 顺序串行运行，减少运行时段的影响。以下示例为小图均匀分布。若复用其他规模、分布或外部限额，每条命令须指定相同条件。
@@ -150,7 +154,9 @@ python3 tools/bench/compare_sessions.py --workspace large-long-tail --scale larg
 
 每对先后顺序依次为 AB、BA，至少两对且总对数为偶数。不单独预热，不清系统页缓存。每次使用同一输入，旧程序和新程序都必须支持被测会话协议。驱动逐次核对程序与会话脚本摘要、夹具、请求流、初始信息中除耗时外的字段、审计次数、1,407 项工作量及计量来源。任意命令失败或输入不匹配立即终止，已经写出的单次报告保留，只有全数通过才写 `summary.json`。
 
-汇总给出每个版本打开毫秒数的中位数、两者之比（候选除以基线）、最大内存峰值，以及所有进程都有读取计数时的读取量中位数。逐轮保留总秒数，系统支持时另列存储层读取量。开库计时由 CLI 报告，进程计数覆盖全程。不能把全程字节量当作开库独占的物理读取量，也不能从这一对照推断其他规模或卷的冷启动时间。
+汇总给出每个版本打开毫秒数的中位数、两者之比 `openRatio`（候选除以基线）、最大内存峰值，以及所有进程都有读取计数时的读取量中位数。逐轮保留总秒数，系统支持时另列存储层读取量。开库计时由 CLI 报告，进程计数覆盖全程。不能把全程字节量当作开库独占的物理读取量，也不能从这一对照推断其他规模或卷的冷启动时间。
+
+[会话对照](compare_sessions.py)在汇总前检查进程计量脚本的摘要、平台的 CPU 计量来源、用户态与系统态秒数、流文件的长度合计。`medianCpuSeconds` 是各次用户态与系统态时间之和的中位数。`maxStreamFileBytes` 为流文件合计逻辑长度的最大值，另保留逐次明细。
 
 ## 九、按需查询的统计开销
 
@@ -177,3 +183,5 @@ python3 tools/bench/import_preview.py --workspace large-long-tail --scale large 
 ```
 
 [负载程序](../../crates/pavodb/examples/disk_import.rs)只读源文件，不创建临时图或批间状态。外层记录进程峰值、全程 I/O 和文件摘要，程序内分别记录审计和预览的时间、累计预算及首个错误位置。进程写入量包括标准输出，不能据此推算数据文件写入量。参见[输入格式与限制](../../docs/10-developer-api/02-resumable-import.md)。本实验不覆盖可恢复提交。
+
+试导入程序不改标准输入，只顺序输出。此时 `process.streamFileBytes.total` 也是三个临时文件的合计逻辑峰值。资源字段的口径见第三节。

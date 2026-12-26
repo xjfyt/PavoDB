@@ -34,6 +34,23 @@ def windows_metrics(proc):
             "ioSource": "GetProcessIoCounters transfer counts", "rssSource": "PeakWorkingSetSize"}
 
 
+def windows_cpu(proc):
+    """Read the final user and kernel counters before Popen releases the handle."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    times = [w.FILETIME() for _ in range(4)]
+    if not c.WinDLL("kernel32", use_last_error=True).GetProcessTimes(
+            w.HANDLE(int(proc._handle)), *(c.byref(value) for value in times)):
+        raise c.WinError(c.get_last_error())
+
+    def seconds(value):
+        return ((value.dwHighDateTime << 32) | value.dwLowDateTime) / 10_000_000
+
+    return dict(cpuSource="GetProcessTimes", userCpuSeconds=seconds(times[3]),
+                systemCpuSeconds=seconds(times[2]))
+
+
 def io_sample(path):
     raw = Path(path).read_bytes()
     values = {key.rstrip(":"): int(n) for key, n in
@@ -78,7 +95,8 @@ def linux_metrics(proc, deadline):
                 io = io_metrics(delta, "/proc/self/io wait4 delta minus probe rchar")
         except (OSError, ValueError, KeyError):
             pass
-    return dict(io, peakRssBytes=usage.ru_maxrss * 1024, rssSource="wait4 ru_maxrss")
+    return dict(io, peakRssBytes=usage.ru_maxrss * 1024, rssSource="wait4 ru_maxrss",
+                cpuSource="wait4", userCpuSeconds=usage.ru_utime, systemCpuSeconds=usage.ru_stime)
 
 
 def execute(command, cwd, *, timeout=300, script="", env=None):
@@ -99,6 +117,7 @@ def execute(command, cwd, *, timeout=300, script="", env=None):
                     proc.wait(timeout=timeout)
                     if sys.platform == "win32":
                         metrics = windows_metrics(proc)
+                        metrics.update(windows_cpu(proc))
                     else:
                         metrics = {"ioUnavailable": "no process counters on this platform"}
             except subprocess.TimeoutExpired:
@@ -110,6 +129,12 @@ def execute(command, cwd, *, timeout=300, script="", env=None):
                 proc.wait()
                 raise
             metrics.update(seconds=time.monotonic() - started, exit=proc.returncode)
+        # Logical lengths at exit, including diagnostics beyond the returned prefix.
+        sizes = {"stdin": os.fstat(source.fileno()).st_size,
+                 "stdout": os.fstat(stdout.fileno()).st_size,
+                 "stderr": os.fstat(stderr.fileno()).st_size}
+        sizes["total"] = sum(sizes.values())
+        metrics["streamFileBytes"] = sizes
         stdout.seek(0)
         stderr.seek(0)
         return metrics, stdout.read(), stderr.read(4096).decode(errors="replace")
