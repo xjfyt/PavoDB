@@ -27,4 +27,6 @@ python3 "$SKILL/scripts/starter.py" --root "$ROOT" --language python --output "$
 python3 "$work/python-client/main.py"
 ```
 
+使用独立构建目录时在生成命令中附加 `--runner "$PAVO_RUNNER"`，将变量设为同版本运行器的实际文件路径。相对路径从调用脚本的当前目录解析，生成后固定为绝对路径。脚本只检查文件存在，不执行该程序。仓库或运行器移动后需重新指定路径。
+
 长驻服务显式设置可信的运行器绝对路径。把 `tools/python` 放入项目的受控 Python 模块搜索路径。同一会话由同一线程串行使用。使用 `with Session(path, runner=runner, read_only=True) as db` 打开已关闭的磁盘副本，`db.query(query, params)` 和 `db.call(name, options)` 返回列和行。新建请显式选择新路径并传 `create=True`，写入使用 `with db.transaction(read_only=False):`。不要把不同进程同时当作同一文件的写者。

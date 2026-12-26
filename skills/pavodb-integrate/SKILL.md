@@ -16,7 +16,7 @@ description: Integrate PavoDB into Rust, Python or TypeScript projects, inspect 
 
 ## 验证消费项目
 
-在新临时目录生成最小独立消费者。脚本只创建新目录，未运行构建，也不修改现有项目。`SKILL` 指向本文件所在目录，`ROOT` 为 PavoDB 检出。
+在新临时目录生成最小独立消费者。脚本只创建新目录，未运行构建，也不修改现有项目。`SKILL` 指向本文件所在目录，`ROOT` 为 PavoDB 检出。生成 Python 或 TypeScript 客户端时默认为该检出下的 `target/debug/pavo-runner`，Windows 带 `.exe`。使用其他构建目录或预览包时，可用 `--runner` 指定已构建的可信程序。Rust 示例直接使用嵌入库。
 
 ```bash
 work=$(mktemp -d)

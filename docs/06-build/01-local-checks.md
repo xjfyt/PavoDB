@@ -28,6 +28,7 @@ python3 crates/pavodb-server/tests/smoke.py target/debug/pavodb-server
 python3 scripts/check-docs.py
 python3 scripts/test_check_docs.py
 python3 scripts/test_check_platform.py
+python3 scripts/test_starter.py
 python3 -m unittest discover -s crates/pavodb-ffi/tests
 python3 -m unittest discover -s tools/acceptance
 python3 -m unittest discover -s tools/conformance

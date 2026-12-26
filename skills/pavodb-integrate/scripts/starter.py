@@ -1,6 +1,7 @@
 """Generate a separate, disposable PavoDB consumer. No git, network, or builds."""
 import argparse
 import json
+import os
 from pathlib import Path
 
 RUST = '''use pavodb::{Database, Params, Result, json};
@@ -27,7 +28,7 @@ root = Path(ROOT_PATH)
 sys.path.insert(0, str(root / "tools" / "python"))
 from pavodb import Session
 
-with Session(runner=root / "target" / "debug" / "pavo-runner") as db:
+with Session(runner=RUNNER_PATH) as db:
     with db.transaction(read_only=False):
         db.query("CREATE NODE TABLE T(id INT64 PRIMARY KEY, name STRING)")
         db.query("CREATE (:T {id:$id, name:$name})", {"id": 7, "name": "树冠覆盖"})
@@ -59,6 +60,8 @@ def main():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--language", choices=["rust", "python", "typescript"], required=True)
+    parser.add_argument("--runner", type=Path,
+                        help="existing pavo-runner file for Python or TypeScript")
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     crate = root / "crates" / "pavodb"
@@ -68,6 +71,14 @@ def main():
         parser.error("missing wire.ts")
     if not required.is_file():
         parser.error(f"missing {args.language} client at {required}")
+    if args.runner is not None:
+        if args.language == "rust":
+            parser.error("Rust uses the embedded library and does not take --runner")
+        if not args.runner.is_file():
+            parser.error("--runner must point to an existing file")
+        runner = args.runner.resolve(strict=True)
+    else:
+        runner = root / "target" / "debug" / ("pavo-runner.exe" if os.name == "nt" else "pavo-runner")
     out = args.output
     if out.is_symlink() or out.exists():
         parser.error("--output must be a new directory")
@@ -81,11 +92,14 @@ def main():
         (out / "src").mkdir()
         (out / "src" / "main.rs").write_text(RUST, encoding="utf-8")
     elif args.language == "typescript":
-        script = TYPESCRIPT.replace("RUNNER_PATH", json.dumps(str(root / "target/debug/pavo-runner")))
+        script = TYPESCRIPT.replace("RUNNER_PATH", json.dumps(str(runner)))
         script = script.replace("MODULE_URL", json.dumps(required.as_uri()), 1)
         (out / "main.mts").write_text(script, encoding="utf-8")
     else:
-        (out / "main.py").write_text(PYTHON.replace("ROOT_PATH", repr(str(root))), encoding="utf-8")
+        # Fill the later slot first. A real path may contain a placeholder.
+        script = PYTHON.replace("RUNNER_PATH", repr(str(runner)))
+        script = script.replace("ROOT_PATH", repr(str(root)), 1)
+        (out / "main.py").write_text(script, encoding="utf-8")
     print(out.resolve())
 
 

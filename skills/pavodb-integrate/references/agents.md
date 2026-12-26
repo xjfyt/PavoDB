@@ -9,7 +9,7 @@
 
 ## TypeScript
 
-使用 Node.js 24+、ESM，保留 `tools/typescript/pavodb.ts` 和 `wire.ts` 的相对位置。从真实消费项目导入 `Session`，先执行 `node tools/typescript/graphrag.ts`。读现有副本用 `await Session.open({ runner, path, readOnly:true })`。在 `try/finally` 里 `await db.close()`。写入需要显式打开可写库再 `await db.write(async tx => { ... })`。超过安全整数范围使用 bigint，输出 JSON 前确定十进制编码策略。详见 `tools/typescript/README.md`。
+使用 `starter.py --language typescript` 生成模板时可附加 `--runner "$PAVO_RUNNER"`，解析规则与 [Python 模板](clients.md)一致。使用 Node.js 24+、ESM，保留 `tools/typescript/pavodb.ts` 和 `wire.ts` 的相对位置。从真实消费项目导入 `Session`，先执行 `node tools/typescript/graphrag.ts`。读现有副本用 `await Session.open({ runner, path, readOnly:true })`。在 `try/finally` 里 `await db.close()`。写入需要显式打开可写库再 `await db.write(async tx => { ... })`。超过安全整数范围使用 bigint，输出 JSON 前确定十进制编码策略。详见 `tools/typescript/README.md`。
 
 ## RDF
 
