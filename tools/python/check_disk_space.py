@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
+from time import monotonic
 
 from pavodb import DiskSession, PavoError
 
@@ -81,6 +82,21 @@ def python_client(cli, path):
             raise RuntimeError("Python session survived an uncertain commit")
 
 
+def pin_reply(stream):
+    # Readiness of one byte does not guarantee that a whole line will arrive.
+    deadline = monotonic() + 30
+    frame = bytearray()
+    while not frame.endswith(b"\n"):
+        remaining = deadline - monotonic()
+        require(remaining > 0 and select.select([stream], [], [], remaining)[0], "pin timed out")
+        chunk = stream.read1(4096)
+        require(chunk, "pin response interrupted")
+        frame.extend(chunk)
+        require(len(frame) <= 65536, "oversized pin response")
+    require(frame.count(b"\n") == 1, "unexpected extra pin response")
+    return bytes(frame)
+
+
 def pipe_client(cli, path, *, raw):
     # Wait for the writer to open and pin a snapshot before exhausting space.
     command = ([cli, "--disk-session", path, "--write"] if raw
@@ -90,8 +106,7 @@ def pipe_client(cli, path, *, raw):
             if raw:
                 proc.stdin.write(b'{"op":"pin"}\n')
                 proc.stdin.flush()
-            require(select.select([proc.stdout], [], [], 30)[0], "pin timed out")
-            ready = proc.stdout.readline()
+            ready = pin_reply(proc.stdout)
             if raw:
                 require(json.loads(ready)["type"] == "done", "pin failed")
                 # A sealed session must ignore the pending info request.

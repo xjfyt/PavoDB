@@ -1,10 +1,10 @@
-"""The manual space drill must reject unsuitable filesystems without writing."""
+"""Check the manual drill's safeguards and child handshake without filling a volume."""
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from check_disk_space import CAPACITY, check_mount, require_fixture
+from check_disk_space import CAPACITY, check_mount, pin_reply, require_fixture
 
 
 class FixtureGuard(unittest.TestCase):
@@ -24,6 +24,28 @@ class FixtureGuard(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 require_fixture()
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class PinReply(unittest.TestCase):
+    @patch("check_disk_space.select.select", return_value=([1], [], []))
+    def test_split_frame_and_broken_replies(self, _ready):
+        stream = Mock()
+        stream.read1.side_effect = [b"rea", b"dy\n"]
+        self.assertEqual(pin_reply(stream), b"ready\n")
+        for chunks in ([b"rea", b""], [b"ready\nextra\n"], [b"x" * 4096] * 17):
+            with self.subTest(size=len(chunks)), self.assertRaises(RuntimeError):
+                stream.read1.side_effect = chunks
+                pin_reply(stream)
+
+    @patch("check_disk_space.monotonic", side_effect=[0, 5, 31])
+    @patch("check_disk_space.select.select", return_value=([1], [], []))
+    def test_partial_frame_does_not_restart_deadline(self, ready, _clock):
+        stream = Mock()
+        stream.read1.return_value = b"r"
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            pin_reply(stream)
+        ready.assert_called_once_with([stream], [], [], 25)
+        stream.read1.assert_called_once()
 
 
 if __name__ == "__main__":
