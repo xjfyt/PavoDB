@@ -2,7 +2,9 @@
 
 ## Rust
 
-使用 `pavodb = { path = "../PavoDB/crates/pavodb" }`，相对路径从消费方 Cargo.toml 所在目录计算。可在可复现构建中改为 Git 依赖并固定完整提交。检查工具链，当前工作区以 Rust 1.98.1 验证。默认启用 `analytics`，`default-features = false` 仅保留图数据库和基础内省。外部工作区可能把依赖解析为与本仓不同的版本，检查实际锁文件。
+使用 `pavodb = { path = "../PavoDB/crates/pavodb" }`，相对路径从消费方 Cargo.toml 所在目录计算。可在可复现构建中改为 Git 依赖并固定完整提交。当前工作区声明最低 Rust 1.98，使用 1.98.1 验证。默认启用 `analytics`，`default-features = false` 仅保留图数据库和基础内省。外部工作区可能把依赖解析为与本仓不同的版本，检查实际锁文件。
+
+[rustup 工具链选择](https://rust-lang.github.io/rustup/overrides.html)取决于启动命令的目录和显式指定的版本。仅设置 `--manifest-path` 或引入路径依赖不会让外部项目自动采用 PavoDB 的工具链。可在消费项目目录运行 `rustup show active-toolchain` 和 `rustc -V`，再用已安装的兼容工具链执行，例如 `cargo +1.98.1 run`。未使用 rustup 时用已核实的 Cargo 和 rustc。
 
 ```rust
 use pavodb::{Database, Params, Result, json};

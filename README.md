@@ -7,28 +7,43 @@
 
 PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [K0 至 K8 实施结果](docs/08-progress/09-knowledge-roadmap.md) · [Windows 与 Linux 导入、开库与推理复验](docs/08-progress/14-import-audit-and-inference.md) · [大图与检索实测](docs/08-progress/11-workload-results.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [HTTP 服务](docs/11-hosts/01-http.md) · [命令行](docs/11-hosts/00-overview.md) · [查询范围](prototypes/language/README.md) · [迁移工具](tools/migration/README.md) · [内核实测与差异](docs/08-progress/05-engine.md) · [实施计划](docs/09-archive/plans/2026-12-19-roadmap.md) · [下一阶段建议](docs/09-archive/plans/2026-12-26-verified-workloads.md)
-
-[预览包与校验值](https://github.com/xjfyt/PavoDB/releases) · [常驻按需会话](docs/11-hosts/03-disk-session.md) · [可恢复导入](docs/10-developer-api/02-resumable-import.md) · [检索与撤权](docs/04-modules/12-knowledge-search.md) · [Python 与只读查看器](tools/python/README.md) · [TypeScript](tools/typescript/README.md) · [升级与回退](docs/05-maintenance/02-recovery.md)
+[文档中心](docs/README.md) · [命令行](docs/11-hosts/00-overview.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [跨平台实测](docs/08-progress/19-integrated-preview.md) · [下一阶段](docs/09-archive/plans/2026-12-26-next-experiments.md)
 
 ## 一、运行一个图
 
 使用预览包时，先核对 `SHA256SUMS`。持有可信源码、完整提交和归档摘要时，可用 Python 3.11 及以上版本[离线核对归档与包内文件](docs/06-build/01-local-checks.md)。解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
 
-从源码构建时安装 Rust 1.98.1。第一个示例返回两点环的三条路径终点 `[[1],[2],[2]]`。第二个示例建立一张包含文章、主题和证据的图。
+从源码构建时安装 Rust 1.98.1，在仓库根目录执行 `cargo run --locked --example cycle`。它建立一个两点环，查询长度为 1 至 3 的路径，输出 `[[1],[2],[2]]`。
 
-```bash
-cargo run --locked --example cycle
-cargo run --locked --bin pavo -- :memory: < examples/knowledge.cypher
-```
+下面用[文章与证据示例](examples/knowledge.cypher)在临时目录建库。示例有三篇文章，查询会返回两条引用关系。城市树木调查引用夏季气温记录，社区公园观察引用城市树木调查。最后一条按主键查第二篇文章，`rows` 应为 `[["夏季气温记录"]]`。在 `profile.operators` 中可看到 `PrimaryKeySeek` 和实际读取的一条节点记录。
 
-在全新临时目录保存示例并重开。最后一条命令可选，需要 Python 3.9+。打开终端输出的本机地址即可浏览快照。
+### 1、Bash
 
 ```bash
 cargo build --locked -p pavodb -p pavodb-runner
 work=$(mktemp -d)
-target/debug/pavo "$work/demo.pavo" < examples/knowledge.cypher
-echo 'MATCH (p:Paper)-[:Cites]->(q:Paper) RETURN p.name, q.name' | target/debug/pavo "$work/demo.pavo"
+target/debug/pavo --create "$work/demo.pavo" < examples/knowledge.cypher
+target/debug/pavo --read-only "$work/demo.pavo" -c 'MATCH (p:Paper)-[:Cites]->(q:Paper) RETURN p.name, q.name ORDER BY p.name'
+target/debug/pavo --disk-query "$work/demo.pavo" --profile -c 'MATCH (p:Paper {id:2}) RETURN p.name'
+```
+
+### 2、Windows 上的 PowerShell 7
+
+```powershell
+cargo build --locked -p pavodb -p pavodb-runner
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $work)
+$db = Join-Path $work 'demo.pavo'
+Get-Content -LiteralPath examples/knowledge.cypher -Encoding utf8 | .\target\debug\pavo.exe --create $db
+.\target\debug\pavo.exe --read-only $db -c 'MATCH (p:Paper)-[:Cites]->(q:Paper) RETURN p.name, q.name ORDER BY p.name'
+.\target\debug\pavo.exe --disk-query $db --profile -c 'MATCH (p:Paper {id:2}) RETURN p.name'
+```
+
+### 3、查看快照
+
+以下命令使用 Bash。浏览器示例需要 Python 3.9+，打开终端输出的本机地址即可浏览快照。
+
+```bash
 python3 prototypes/hosts/viewer.py --ui viewer --runner target/debug/pavo-runner --database "$work/demo.pavo"
 ```
 
@@ -51,8 +66,10 @@ python3 tools/python/graphrag.py --runner target/debug/pavo-runner
 
 | 应用场景 | 入口 |
 |---|---|
+| 嵌入桌面或本地应用 | [Rust 接口](docs/10-developer-api/00-overview.md) · [C ABI](crates/pavodb-ffi/README.md) · [按需磁盘会话](docs/11-hosts/03-disk-session.md) |
 | 按需查询已关闭的 v2 文件 | [磁盘 Cypher 子集](crates/pavodb/DISK_QUERY.md) · [主键与邻接索引](prototypes/storage/INDEX.md) · `pavo --disk-query database.pavo -c 'MATCH (n) RETURN count(*)'` |
 | 查清开库和查询的耗时 | [单次查询的计划与实耗](crates/pavodb/DISK_QUERY.md) · [会话开库统计](docs/11-hosts/03-disk-session.md) · [生成本地离线报告](tools/bench/profile-report.md) |
+| 迁移已有数据 | [逻辑迁移工具](tools/migration/README.md) · [可恢复导入](docs/10-developer-api/02-resumable-import.md) |
 | 导入前核对一批变更 | [只读试导入](docs/10-developer-api/02-resumable-import.md) · `pavo --disk-import-preview database.pavo --source crm --sequence 1 --input batch.json` |
 | 从现有客户端接入本地服务 | [Bolt 5.4 子集与授权](docs/11-hosts/02-bolt.md) · [HTTP 服务](docs/11-hosts/01-http.md) |
 | 追溯知识、更正和撤回 | [独立账本命令](crates/pavodb-knowledge/README.md) · [来源及双时间](docs/04-modules/08-knowledge-journal.md) · [撤权与检索](docs/04-modules/12-knowledge-search.md) |
@@ -81,3 +98,11 @@ fi
 - Kuzu 和 Ladybug 通过固定版本的独立进程做逻辑迁移。禁止将原生库文件直接交给 PavoDB 写入。没有通用 Cypher、ABI 或 Neo4j 兼容保证。
 - [可选浏览器](prototypes/hosts/README.md) 面向可信单机，默认关闭。支持 PavoDB 模式的 AtlasGraph 检出可作[本地调试](docs/11-hosts/00-overview.md)，HTTP 与 Bolt 为两种独立启动模式，均只用于可信本地验证，暂不提供生产部署和集群保证。
 - 版本 `0.1.0-preview.1` 面向开发试用。开发前请读[开发指引](AGENTS.md)、[检查命令](docs/06-build/01-local-checks.md)与[实施台账](docs/08-progress/01-status.md)。
+
+## 四、核对版本与实测
+
+| 目的 | 入口 |
+|---|---|
+| 核对候选与平台 | [发行页](https://github.com/xjfyt/PavoDB/releases) · [预览包、差分与恢复](docs/08-progress/17-preview-matrix.md) · [集成复验](docs/08-progress/19-integrated-preview.md) |
+| 评估大图和检索 | [按需查询与试导入](docs/08-progress/15-query-and-import.md) · [检索与语义](docs/08-progress/16-retrieval-and-validation.md) · [开库、准备与分页](docs/08-progress/18-audit-and-pagination.md) |
+| 追溯演进 | [内核差异](docs/08-progress/05-engine.md) · [K0 至 K8](docs/08-progress/09-knowledge-roadmap.md) · [大图实测](docs/08-progress/11-workload-results.md) · [导入与推理](docs/08-progress/14-import-audit-and-inference.md) · [路线图](docs/09-archive/plans/2026-12-19-roadmap.md) |

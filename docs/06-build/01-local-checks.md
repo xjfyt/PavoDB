@@ -8,11 +8,14 @@
 
 换机后请先看[跨系统验证与交接](02-platform-validation.md)，可在根目录用 `python3 scripts/check-platform.py` 生成验证报告。
 
-在根目录执行。首次构建需要下载 Rust 依赖。默认 `cargo build --locked` 仅构建嵌入式项目及其命令行。全工作区额外包含 C 动态库、独立服务、JSONL、知识扩展与 Relate 对照，建议独立记录两种耗时。
+在根目录执行。推荐使用独立的 Python 虚拟环境，不继承全局站点包。测试涉及标准流的逐字节比对，若运行 `python -c "pass"` 就产生输出，先检查解释器启动配置。用于精确构造输出的[样本进程](../../tools/bench/test_limit_worker.py)使用 `-I -S`，实际运行器、计量脚本和参考库仍按各自的配置启动。
+
+首次构建需要下载 Rust 依赖。默认 `cargo build --locked` 仅构建嵌入式项目及其命令行。全工作区额外包含 C 动态库、独立服务、JSONL、知识扩展与 Relate 对照，建议独立记录两种耗时。
 
 ```bash
 cargo build --locked --workspace
 cargo fmt --all --check
+rustfmt --edition 2024 --check tools/bench/query_probe.rs tools/bench/index_probe.rs
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
 cargo test --locked -p pavodb --no-default-features
@@ -61,6 +64,18 @@ cargo test --locked -p pavodb-knowledge --test validation_qualified --test valid
 cargo build --locked --release -p pavodb --example profile_sessions --example disk_import
 cargo build --locked --release -p pavodb-knowledge --example refresh_index
 ```
+
+### 2、可选的版本间性能对照
+
+[版本探针](../../tools/bench/README.md)为每次提交单独解开源码、编译库和计时程序。要求两份可信的本地 Git 提交、两边已缓存的锁定依赖，以及提供 `tarfile.data_filter` 的 Python。下例适用于本轮源码。`reads.json` 保留四类内存查询每轮的耗时与计费，`indexes.json` 另核对两个版本构建的索引字节、交叉重开和搜索排名。两份报告都要求路径尚不存在。
+
+```bash
+out=$(mktemp -d)
+python3 tools/bench/compare_queries.py --baseline 439673d --candidate HEAD --pairs 8 --report "$out/reads.json"
+python3 tools/bench/compare_index.py --baseline d58983b --candidate HEAD --pairs 4 --report "$out/indexes.json"
+```
+
+计时对照不纳入通用通过数。比较[磁盘会话](../../tools/bench/workload.md)时另用相同的合成文件，保留程序和脚本的摘要、运行顺序及分项统计。对长时间运行的同一写进程，另按[恢复手册](../05-maintenance/02-recovery.md)运行单进程复用和独立复核。
 
 ## 二、原版与候选
 

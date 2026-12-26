@@ -16,12 +16,12 @@ description: Integrate PavoDB into Rust, Python or TypeScript projects, inspect 
 
 ## 验证消费项目
 
-在新临时目录生成最小独立消费者。脚本只创建新目录，未运行构建，也不修改现有项目。`SKILL` 指向本文件所在目录，`ROOT` 为 PavoDB 检出。生成 Python 或 TypeScript 客户端时默认为该检出下的 `target/debug/pavo-runner`，Windows 带 `.exe`。使用其他构建目录或预览包时，可用 `--runner` 指定已构建的可信程序。Rust 示例直接使用嵌入库。
+在新临时目录生成最小独立消费者。脚本只创建新目录，未运行构建，也不修改现有项目。`SKILL` 指向本文件所在目录，`ROOT` 为 PavoDB 检出。生成 Python 或 TypeScript 客户端时默认为该检出下的 `target/debug/pavo-runner`，Windows 带 `.exe`。使用其他构建目录或预览包时，可用 `--runner` 指定已构建的可信程序。Rust 示例直接使用嵌入库。当前检出要求 Rust 1.98 或以上，以下命令从仓库根目录调用 Cargo，方便 rustup 读取该目录的 `rust-toolchain.toml`。在仓库外运行时请检查 `rustc -V`。使用 rustup 且已安装 1.98.1 时，可单次指定 `cargo +1.98.1 run --manifest-path "$work/client/Cargo.toml"`，无需改动全局默认工具链。
 
 ```bash
 work=$(mktemp -d)
 python3 "$SKILL/scripts/starter.py" --root "$ROOT" --language rust --output "$work/client"
-cargo run --manifest-path "$work/client/Cargo.toml"
+(cd "$ROOT" && cargo run --manifest-path "$work/client/Cargo.toml")
 ```
 
 按宿主惯例把已验证的依赖、实例生命周期、参数和错误处理接入实际项目。保留已有数据库后端的选择方式。使用消费项目自己的集成测试验证打开、提交、重新查询和故障回滚。报告所用提交、输入、结果、已知差异和未测平台。
