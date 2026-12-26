@@ -9,10 +9,12 @@ use redb::{
 use std::path::Path;
 use std::sync::Arc;
 
+mod access;
 mod maintenance;
 mod point_write;
 mod seek;
 
+pub use access::{ReadAccess, ReadCounts};
 pub use point_write::{PointSnapshot, PointWriter};
 
 type Table = ReadOnlyTable<u64, &'static [u8]>;
@@ -158,23 +160,7 @@ impl RecordReader {
 
     /// Fetch by internal identity, not the table's user-defined primary key.
     pub fn get(&self, kind: RecordKind, id: u64, budget: &Budget) -> Result<Option<Value>> {
-        Ok(self.fetch(kind, id, budget, None)?.map(|(row, _)| row))
-    }
-
-    fn fetch(
-        &self,
-        kind: RecordKind,
-        id: u64,
-        budget: &Budget,
-        anchor: Option<&mut Anchor>,
-    ) -> Result<Option<Decoded>> {
-        budget.tick(1)?;
-        self.tables(kind)
-            .0
-            .get(id)
-            .map_err(storage)?
-            .map(|v| self.decode(kind, id, v.value(), budget, anchor))
-            .transpose()
+        self.access(budget, None).get(kind, id)
     }
 
     // Always validate the authoritative record, including cross-kind identity,
@@ -223,21 +209,56 @@ impl RecordReader {
         Ok(())
     }
 
+    /// Iterate in ascending internal identity order. Use zero for the first
+    /// page, then the last successfully returned _id. No skipped prefix is
+    /// decoded. Drop or use take() for early termination. The first error ends
+    /// the iterator; discard partial exports on any error. Budget charges the
+    /// serialized bytes of each decoded record, including endpoint checks.
+    pub fn scan<'a>(
+        &'a self,
+        kind: RecordKind,
+        after: u64,
+        budget: &'a Budget,
+    ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
+        self.access(budget, None).scan(kind, after)
+    }
+}
+
+impl<'a> ReadAccess<'a> {
+    fn get(self, kind: RecordKind, id: u64) -> Result<Option<Value>> {
+        Ok(self.fetch(kind, id, None)?.map(|(row, _)| row))
+    }
+
+    fn fetch(
+        self,
+        kind: RecordKind,
+        id: u64,
+        anchor: Option<&mut Anchor>,
+    ) -> Result<Option<Decoded>> {
+        self.budget.tick(1)?;
+        self.reader
+            .tables(kind)
+            .0
+            .get(id)
+            .map_err(storage)?
+            .map(|v| self.decode(kind, id, v.value(), anchor))
+            .transpose()
+    }
+
     fn decode(
-        &self,
+        self,
         kind: RecordKind,
         id: u64,
         raw: &[u8],
-        budget: &Budget,
         anchor: Option<&mut Anchor>,
     ) -> Result<Decoded> {
-        let (row, schema) = self.checked_row(kind, id, raw, budget)?;
+        let (row, schema) = self.reader.checked_row(kind, id, raw, self.budget)?;
+        self.decoded(kind);
         let neighbor = if kind == RecordKind::Edge {
             let src = row["_src"].as_u64().ok_or_else(inconsistent)?;
             let dst = row["_dst"].as_u64().ok_or_else(inconsistent)?;
             let endpoint = |key| -> Result<Value> {
-                self.get(RecordKind::Node, key, budget)?
-                    .ok_or_else(inconsistent)
+                self.get(RecordKind::Node, key)?.ok_or_else(inconsistent)
             };
             // Put the anchor first for incoming edges as well. The far node
             // must be materialized only once, including for a self-loop.
@@ -266,45 +287,38 @@ impl RecordReader {
             } else {
                 (start_label, other_label)
             };
-            Self::check_endpoints(schema, from, to)?;
+            RecordReader::check_endpoints(schema, from, to)?;
             Some(other)
         } else {
             None
         };
-        budget.check()?;
+        self.budget.check()?;
         Ok((row, neighbor))
     }
 
-    /// Iterate in ascending internal identity order. Use zero for the first
-    /// page, then the last successfully returned _id. No skipped prefix is
-    /// decoded. Drop or use take() for early termination. The first error ends
-    /// the iterator; discard partial exports on any error. Budget charges the
-    /// serialized bytes of each decoded record, including endpoint checks.
-    pub fn scan<'a>(
-        &'a self,
+    pub fn scan(
+        self,
         kind: RecordKind,
         after: u64,
-        budget: &'a Budget,
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
         Ok(self
-            .scan_records(kind, after, budget, None)?
+            .scan_records(kind, after, None)?
             .map(|row| row.map(|(record, _)| record)))
     }
 
-    fn scan_records<'a>(
-        &'a self,
+    fn scan_records(
+        self,
         kind: RecordKind,
         after: u64,
-        budget: &'a Budget,
         mut anchor: Option<Anchor>,
     ) -> Result<impl Iterator<Item = Result<Decoded>> + 'a> {
-        budget.check()?;
+        self.budget.check()?;
         let start = if after == 0 {
             0
         } else {
             after.saturating_add(1)
         };
-        let mut rows = self.tables(kind).0.range(start..).map_err(storage)?;
+        let mut rows = self.reader.tables(kind).0.range(start..).map_err(storage)?;
         let mut done = after == u64::MAX;
         let mut bytes = 0;
         Ok(std::iter::from_fn(move || {
@@ -313,10 +327,11 @@ impl RecordReader {
             }
             let next = rows.next()?;
             let result = (|| {
-                budget.tick(1)?;
+                self.budget.tick(1)?;
                 let (id, raw) = next.map_err(storage)?;
-                records::account(&mut bytes, raw.value().len(), self.entity_bytes)?;
-                self.decode(kind, id.value(), raw.value(), budget, anchor.as_mut())
+                self.logical_read();
+                records::account(&mut bytes, raw.value().len(), self.reader.entity_bytes)?;
+                self.decode(kind, id.value(), raw.value(), anchor.as_mut())
             })();
             done = result.is_err();
             Some(result)

@@ -5,7 +5,9 @@ mod disk;
 mod index;
 mod reader;
 mod records;
-pub use reader::{PointSnapshot, PointWriter, RecordInfo, RecordKind, RecordReader};
+pub use reader::{
+    PointSnapshot, PointWriter, ReadAccess, ReadCounts, RecordInfo, RecordKind, RecordReader,
+};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

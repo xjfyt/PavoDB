@@ -252,3 +252,73 @@ fn checked_neighbors_preserve_direction_and_reuse_validated_records() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn counts_follow_real_legacy_scans_including_filtered_records() -> Result<()> {
+    let file = fixture(false)?;
+    let mut reader = RecordReader::open(&file.0)?;
+    for indexed in [true, false] {
+        if !indexed {
+            reader.indexes = None;
+        }
+        let b = Budget::default();
+        let counts = crate::ReadCounts::default();
+        let access = reader.access(&b, Some(&counts));
+        assert!(access.get_by_primary_key("I", &json!("no"))?.is_none());
+        assert_eq!(counts.totals(), (0, 0, 0));
+        assert!(access.get_by_primary_key("I", &json!(9))?.is_none());
+        assert_eq!(counts.totals(), if indexed { (1, 0, 0) } else { (4, 4, 0) });
+        let hops = crate::ReadCounts::default();
+        let edges = reader
+            .access(&b, Some(&hops))
+            .checked_neighbors(1, Out, 0)?
+            .map(|entry| Ok(entry?.0["_id"].as_u64().unwrap()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(edges, [6, 7, 9]);
+        assert_eq!(hops.totals(), if indexed { (3, 4, 3) } else { (5, 6, 5) });
+        let both = crate::ReadCounts::default();
+        let merged = reader
+            .access(&b, Some(&both))
+            .checked_neighbors(1, Both, 0)?
+            .map(|entry| Ok(entry?.0["_id"].as_u64().unwrap()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(merged, [5, 6, 7, 9]);
+        assert_eq!(both.totals(), if indexed { (5, 5, 4) } else { (5, 6, 5) });
+        assert_eq!(counts.totals(), if indexed { (1, 0, 0) } else { (4, 4, 0) });
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_intersection_checks_direction_loops_limits_and_continuation() -> Result<()> {
+    let file = fixture(false)?;
+    let mut r = RecordReader::open(&file.0)?;
+    let b = Budget::default();
+    let ids = |start, end, after| {
+        r.edges_between(start, end, after, &b)?
+            .map(|row| Ok(row?["_id"].as_u64().unwrap()))
+            .collect::<Result<Vec<_>>>()
+    };
+    assert_eq!(ids(1, 2, 0)?, [7, 9]);
+    assert_eq!(ids(1, 2, 7)?, [9]);
+    assert_eq!(ids(2, 1, 0)?, [5]);
+    assert_eq!(ids(2, 2, 0)?, [8]);
+    assert_eq!(ids(1, 1, 0)?, [6]);
+    assert!(ids(1, 1, 6)?.is_empty());
+    assert!(ids(1, 2, u64::MAX)?.is_empty());
+    assert!(ids(1, 4, 0)?.is_empty());
+    let small = Budget::new(1, usize::MAX);
+    let mut cursor = r.edges_between(1, 2, 0, &small)?;
+    assert_eq!(cursor.next().unwrap().unwrap_err().stage, "budget");
+    assert!(cursor.next().is_none());
+    drop(cursor);
+    let mut cursor = r.edges_between(1, 2, 0, &b)?;
+    cursor.next().unwrap()?;
+    b.cancel();
+    assert_eq!(cursor.next().unwrap().unwrap_err().stage, "cancelled");
+    assert!(cursor.next().is_none());
+    drop(cursor);
+    r.indexes = None;
+    assert!(r.edges_between(1, 2, 0, &Budget::default()).is_err());
+    Ok(())
+}
