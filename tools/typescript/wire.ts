@@ -8,12 +8,14 @@ interface Page extends Result { more: boolean; handle?: number }
 
 export class PavoError extends Error {
   readonly stage: string;
+  readonly detail: string;
   readonly commitUnknown: boolean;
 
   constructor(stage: string, message: string, commitUnknown = false) {
     super(`${stage}: ${message}`);
     this.name = "PavoError";
     this.stage = stage;
+    this.detail = message;
     this.commitUnknown = commitUnknown;
   }
 }
@@ -176,7 +178,8 @@ export class Wire {
     } catch (error) {
       if (error instanceof PavoError) throw error;
       await this.abort();
-      const uncertain = op === "commit" || op === "set";
+      // Session owns the read/write mode of an ordinary commit.
+      const uncertain = op === "set";
       const hint = uncertain ? " Check persisted data before retrying." : "";
       throw new PavoError(expired ? "timeout" : "transport", op + " failed." + hint, uncertain);
     } finally {

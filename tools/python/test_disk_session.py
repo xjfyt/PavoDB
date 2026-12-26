@@ -1,4 +1,4 @@
-"""Exercise disk write errors over real pipes with a scripted local peer."""
+"""Exercise ordinary commit errors and disk write errors over real pipes."""
 import json
 import os
 from pathlib import Path
@@ -24,16 +24,70 @@ for line in sys.stdin:
         sys.exit(1)
 """
 STORAGE = {"type": "error", "code": "storage", "message": "write failed"}
+RUNNER = os.environ.get("PAVO_RUNNER", Path(__file__).resolve().parents[2] / "target/debug" /
+                        ("pavo-runner.exe" if os.name == "nt" else "pavo-runner"))
+COMMIT_PEER = """
+import json, sys, time
+for op in ("open", "begin", "commit"):
+    request = json.loads(input())
+    if request["op"] != op or (op == "begin" and request["readOnly"] is not json.loads(sys.argv[1])):
+        sys.exit(1)
+    if op == "commit":
+        print("commit", file=sys.stderr, flush=True)
+        if sys.argv[2] == "timeout":
+            time.sleep(8)
+        break
+    print(json.dumps(dict(id=request["id"], ok=True, columns=[], rows=[], more=False,
+                          inTransaction=op == "begin")))
+"""
 
 
 class RunnerCommitErrors(unittest.TestCase):
+    def test_lost_commit_reply_is_uncertain_only_for_a_writer(self):
+        spawn = subprocess.Popen
+        for read_only in (True, False):
+            for stage in ("transport", "timeout"):
+                def start(args, **kwargs):
+                    kwargs["stderr"] = subprocess.PIPE
+                    proc = spawn([sys.executable, "-I", "-S", "-u", "-c", COMMIT_PEER,
+                                  json.dumps(read_only), stage], **kwargs)
+                    self.addCleanup(proc.stderr.close)
+                    return proc
+
+                with self.subTest(read_only=read_only, stage=stage), patch("pavodb.subprocess.Popen", start):
+                    with Session(runner=sys.executable, timeout=5) as db:
+                        proc = db._proc
+                        with self.assertRaises(PavoError) as failure:
+                            with db.transaction(read_only=read_only):
+                                if stage == "timeout":
+                                    db._timeout = 0.15
+                        self.assertEqual(failure.exception.stage, stage)
+                        self.assertIs(failure.exception.commit_unknown, not read_only)
+                        self.assertIs("Reopen" in str(failure.exception), not read_only)
+                        self.assertIsNotNone(proc.returncode)
+                        self.assertEqual(proc.stderr.read().strip(), b"commit")
+                        with self.assertRaisesRegex(RuntimeError, "closed"):
+                            db.query("RETURN 1")
+
+    def test_import_receipt_is_rejected_before_storage_commit(self):
+        with Session(runner=RUNNER) as db:
+            completed = False
+            with self.assertRaises(PavoError) as failure:
+                with db.transaction(read_only=False):
+                    db.query("CREATE NODE TABLE PavoImportV1(ticket STRING PRIMARY KEY,digest STRING)")
+                    db.query("CREATE (:PavoImportV1 {ticket:'format',digest:'pavodb/import/v1'})")
+                    completed = True
+            self.assertTrue(completed)
+            self.assertEqual(failure.exception.stage, "import")
+            self.assertFalse(failure.exception.commit_unknown)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                db.query("RETURN 1")
+
     def test_storage_failure_at_write_commit_is_conservatively_unknown(self):
         for read_only, stage, unknown in [(False, "storage", True), (True, "storage", False),
                                           (False, "constraint", False)]:
             with self.subTest(read_only=read_only, stage=stage):
-                suffix = ".exe" if os.name == "nt" else ""
-                default = Path(__file__).resolve().parents[2] / "target/debug" / ("pavo-runner" + suffix)
-                with Session(runner=os.environ.get("PAVO_RUNNER", default)) as db:
+                with Session(runner=RUNNER) as db:
                     rpc = db._rpc
 
                     def lose_ack(op, **fields):

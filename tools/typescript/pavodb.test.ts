@@ -69,6 +69,18 @@ test("maxGraphBytes requires a file and a positive bounded integer before spawni
   await assert.rejects(Session.open({ runner: missing, maxGraphBytes: 1024 }), /requires a database file/);
 });
 
+test("a protected import receipt is rejected before the write can commit", async t => {
+  const db = await memory(t);
+  let completed = false;
+  await assert.rejects(db.write(async tx => {
+    await tx.query("CREATE NODE TABLE PavoImportV1(ticket STRING PRIMARY KEY,digest STRING)");
+    await tx.query("CREATE (:PavoImportV1 {ticket:'format',digest:'pavodb/import/v1'})");
+    completed = true;
+  }), { stage: "import", commitUnknown: false });
+  assert.equal(completed, true);
+  await assert.rejects(db.query("RETURN 1"), /closed/);
+});
+
 test("maxGraphBytes is enforced at open and commit without persisting the limit", async t => {
   const path = join(await temp(t), "limits.pavo");
   const db = await Session.open({ runner, path, create: true, maxGraphBytes: 1024 });
@@ -80,7 +92,7 @@ test("maxGraphBytes is enforced at open and commit without persisting the limit"
     await assert.rejects(db.write(async tx => {
       await tx.query(insert, { id: 2, name: "rolled back" });
       await tx.query(insert, { id: 3, name: "x".repeat(2048) });
-    }), { stage: "storage" });
+    }), { stage: "storage", commitUnknown: true });
   } finally {
     await db.close();
   }

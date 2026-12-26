@@ -178,8 +178,11 @@ export class Session implements Transaction {
         // healthy runner. Release its file cleanly so read-only reopen works.
         // A transport failure already retired the child inside rpc().
         await this.#wire.close().catch(() => this.#wire.abort());
-        if (error instanceof PavoError && !readOnly && !error.commitUnknown) {
-          throw new PavoError(error.stage, error.message + " Check persisted data before retrying.", true);
+        // An explicit guard rejection, e.g. a protected import receipt, happens
+        // before storage commit. Only a write with no reliable outcome needs a check.
+        if (error instanceof PavoError && !readOnly && !error.commitUnknown &&
+            ["storage", "transport", "timeout"].includes(error.stage)) {
+          throw new PavoError(error.stage, error.detail + " Check persisted data before retrying.", true);
         }
         throw error;
       }

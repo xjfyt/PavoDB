@@ -3,7 +3,7 @@ import cp, { type ChildProcess, type SpawnOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DiskSession } from "./pavodb.ts";
+import { DiskSession, Session } from "./pavodb.ts";
 
 // Use real pipes and a scripted peer, without a test mode in the CLI or SDK.
 const peerSource = `
@@ -17,23 +17,37 @@ lines.on("line", line => {
   } else process.exit(1);
 });
 `;
+const commitSource = `
+const {readOnly, stage} = JSON.parse(process.argv[1]);
+const lines = require("node:readline").createInterface({input: process.stdin});
+const expected = ["open", "begin", "commit"];
+lines.on("line", line => {
+  const req = JSON.parse(line);
+  if (req.op !== expected.shift() || (req.op === "begin" && req.readOnly !== readOnly)) process.exit(1);
+  if (req.op === "commit") {
+    if (stage === "transport") process.exit(0);
+    return;
+  }
+  console.log(JSON.stringify({id: req.id, ok: true, columns: [], rows: [], more: false,
+    inTransaction: req.op === "begin"}));
+});
+`;
 const storage = { type: "error", code: "storage", message: "write failed" };
 const updates = [{ key: 1, value: 20 }];
 
-async function peer(t: TestContext, reply: object | null) {
+async function openPeer<T extends Session | DiskSession>(
+  t: TestContext, source: string, arg: object | null, open: () => Promise<T>,
+) {
   const spawn = cp.spawn;
   let proc!: ChildProcess;
   const mock = t.mock.method(cp, "spawn", (_cli: string, args: string[], opts: SpawnOptions) => {
-    assert.equal(args[0], "--disk-session");
-    proc = spawn(process.execPath, ["-e", peerSource, JSON.stringify(reply)], opts);
+    assert.equal(args[0], source === peerSource ? "--disk-session" : undefined);
+    proc = spawn(process.execPath, ["-e", source, JSON.stringify(arg)], opts);
     return proc;
   });
   syncBuiltinESMExports();
   try {
-    // The path is used only for the SDK's ordinary file preflight.
-    const db = await DiskSession.open({
-      cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000,
-    });
+    const db = await open();
     t.after(() => db.close());
     return { db, proc };
   } finally {
@@ -41,6 +55,28 @@ async function peer(t: TestContext, reply: object | null) {
     syncBuiltinESMExports();
   }
 }
+
+function peer(t: TestContext, reply: object | null) {
+  // The path is used only for the SDK's ordinary file preflight.
+  return openPeer(t, peerSource, reply, () => DiskSession.open({
+    cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000,
+  }));
+}
+
+test("lost commit replies are uncertain only for a writer", async t => {
+  for (const readOnly of [true, false]) {
+    for (const stage of ["transport", "timeout"]) {
+      const { db, proc } = await openPeer(t, commitSource, { readOnly, stage },
+        () => Session.open({ runner: process.execPath, timeoutMs: 1500 }));
+      await assert.rejects(readOnly ? db.read(() => 1) : db.write(() => 1), {
+        stage, commitUnknown: !readOnly,
+        message: readOnly ? /^(timeout|transport): commit failed\.$/ : /Check persisted data/,
+      });
+      if (stage === "transport") assert.equal(proc.exitCode, 0);
+      await assert.rejects(db.query("RETURN 1"), /closed/);
+    }
+  }
+});
 
 test("unknown or legacy storage write errors close the peer cleanly", async t => {
   for (const reply of [{ ...storage, commitUnknown: true }, storage]) {

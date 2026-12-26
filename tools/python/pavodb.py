@@ -225,7 +225,8 @@ class _Child:
             if not expired:
                 proc.kill()
             self._dispose()
-            uncertain = op in ("commit", "set")
+            # Only Session.transaction knows whether a commit could write.
+            uncertain = op == "set"
             if expired:
                 raise PavoError("timeout", f"{op} timed out.", commit_unknown=uncertain) from error
             raise PavoError("transport", f"{op} failed.", commit_unknown=uncertain) from error
@@ -361,9 +362,10 @@ class Session(_Child):
                 self._rpc("commit")
             except PavoError as error:
                 self._dispose()
-                # The ordinary runner has no per-commit outcome field. A
-                # storage error alone cannot prove a write was rolled back.
-                if not read_only and error.stage == "storage" and not error.commit_unknown:
+                # A storage error or missing acknowledgment cannot prove a
+                # write was rolled back. Read-only commits never persist data.
+                uncertain = error.stage in ("storage", "transport", "timeout")
+                if not read_only and uncertain and not error.commit_unknown:
                     raise PavoError(error.stage, error.message, commit_unknown=True) from error
                 raise
             except BaseException:
