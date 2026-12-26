@@ -37,7 +37,7 @@ pub(super) fn accepts(
         .as_ref()
         .is_none_or(|name| entity["_label"].as_str() == Some(name))
         && props.iter().all(|(key, expr)| {
-            static_value(expr, params).is_some_and(|v| !v.is_null() && entity.get(key) == Some(v))
+            static_value(expr, params).is_some_and(|v| property_matches(entity, key, v))
         })
 }
 

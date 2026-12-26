@@ -134,7 +134,7 @@ impl Context<'_> {
                 Clause::Create(patterns) => {
                     for row in &mut rows {
                         for pattern in patterns {
-                            self.create(access.writer()?, row, pattern)?;
+                            self.create(access.writer()?, row, pattern, false)?;
                         }
                     }
                     rows
@@ -200,13 +200,26 @@ fn identity(entity: &Value) -> Result<u64> {
         .ok_or_else(|| Error::new("execute", "expected graph entity"))
 }
 
+// The binder permits INT64 inputs for DOUBLE fields. Compare exactly as
+// WHERE does, without rounding the input or widening typed integer keys.
+fn property_matches(entity: &Value, key: &str, expected: &Value) -> bool {
+    if expected.is_null() {
+        return false;
+    }
+    let actual = &entity[key];
+    if actual.is_f64() && expected.is_i64() {
+        return expr::compare(actual, expected).is_eq();
+    }
+    actual == expected
+}
+
 fn compatible(entity: &Value, label: &Option<String>, props: &Props) -> bool {
     label
         .as_ref()
         .is_none_or(|name| entity["_label"].as_str() == Some(name))
         && props
             .iter()
-            .all(|(key, value)| !value.is_null() && entity.get(key) == Some(value))
+            .all(|(key, value)| property_matches(entity, key, value))
 }
 
 // Approximate owned JSON and map allocation cost, without serializing a row per expansion.

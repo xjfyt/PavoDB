@@ -72,6 +72,8 @@ CALL show_constraints('Item') RETURN *;
 
 支持 `SET n.name = $name`、`REMOVE n.name` 和 `MERGE ... ON CREATE SET ... ON MATCH SET ...`。字段须已声明，主键不可更新。删除可空属性使字段回到 NULL。与建图一样，显式事务出错后回滚。
 
+`MERGE` 模式中的 `DOUBLE` 属性可精确匹配整数。创建时，模式里显式提供的 NULL 或无法精确写入 `DOUBLE` 的整数会触发 `constraint`。建议将可空值放在 `SET` 中，仅把能稳定匹配的字段放进模式。使用 `UNWIND` 批量连边时，读取标量或列表的映射字段会使整句失败。详见[执行规则](../../prototypes/execution/README.md)。
+
 批量写入可把 `rows` 传成 `[{"id":7,"props":{"name":"Pavo"}}]`，每一行把主键和待写字段分开。以下语句假定 `V` 已声明主键 `id` 和可空列 `name STRING`。
 
 ```cypher

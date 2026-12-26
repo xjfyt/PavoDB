@@ -1,7 +1,6 @@
-use pavodb::{Budget, Database, Params, Result, json};
+use pavodb::{Budget, Database, Params, Result, Session, json};
 
-#[test]
-fn link_preserves_order_misses_loops_and_reverse_endpoints() -> Result<()> {
+fn fixture() -> Result<Session> {
     let mut s = Database::memory().session();
     for q in [
         "CREATE NODE TABLE V(id INT64 PRIMARY KEY)",
@@ -10,6 +9,12 @@ fn link_preserves_order_misses_loops_and_reverse_endpoints() -> Result<()> {
     ] {
         s.execute(q, Params::new())?;
     }
+    Ok(s)
+}
+
+#[test]
+fn link_preserves_order_misses_loops_and_reverse_endpoints() -> Result<()> {
+    let mut s = fixture()?;
     let args = Params::from_iter([(
         "batch".into(),
         json!([
@@ -111,5 +116,59 @@ fn link_borrows_unwind_rows_and_preserves_missing_key_filters() -> Result<()> {
             ["b", "a", 45]
         ])
     );
+    Ok(())
+}
+
+#[test]
+fn property_errors_roll_back_the_whole_batch_with_or_without_return() -> Result<()> {
+    let mut s = fixture()?;
+    let count = "MATCH ()-[:E]->() RETURN count(*)";
+    for pattern in [
+        "MATCH (a:V {id:d.a}),(b:V {id:2}) CREATE (a)-[:E]->(b)",
+        "MATCH (a:V {id:1}),(b:V {id:d.b}) CREATE (a)-[:E]->(b)",
+        "MATCH (a:V {id:1}),(b:V {id:2}) CREATE (a)-[:E {w:d.w}]->(b)",
+    ] {
+        let query = format!("UNWIND $rows AS d {pattern}");
+        let fast = s.prepare(&query)?;
+        let general = s.prepare(&format!("{query} RETURN a.id"))?;
+        for invalid in [json!(42), json!(false), json!("x"), json!([])] {
+            let rows = json!([{"a":1, "b":2, "w":7}, invalid]);
+            let args = Params::from_iter([("rows".into(), rows)]);
+            assert_eq!(s.explain(&fast, args.clone())?.rows[1][1], "PrimaryKeyLink");
+            for plan in [&general, &fast] {
+                assert_eq!(s.run(plan, args.clone()).unwrap_err().stage, "execute");
+                assert_eq!(s.execute(count, Params::new())?.rows[0][0], 0);
+            }
+        }
+    }
+    // NULL and missing fields still evaluate to NULL. A missing endpoint
+    // skips the row, while a missing nullable edge property is written.
+    s.execute(
+        "UNWIND $rows AS d MATCH (a:V {id:d.a}),(b:V {id:2}) CREATE (a)-[:E {w:d.w}]->(b)",
+        Params::from_iter([("rows".into(), json!([null, {}, {"a":1}]))]),
+    )?;
+    let result = s.execute("MATCH ()-[r:E]->() RETURN r.w", Params::new())?;
+    assert_eq!(json!(result.rows), json!([[null]]));
+    Ok(())
+}
+
+#[cfg(feature = "temporal")]
+#[test]
+fn links_use_temporal_components_for_keys_and_edge_properties() -> Result<()> {
+    let mut s = fixture()?;
+    let p = s.prepare(
+        "UNWIND [date('2024-01-02')] AS d MATCH (a:V {id:d.month}),(b:V {id:d.day})
+         CREATE (a)-[:E {w:d.year}]->(b)",
+    )?;
+    assert_eq!(s.explain(&p, Params::new())?.rows[1][1], "PrimaryKeyLink");
+    s.run(&p, Params::new())?;
+    let invalid = "UNWIND [date('2024-01-02')] AS d MATCH (a:V {id:1}),(b:V {id:2})
+         CREATE (a)-[:E {w:d.hour}]->(b)";
+    assert_eq!(
+        s.execute(invalid, Params::new()).unwrap_err().stage,
+        "execute"
+    );
+    let result = s.execute("MATCH (a)-[r:E]->(b) RETURN a.id,b.id,r.w", Params::new())?;
+    assert_eq!(json!(result.rows), json!([[1, 2, 2024]]));
     Ok(())
 }

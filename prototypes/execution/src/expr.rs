@@ -59,7 +59,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
             .then_with(|| a.to_string().cmp(&b.to_string())),
     }
 }
-fn int_float(i: i64, f: f64) -> Ordering {
+pub(super) fn int_float(i: i64, f: f64) -> Ordering {
     if f >= 9223372036854775808.0 {
         return Ordering::Less;
     }
@@ -346,6 +346,24 @@ fn quantified(q: &QuantifierExpr, outer: Scope, params: &Params, budget: &Budget
     })
 }
 
+// The primary-key link operator borrows its UNWIND item directly. It must
+// still apply the same dynamic type checks and component reads as a row.
+pub(super) fn property<'a>(
+    value: &'a Value,
+    key: &str,
+    _budget: &Budget,
+) -> Result<Cow<'a, Value>> {
+    #[cfg(feature = "temporal")]
+    if temporal::tag(value).is_some() {
+        _budget.tick(1)?;
+        return temporal::component(value, key).map(Cow::Owned);
+    }
+    if !value.is_null() && !value.is_object() {
+        return Err(invalid());
+    }
+    Ok(Cow::Borrowed(&value[key]))
+}
+
 fn scoped<'a>(
     expr: &'a Expr,
     row: Scope<'a>,
@@ -362,16 +380,7 @@ fn scoped<'a>(
         }
         Expr::Var(k) => return Ok(Cow::Borrowed(row.get(k).ok_or_else(invalid)?)),
         Expr::Property(var, key) => {
-            let value = row.get(var).ok_or_else(invalid)?;
-            #[cfg(feature = "temporal")]
-            if temporal::tag(value).is_some() {
-                budget.tick(1)?;
-                return temporal::component(value, key).map(Cow::Owned);
-            }
-            if !value.is_null() && !value.is_object() {
-                return Err(invalid());
-            }
-            return Ok(Cow::Borrowed(&value[key]));
+            return property(row.get(var).ok_or_else(invalid)?, key, budget);
         }
         Expr::List(x) => {
             budget.tick(x.len())?;

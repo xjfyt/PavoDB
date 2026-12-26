@@ -2,6 +2,7 @@
 //! relationship CREATE. Each endpoint can match at most once. Save only
 //! IDs and input row offsets between the match and the mutation.
 use super::*;
+use std::borrow::Cow;
 
 struct Endpoint<'a> {
     name: &'a str,
@@ -110,14 +111,20 @@ pub fn operator(clauses: &[Clause], graph: &Graph) -> bool {
 
 // Eligibility proves every variable in the keys and edge properties refers
 // to the single UNWIND item. Do not build a map or copy unrelated fields.
-fn value<'a>(expr: &'a Expr, item: &'a Value, params: &'a Params) -> Result<&'a Value> {
+fn value<'a>(
+    expr: &'a Expr,
+    item: &'a Value,
+    params: &'a Params,
+    budget: &Budget,
+) -> Result<Cow<'a, Value>> {
     match expr {
-        Expr::Var(_) => Ok(item),
-        Expr::Property(_, key) => Ok(&item[key]),
+        Expr::Var(_) => Ok(Cow::Borrowed(item)),
+        Expr::Property(_, key) => expr::property(item, key, budget),
         Expr::Param(k) => params
             .get(k)
+            .map(Cow::Borrowed)
             .ok_or_else(|| Error::new("bind", format!("missing parameter {k}"))),
-        Expr::Literal(v) => Ok(v),
+        Expr::Literal(v) => Ok(Cow::Borrowed(v)),
         _ => Err(Error::new(
             "execute",
             "unexpected expression in primary key link",
@@ -147,8 +154,8 @@ impl Context<'_> {
         for (i, row) in input.iter().enumerate() {
             self.budget.tick(1)?;
             let lookup = |e: &Endpoint| -> Result<Option<u64>> {
-                let key = value(e.key, row, self.params)?;
-                Ok(graph.lookup_id(e.table, key))
+                let key = value(e.key, row, self.params, self.budget)?;
+                Ok(graph.lookup_id(e.table, &key))
             };
             if let Some(a) = lookup(&link.left)?
                 && let Some(b) = lookup(&link.right)?
@@ -161,8 +168,8 @@ impl Context<'_> {
             self.budget.tick(1)?;
             let mut props = Props::new();
             for (key, expr) in link.props {
-                let field = value(expr, &input[i], self.params)?;
-                props.insert(key.clone(), field.clone());
+                let field = value(expr, &input[i], self.params, self.budget)?;
+                props.insert(key.clone(), field.into_owned());
             }
             let (src, dst) = if link.reverse { (b, a) } else { (a, b) };
             let id = graph.insert_edge_id(link.label, src, dst, props)?;

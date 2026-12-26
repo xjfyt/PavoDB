@@ -2,6 +2,38 @@ use std::collections::BTreeSet;
 
 use super::*;
 
+// NULL and rounded integers cannot match the same pattern on a retry.
+// Check already evaluated values, including per-row expressions.
+fn check_merge_values(graph: &Graph, label: &str, props: &Props) -> Result<()> {
+    for (name, value) in props {
+        if value.is_null() {
+            return Err(Error::new(
+                "constraint",
+                format!("MERGE cannot match NULL in {label}.{name}"),
+            ));
+        }
+        let lossy = match value {
+            Value::Number(n) if !n.is_f64() => n
+                .as_i64()
+                .is_none_or(|i| !expr::int_float(i, i as f64).is_eq()),
+            _ => false,
+        };
+        if lossy
+            && let Some(schema) = graph.tables.get(label)
+            && schema
+                .fields
+                .iter()
+                .any(|f| &f.name == name && f.ty == "DOUBLE")
+        {
+            return Err(Error::new(
+                "constraint",
+                format!("MERGE integer is not exactly representable as DOUBLE in {label}.{name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Context<'_> {
     pub(super) fn merge(
         &self,
@@ -18,7 +50,7 @@ impl Context<'_> {
             // match does not authorize reusing previously unbound nodes.
             self.matches(graph, &row, pattern, None, &mut output)?;
             let actions = if before == output.len() {
-                self.create(graph, &mut row, pattern)?;
+                self.create(graph, &mut row, pattern, true)?;
                 output.push(row);
                 &merge.on_create
             } else {
@@ -32,8 +64,14 @@ impl Context<'_> {
         Ok(output)
     }
 
-    pub(super) fn create(&self, graph: &mut Graph, row: &mut Row, pattern: &Pattern) -> Result<()> {
-        let mut current = self.create_node(graph, row, &pattern.start)?;
+    pub(super) fn create(
+        &self,
+        graph: &mut Graph,
+        row: &mut Row,
+        pattern: &Pattern,
+        merge: bool,
+    ) -> Result<()> {
+        let mut current = self.create_node(graph, row, &pattern.start, merge)?;
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         if pattern.var.is_some() {
@@ -46,7 +84,7 @@ impl Context<'_> {
             if rel.var.as_ref().is_some_and(|name| row.contains_key(name)) {
                 return Err(Error::new("bind", "edge is already bound"));
             }
-            let target = self.create_node(graph, row, node)?;
+            let target = self.create_node(graph, row, node, merge)?;
             let (from, to) = match rel.direction {
                 Direction::In => (target, current),
                 _ => (current, target),
@@ -56,6 +94,9 @@ impl Context<'_> {
                 .as_deref()
                 .ok_or_else(|| Error::new("bind", "missing edge type"))?;
             let props = expr::props_with_budget(&rel.props, row, self.params, self.budget)?;
+            if merge {
+                check_merge_values(graph, label, &props)?;
+            }
             let id = graph.insert_edge_id(label, from, to, props)?;
             let edge = &graph.edges[&id];
             self.budget.charge(value_cost(edge))?;
@@ -78,7 +119,13 @@ impl Context<'_> {
         Ok(())
     }
 
-    fn create_node(&self, graph: &mut Graph, row: &mut Row, node: &NodePattern) -> Result<u64> {
+    fn create_node(
+        &self,
+        graph: &mut Graph,
+        row: &mut Row,
+        node: &NodePattern,
+        merge: bool,
+    ) -> Result<u64> {
         self.budget.tick(1)?;
         let props = expr::props_with_budget(&node.props, row, self.params, self.budget)?;
         if let Some(value) = node.var.as_ref().and_then(|name| row.get(name)) {
@@ -95,6 +142,9 @@ impl Context<'_> {
             .label
             .as_deref()
             .ok_or_else(|| Error::new("bind", "missing node label"))?;
+        if merge {
+            check_merge_values(graph, label, &props)?;
+        }
         let id = graph.insert_node_id(label, props)?;
         let value = &graph.nodes[&id];
         self.budget.charge(value_cost(value))?;

@@ -2,7 +2,7 @@
 
 > **对应代码** — [Rust 入口](src/disk_query.rs) · [节点执行器](../../prototypes/execution/src/scan/stream.rs) · [回归](tests/disk_query.rs) · [命令行](../../docs/11-hosts/00-overview.md)
 > **维护提示** — 扩展磁盘算子时同步差分样本、可接受的语句形状和预算口径
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、打开和查询
 
@@ -81,6 +81,7 @@ fn compare(writer: &PointWriter) -> Result<()> {
 | 有界排序 | `MATCH (n:V) RETURN n.id AS k ORDER BY n.title DESC,k LIMIT 5` |
 
 - 过滤支持属性与标量字面量、参数或属性之间的比较，空值判断、逻辑组合，以及显式标签下的布尔属性和字符串前缀、后缀、包含判断。主键模式属性和可安全提前求值的主键等式会使用记录读取器定位。浮点比较保留数值语义，不能用精确整数主键替代。缺失有效索引的旧快照按记录扫描。所有候选仍校验标签、模式属性和过滤条件。
+- 节点、关系与中间节点的 `DOUBLE` 模式属性可用整数精确匹配。例如 `{cost:1}` 命中 `1.0`，`{cost:9007199254740993}` 不会命中 `9007199254740992.0`。可用其他字段的索引筛选候选，再复核数值。见[常驻与磁盘对照](tests/numeric_patterns.rs)。
 - 直接投影支持节点、属性、别名和绑定展开的通配符。无排序时按内部身份递增扫描，取得足够的匹配行后立即停止。有排序时必须提供 `LIMIT`，排序键仅支持直接属性或投影属性的别名。等值行保留输入顺序。筛选期间候选行数按 `SKIP + LIMIT` 的两倍限制，仍需检查全部候选。
 - 计数仅支持单个 `count(*)`、`count(n)` 或 `count(n.field)`，不带排序或分页。无匹配记录也返回一行零。
 - 写语句返回 `transaction`。已成功绑定但超出范围的查询返回 `unsupported`，包括三跳及以上遍历、`OPTIONAL MATCH`、`WITH`、`DISTINCT`、其他聚合、任意算术投影和 `UNION`。不会自动切换成完整图加载。普通 `Database` 会话的执行方式不变。
@@ -140,5 +141,5 @@ fn consume(reader: &DiskQuery, budget: &Budget) -> Result<usize> {
 用共享预算的 `cancel()` 请求取消，或让回调直接返回错误。每批交付前后均检查取消。回调失败后不会请求下一批。取消、超限和读取失败均可发生在已输出部分行之后，须检查最终返回值并丢弃不完整结果。预算、快照和语句在批次之间不重置。
 
 ```bash
-cargo test --locked -p pavodb --test disk_query --test disk_plans --test disk_batches --test filtered_scans --test snapshot_query
+cargo test --locked -p pavodb --test disk_query --test disk_plans --test disk_batches --test filtered_scans --test snapshot_query --test numeric_patterns
 ```
