@@ -141,3 +141,84 @@ fn index_budget_and_scope_are_enforced() -> Result<()> {
     s.rollback()?;
     Ok(())
 }
+
+#[test]
+fn measured_build_preserves_index_bytes_rankings_and_failures() -> Result<()> {
+    let db = Database::memory();
+    seed(&db)?;
+    let session = db.session();
+    let ordinary =
+        session.build_search_index("Doc", &["name"], Some("embedding"), &Budget::default())?;
+    let (measured, _timing) = session.build_search_index_with_timing(
+        "Doc",
+        &["name"],
+        Some("embedding"),
+        &Budget::default(),
+    )?;
+    let file_a = file("untimed");
+    let file_b = file("timed");
+    ordinary.save(&file_a)?;
+    measured.save(&file_b)?;
+    let a = std::fs::read(&file_a).unwrap();
+    let b = std::fs::read(&file_b).unwrap();
+    std::fs::remove_file(file_a).unwrap();
+    std::fs::remove_file(file_b).unwrap();
+    assert_eq!(a, b);
+
+    for ef in [10, 64, 180, 256] {
+        for options in [
+            json!({"query":"forest","topK":10}),
+            json!({"vector":[1.,0.,0.],"topK":10,"ef":ef}),
+            json!({"query":"forest","vector":[1.,0.,0.],"topK":10,"ef":ef}),
+        ] {
+            let before =
+                session.search_index(&ordinary, opt(options.clone()), &Budget::default())?;
+            let after = session.search_index(&measured, opt(options), &Budget::default())?;
+            assert_eq!(before, after);
+            assert_eq!(after.rows.len(), 10);
+        }
+    }
+    for cancelled in [false, true] {
+        let budget = Budget::new(0, 0);
+        if cancelled {
+            budget.cancel();
+        }
+        let error = session
+            .build_search_index_with_timing("Doc", &["name"], Some("embedding"), &budget)
+            .err()
+            .unwrap();
+        assert_eq!(error.stage, if cancelled { "cancelled" } else { "budget" });
+    }
+    Ok(())
+}
+
+#[test]
+fn top_k_ties_and_fusion_match_exhaustive_search() -> Result<()> {
+    let db = Database::memory();
+    seed(&db)?;
+    let mut session = db.session();
+    let index =
+        session.build_search_index("Doc", &["name"], Some("embedding"), &Budget::default())?;
+    // The 135 forest documents tie on BM25. Hybrid ranks must retain the
+    // full text channel until fusion, even for k=1.
+    for k in [1, 7, 134, 135, 136, 180, 181] {
+        for options in [
+            json!({"query":"forest","topK":k}),
+            json!({"vector":[1.,0.,0.],"topK":k}),
+            json!({"query":"forest","vector":[1.,0.,0.],"topK":k}),
+        ] {
+            let mut request = opt(options);
+            let scan = session.call("rag.search", request.clone())?;
+            if request.contains_key("vector") {
+                request.insert("ef".into(), json!(181));
+            }
+            let ranked = session.search_index(&index, request, &Budget::default())?;
+            assert_eq!(ranked.rows.len(), scan.rows.len());
+            for (hit, exact) in ranked.rows.iter().zip(scan.rows) {
+                assert_eq!(hit[0], exact[0]);
+                assert_eq!(hit[1..], exact[2..5]);
+            }
+        }
+    }
+    Ok(())
+}

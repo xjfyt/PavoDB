@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 mod hnsw;
 const MAX: u64 = 64 * 1024 * 1024;
@@ -48,6 +49,17 @@ pub struct Index {
     vectors: Vec<Vector>,
     count: usize,
     avg: f64,
+}
+
+/// Disjoint wall times within one successful index construction. No clocks
+/// are sampled during an ordinary build or while visiting individual rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexBuildTiming {
+    pub extract: Duration,
+    pub embeddings: Duration,
+    pub lexical: Duration,
+    pub hnsw: Duration,
+    pub finalize: Duration,
 }
 
 impl Config {
@@ -125,6 +137,16 @@ fn checksum(bytes: &[u8]) -> u64 {
     })
 }
 
+// A score and document position form a total key. Keep the same tied rows
+// as a full sort while only sorting the prefix returned to the caller.
+fn top_k<T>(rows: &mut Vec<T>, k: usize, order: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if rows.len() > k {
+        rows.select_nth_unstable_by(k, &order);
+        rows.truncate(k);
+    }
+    rows.sort_unstable_by(order);
+}
+
 impl Index {
     pub fn build(
         graph: &Graph,
@@ -133,13 +155,49 @@ impl Index {
         embedding: Option<&str>,
         budget: &Budget,
     ) -> Result<Self> {
+        Self::build_inner(graph, label, fields, embedding, budget, None).map(|(index, _)| index)
+    }
+
+    pub fn build_with_timing(
+        graph: &Graph,
+        label: &str,
+        fields: &[&str],
+        embedding: Option<&str>,
+        budget: &Budget,
+    ) -> Result<(Self, IndexBuildTiming)> {
+        Self::build_inner(
+            graph,
+            label,
+            fields,
+            embedding,
+            budget,
+            Some(Instant::now()),
+        )
+    }
+
+    fn build_inner(
+        graph: &Graph,
+        label: &str,
+        fields: &[&str],
+        embedding: Option<&str>,
+        budget: &Budget,
+        mut clock: Option<Instant>,
+    ) -> Result<(Self, IndexBuildTiming)> {
+        let mut lap = || {
+            clock.as_mut().map_or(Duration::ZERO, |last| {
+                let now = Instant::now();
+                now.duration_since(std::mem::replace(last, now))
+            })
+        };
         let cfg = Config {
             label: label.into(),
             fields: fields.iter().map(|s| s.to_string()).collect(),
             embedding: embedding.map(str::to_owned),
         };
         let docs = cfg.documents(graph, budget)?;
+        let extract = lap();
         let vectors = vectors(&docs, budget)?;
+        let embeddings = lap();
         let mut lengths = Vec::new();
         let mut postings: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
         for (i, doc) in docs.iter().enumerate() {
@@ -156,8 +214,10 @@ impl Index {
             }
             lengths.push(len);
         }
+        let lexical = lap();
         let layers = hnsw::Layers::build(&vectors, budget)?;
-        Self::finish(
+        let hnsw = lap();
+        let index = Self::finish(
             Data {
                 cfg,
                 docs,
@@ -166,7 +226,17 @@ impl Index {
                 layers,
             },
             vectors,
-        )
+        )?;
+        Ok((
+            index,
+            IndexBuildTiming {
+                extract,
+                embeddings,
+                lexical,
+                hnsw,
+                finalize: lap(),
+            },
+        ))
     }
     fn finish(data: Data, vectors: Vec<Vector>) -> Result<Self> {
         let count = data.lengths.iter().filter(|&&l| l > 0).count();
@@ -240,7 +310,7 @@ impl Index {
         Self::finish(data, vectors)
     }
 
-    fn lexical(&self, query: &str, budget: &Budget) -> Result<Vec<(usize, f64)>> {
+    fn lexical(&self, query: &str, k: usize, budget: &Budget) -> Result<Vec<(usize, f64)>> {
         let mut scores = BTreeMap::new();
         for term in rag::lexical::query_terms(query, budget)?.into_keys() {
             if let Some(list) = self.data.postings.get(&term) {
@@ -254,7 +324,7 @@ impl Index {
             }
         }
         let mut hits: Vec<_> = scores.into_iter().collect();
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        top_k(&mut hits, k, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         Ok(hits)
     }
     pub fn search(&self, options: &Params, budget: &Budget) -> Result<Output> {
@@ -275,7 +345,10 @@ impl Index {
         if ef < k || (options.contains_key("ef") && vector.is_none()) {
             return Err(invalid("ef requires vector and must be >= topK"));
         }
+        // Only hybrid queries need to merge identities across channels.
+        let hybrid = vector.is_some() && lexical.is_some();
         let mut scores = BTreeMap::new();
+        let mut rows = Vec::new();
         if let Some(q) = lexical {
             if self.data.cfg.fields.is_empty() {
                 return Err(invalid("no text index"));
@@ -283,12 +356,17 @@ impl Index {
             for (rank, (i, score)) in self
                 .lexical(
                     q.as_str().ok_or_else(|| invalid("query must be text"))?,
+                    if hybrid { usize::MAX } else { k },
                     budget,
                 )?
                 .into_iter()
                 .enumerate()
             {
-                scores.insert(i, (1. / (61 + rank) as f64, Some(score), None));
+                if hybrid {
+                    scores.insert(i, (1. / (61 + rank) as f64, Some(score), None));
+                } else {
+                    rows.push((i, score, Some(score), None));
+                }
             }
         }
         if let Some(v) = vector {
@@ -296,41 +374,36 @@ impl Index {
                 return Err(invalid("no vector index"));
             }
             let q = rag::vectors::unit(v, self.vectors.first().map(|v| v.values.len()), budget)?;
-            for (rank, (i, score)) in self
-                .data
-                .layers
-                .search(&self.vectors, &q, ef, budget)?
-                .into_iter()
-                .enumerate()
-            {
-                let hit = scores.entry(i).or_insert((0., None, None));
-                hit.0 += 1. / (61 + rank) as f64;
-                hit.2 = Some(score);
+            let mut nearest = self.data.layers.search(&self.vectors, &q, ef, budget)?;
+            if !hybrid {
+                // HNSW treats signed zero as equal during traversal. Apply the
+                // public total order before retaining just the output rows.
+                nearest.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                nearest.truncate(k);
+            }
+            for (rank, (i, score)) in nearest.into_iter().enumerate() {
+                if hybrid {
+                    let hit = scores.entry(i).or_insert((0., None, None));
+                    hit.0 += 1. / (61 + rank) as f64;
+                    hit.2 = Some(score);
+                } else {
+                    rows.push((i, score, None, Some(score)));
+                }
             }
         }
-        let hybrid = vector.is_some() && lexical.is_some();
-        let mut rows: Vec<_> = scores
-            .into_iter()
-            .map(|(i, (rrf, bm, cos))| {
-                (
-                    i,
-                    if hybrid {
-                        rrf
-                    } else {
-                        bm.or(cos).unwrap_or_default()
-                    },
-                    bm,
-                    cos,
-                )
-            })
-            .collect();
-        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        budget.charge(256 * k.min(rows.len()))?;
+        if hybrid {
+            rows.extend(
+                scores
+                    .into_iter()
+                    .map(|(i, (rrf, bm, cos))| (i, rrf, bm, cos)),
+            );
+            top_k(&mut rows, k, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+        budget.charge(256 * rows.len())?;
         budget.check()?;
         Ok(output(
             &["nodeId", "score", "bm25", "cosine"],
             rows.into_iter()
-                .take(k)
                 .map(|(i, s, b, c)| vec![json!(self.data.docs[i].id), json!(s), json!(b), json!(c)])
                 .collect(),
         ))

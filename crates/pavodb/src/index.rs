@@ -1,5 +1,6 @@
 use super::*;
 use pavodb_analytics::index::Index;
+pub use pavodb_analytics::index::IndexBuildTiming;
 use std::sync::Weak;
 
 /// Optional BM25 and HNSW accelerator for one immutable snapshot and one node table.
@@ -43,6 +44,26 @@ impl Session {
             snapshot: Arc::downgrade(&graph),
             index: Index::build(&graph, label, fields, embedding, budget)?,
         })
+    }
+    /// Build once and separately measure input extraction, vector decoding,
+    /// lexical postings, HNSW construction and final metadata preparation.
+    /// Snapshot acquisition is outside the clock. See [Self::build_search_index].
+    pub fn build_search_index_with_timing(
+        &self,
+        label: &str,
+        fields: &[&str],
+        embedding: Option<&str>,
+        budget: &Budget,
+    ) -> Result<(SearchIndex, IndexBuildTiming)> {
+        let graph = self.index_snapshot()?;
+        let (index, timing) = Index::build_with_timing(&graph, label, fields, embedding, budget)?;
+        Ok((
+            SearchIndex {
+                snapshot: Arc::downgrade(&graph),
+                index,
+            },
+            timing,
+        ))
     }
     /// Reopen a trusted index after comparing its inputs with the pinned graph.
     pub fn open_search_index(

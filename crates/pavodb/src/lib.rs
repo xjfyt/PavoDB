@@ -13,7 +13,7 @@
 #[cfg(feature = "analytics")]
 mod index;
 #[cfg(feature = "analytics")]
-pub use index::SearchIndex;
+pub use index::{IndexBuildTiming, SearchIndex};
 mod bulk;
 mod import;
 mod json_input;
