@@ -192,6 +192,17 @@ impl RecordReader {
         {
             return Err(inconsistent());
         }
+        self.checked_value(kind, id, raw, budget)
+    }
+
+    // The caller has validated the raw length and cross-kind identity.
+    fn checked_value(
+        &self,
+        kind: RecordKind,
+        id: u64,
+        raw: &[u8],
+        budget: &Budget,
+    ) -> Result<(Value, &Schema)> {
         budget.charge(raw.len())?;
         let fields = match kind {
             RecordKind::Node => self.field_limits.nodes,

@@ -241,3 +241,72 @@ fn index_audit_and_rebuild_reject_same_length_invalid_entities_before_index_look
     edit(&f, RecordKind::Node, 1, |row| row["_id"] = json!(9))?;
     check()
 }
+
+#[test]
+fn full_walk_detects_shared_node_and_edge_ids_even_between_holes() -> Result<()> {
+    for shared in [1, 3, 4] {
+        let f = fixture()?;
+        {
+            let db = disk::open_maintenance(&f.0)?;
+            let tx = db.begin_write().map_err(storage)?;
+            {
+                let mut edges = tx.open_table(records::EDGES).map_err(storage)?;
+                // Node 2 was deleted. One genuine edge fills that hole, the
+                // other collides with a live node. Both records remain valid
+                // in isolation and the declared counts and bytes are unchanged.
+                for (old, new) in [(5, 2), (6, shared)] {
+                    let raw = edges
+                        .remove(old)
+                        .map_err(storage)?
+                        .unwrap()
+                        .value()
+                        .to_vec();
+                    let mut row: Value = serde_json::from_slice(&raw).unwrap();
+                    row["_id"] = json!(new);
+                    let changed = serde_json::to_vec(&row).unwrap();
+                    assert_eq!(changed.len(), raw.len());
+                    edges.insert(new, changed.as_slice()).map_err(storage)?;
+                }
+            }
+            tx.commit().map_err(storage)?;
+        }
+        let r = RecordReader::open(&f.0)?;
+        let want = bill(&r, uncached, 128, 4096);
+        assert_eq!(want.0, Err(inconsistent()));
+        assert_eq!(bill(&r, RecordReader::verify_indexes, 128, 4096), want);
+        drop(r);
+        assert_eq!(
+            RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &Budget::default()),
+            Err(inconsistent())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn full_walk_rejects_oversized_values_before_charging_or_decoding() -> Result<()> {
+    let f = fixture()?;
+    {
+        let db = disk::open_maintenance(&f.0)?;
+        let tx = db.begin_write().map_err(storage)?;
+        {
+            let mut edges = tx.open_table(records::EDGES).map_err(storage)?;
+            let mut raw = edges.get(8).map_err(storage)?.unwrap().value().to_vec();
+            // Only JSON whitespace changes. The original row and keys agree.
+            raw.resize(records::MAX_RECORD + 1, b' ');
+            edges.insert(8, raw.as_slice()).map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+    }
+    let expected = Err(storage("v2 record exceeds 8 MiB"));
+    let budget = || Budget::new(128, 4096);
+    assert_eq!(
+        RecordReader::open(&f.0)?.verify_indexes(&budget()),
+        expected
+    );
+    assert_eq!(
+        RecordReader::rebuild_indexes(&f.0, StoreOptions::default(), &budget()),
+        expected
+    );
+    Ok(())
+}

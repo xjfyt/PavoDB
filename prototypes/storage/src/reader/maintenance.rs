@@ -2,6 +2,7 @@
 //! that should appear in it. Each walk pins a single committed snapshot.
 use super::*;
 use redb::Durability;
+use std::ops::RangeInclusive;
 
 mod endpoints;
 #[cfg(test)]
@@ -9,21 +10,56 @@ mod endpoints;
 mod rebuild_batches;
 
 impl RecordReader {
+    fn edge_span(&self) -> Result<Option<RangeInclusive<u64>>> {
+        let first = self.edges.first().map_err(storage)?.map(|(k, _)| k.value());
+        let last = self.edges.last().map_err(storage)?.map(|(k, _)| k.value());
+        match (self.info.edges, first, last) {
+            (0, None, None) => Ok(None),
+            (n, Some(lo), Some(hi)) if n > 0 && lo > 0 && lo <= hi => Ok(Some(lo..=hi)),
+            _ => Err(inconsistent()),
+        }
+    }
+
     fn walk(
         &self,
         budget: &Budget,
+        edge_ids: Option<RangeInclusive<u64>>,
         mut visit: impl FnMut(RecordKind, u64, &Value) -> Result<()>,
     ) -> Result<()> {
         budget.check()?;
         let mut bytes = 0;
         let mut endpoints = endpoints::CheckedNodes::new(self);
-        for kind in [RecordKind::Node, RecordKind::Edge] {
+        // The node pass proves disjointness for both kinds on this snapshot.
+        // Only node IDs inside the actual edge-key range need a point lookup.
+        for (kind, expected) in [
+            (RecordKind::Node, self.info.nodes),
+            (RecordKind::Edge, self.info.edges),
+        ] {
+            let mut previous = 0;
+            let mut count = 0;
             for pair in self.tables(kind).0.iter().map_err(storage)? {
                 budget.tick(1)?;
                 let (key, raw) = pair.map_err(storage)?;
                 let id = key.value();
                 records::account(&mut bytes, raw.value().len(), self.entity_bytes)?;
-                let (row, schema) = self.checked_row(kind, id, raw.value(), budget)?;
+                if id <= previous || count == expected {
+                    return Err(inconsistent());
+                }
+                count += 1;
+                previous = id;
+                let in_span = edge_ids.as_ref().is_some_and(|span| span.contains(&id));
+                match kind {
+                    RecordKind::Node
+                        if in_span && self.edges.get(id).map_err(storage)?.is_some() =>
+                    {
+                        return Err(inconsistent());
+                    }
+                    // Check the range assumption used to skip node lookups
+                    // against every authoritative edge in this same snapshot.
+                    RecordKind::Edge if !in_span => return Err(inconsistent()),
+                    _ => {}
+                }
+                let (row, schema) = self.checked_value(kind, id, raw.value(), budget)?;
                 if kind == RecordKind::Edge {
                     endpoints.check_edge(schema, &row, budget)?;
                 }
@@ -32,6 +68,9 @@ impl RecordReader {
                 if kind == RecordKind::Node {
                     endpoints.remember(id, schema, raw.value().len());
                 }
+            }
+            if count != expected {
+                return Err(inconsistent());
             }
         }
         if bytes != self.entity_bytes {
@@ -52,9 +91,13 @@ impl RecordReader {
             .indexes
             .as_ref()
             .ok_or_else(|| storage("v2 indexes unavailable"))?;
-        let mut audit =
-            index::Audit::new(tables, &self.catalogue, budget).batched(self.info.edges, rows);
-        self.walk(budget, |kind, id, row| {
+        let span = self.edge_span()?;
+        let mut audit = index::Audit::new(tables, &self.catalogue, budget).batched(
+            self.info.edges,
+            rows,
+            span.as_ref(),
+        );
+        self.walk(budget, span, |kind, id, row| {
             audit.check(kind == RecordKind::Node, id, row)
         })?;
         audit.finish()
@@ -128,7 +171,7 @@ impl RecordReader {
             batch_rows,
         )?;
         drop(raw);
-        self.walk(budget, |kind, _, row| {
+        self.walk(budget, self.edge_span()?, |kind, _, row| {
             writer.insert(&self.catalogue, kind == RecordKind::Node, row, budget)
         })?;
         let stamp = writer.seal(self.stamp(), budget)?;
