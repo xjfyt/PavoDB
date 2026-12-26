@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import importlib.metadata
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ import time
 
 from python_cases import Blocked, check_python
 from registry import GROUPS, IDS, MANIFEST, PIN, ROOT, audit, file_hash, frozen, implementations, text_hash
-from runner_cases import Difference, Inconclusive, check_runner
+from runner_cases import Difference, Inconclusive, check_runner, unique_pairs
 from rust_cases import check_rust
 
 
@@ -149,6 +150,55 @@ def measure(executor, case):
     return result
 
 
+# Format 1 of scripts/check-platform.py. The full run includes every smoke check.
+SMOKE_CHECKS = {"cli-paths", "c-abi", "exports", "http", "python", "viewer", "jsonl", "commit-crash"}
+FULL_CHECKS = SMOKE_CHECKS | {"docs", "platform-tests", "ffi-tests", "format", "lint", "workspace",
+                              "minimal", "build"}
+
+
+def invalid_constant(_):
+    raise ValueError("invalid JSON number")
+
+
+def check_platform_identity(path, executor, report):
+    """Match the three programs used by core-v1 to a trusted local platform report."""
+    try:
+        raw = path.read_bytes()
+        report["platformReportSha256"] = hashlib.sha256(raw).hexdigest()
+        doc = json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=invalid_constant)
+    except (Difference, OSError, ValueError, RecursionError):
+        return "invalid or unreadable platform report"
+    if (not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] != 1
+            or type(doc.get("smokeOnly")) is not bool or doc.get("automated") != "PASS"):
+        return "expected a passing format-1 platform report"
+    smoke = doc["smokeOnly"]
+    checks = doc.get("checks")
+    expected = SMOKE_CHECKS if smoke else FULL_CHECKS
+    if (not isinstance(checks, list) or len(checks) != len(expected)
+            or any(not isinstance(x, dict) or x.get("status") != "PASS"
+                   or not isinstance(x.get("id"), str) for x in checks)
+            or {x["id"] for x in checks} != expected):
+        return "incomplete platform checks"
+    header = doc.get("platform")
+    if (not isinstance(header, dict) or header.get("dirty") is not False
+            or not report["head"] or not report["revision"] or report["revision"].endswith("-dirty")
+            or header.get("commit") != report["head"] or not report["cargoLockSha256"]
+            or header.get("lockSha256") != report["cargoLockSha256"]):
+        return "platform source or lock mismatch"
+    if (header.get("system") != report["platform"] or header.get("machine") != report["machine"]
+            or doc.get("profile") != ("release" if executor.release else "debug")):
+        return "platform or build profile mismatch"
+    artifacts = doc.get("artifacts")
+    for key, label in [("runner", "pavo-runner"), ("server", "pavodb-server"), ("ffi", "ffi")]:
+        entry = artifacts.get(label) if isinstance(artifacts, dict) else None
+        actual = report["binarySha256"][key]
+        if (not isinstance(entry, dict) or entry.get("name") != executor.files[key].name
+                or not actual or entry.get("sha256") != actual):
+            return f"platform binary mismatch: {label}"
+    report["platformSmokeOnly"] = smoke
+    return None
+
+
 def verify_identity(report, after):
     before = report["binarySha256"]
     if before == after:
@@ -167,7 +217,8 @@ def summarize(report):
     for key, (name, total) in GROUPS.items():
         detail = Counter(case["status"] for case in cases if case["id"].startswith(key))
         groups[key] = {"name": name, "total": total, "counts": dict(detail)}
-    if all_ids != IDS or report.get("interrupted") or report.get("manifestError"):
+    if (all_ids != IDS or report.get("interrupted") or report.get("manifestError")
+            or report.get("platformError")):
         status = "fail"
     elif counts["pass"] == 200:
         status = "pass"
@@ -180,7 +231,7 @@ def summarize(report):
     return {"pass": 0, "partial": 2, "fail": 1}[status]
 
 
-def run(executor, selected):
+def run(executor, selected, platform_report=None):
     started = time.monotonic()
     report = metadata(executor)
     try:
@@ -193,6 +244,11 @@ def run(executor, selected):
         report["manifestError"] = diagnostic(exc)
         entries = [{"id": key} for key in IDS]
         cases, issues = {}, dict.fromkeys(IDS, "invalid or unavailable acceptance registry")
+    if platform_report is not None:
+        error = check_platform_identity(platform_report, executor, report)
+        if error:
+            report["platformError"] = error
+            issues = dict.fromkeys(IDS, error)
     report["cases"] = records = []
     for entry in entries:
         key = entry["id"]
@@ -224,6 +280,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--platform-report", type=Path,
+                        help="require matching binaries, source and profile from check-platform.py")
     selector = parser.add_mutually_exclusive_group()
     selector.add_argument("--group", nargs="+", choices=list(GROUPS))
     selector.add_argument("--ids", nargs="+", choices=IDS)
@@ -234,7 +292,7 @@ def main(argv=None):
     except OSError:
         parser.error("report must be a new file in an existing writable directory")
     with output:
-        report, code = run(Executor(args.bin_dir), selected)
+        report, code = run(Executor(args.bin_dir), selected, args.platform_report)
         json.dump(report, output, indent=2, ensure_ascii=False, allow_nan=False)
         output.write("\n")
     print(f"core-v1 {report['status']}: {report['passed']}/200 in {report['seconds']:.2f}s")
