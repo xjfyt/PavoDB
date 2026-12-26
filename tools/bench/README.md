@@ -126,7 +126,7 @@ git worktree remove "$out/base"
 
 ## 八、跨版本构建和重开检索索引
 
-[比较驱动](compare_index.py)使用本地 Git 中两个可信的提交。需要带 `tarfile.data_filter` 的 Python、Git 和两版已缓存的锁定依赖。`--baseline` 和 `--candidate` 接收提交摘要或 `HEAD`，仅构建已提交内容。驱动解开两个 Git 归档，分别设置空的 Cargo 目标和构建目录，离线编译默认特性的 `pavodb` 库，再用同一份[独立程序](index_probe.rs)和同版 Rust 链接。报告须为新路径。只在临时目录创建合成库及派生文件。
+[比较驱动](compare_index.py)使用本地 Git 中两个可信的提交。需要带 `tarfile.data_filter` 的 Python、Git 和两版已缓存的锁定依赖。`--baseline` 和 `--candidate` 接收提交摘要或 `HEAD`，仅构建已提交内容。[共享构建步骤](revision_probe.py)先核对 Git 归档中的提交号，解开两份源码，分别设置空的 Cargo 目标和构建目录，离线编译默认特性的 `pavodb` 库，再用同一份[独立程序](index_probe.rs)和同版 Rust 链接。报告须为新路径。只在临时目录创建合成库及派生文件。
 
 ```bash
 python3 -m unittest discover -s tools/bench -p test_compare_index.py
@@ -135,4 +135,4 @@ python3 tools/bench/compare_index.py --baseline d58983b --candidate HEAD --pairs
 
 测量采用 112、1,120、4,480 份文档，每份有标题和 16 维向量。文档按固定种子生成，部分重复基向量产生同分，查询使用独立种子。每档旧版与候选交替先后，`--pairs` 接受 2 至 16 的偶数。每次在同一只读事务中先构建并保存一次，再计时构建五次。48 组查询每组分别执行 `ef=16/64/256` 的向量检索、词法检索、`ef=64` 混合检索，均取前十。第一轮保存全部结果，后三轮计时且必须逐行一致。四对运行时，每版每档有 20 个构建和每种检索 576 个计时样本。报告保留纳秒序列、中位数和按升序取第 ⌈0.95n⌉ 项的 p95。
 
-每档全部索引文件必须同长且 SHA-256 相同，再双向重开对方最后一次保存的文件。读回、各次预热和所有计时轮都要核对节点、次序及各路得分。重开不计入查询时延。报告另记工具、库、编译器和提交身份。此项核对两版行为是否相同，近邻遗漏另用[授权范围内的精确检索](../../docs/04-modules/12-knowledge-search.md)评估。
+每档全部索引文件必须同长且 SHA-256 相同，再双向重开对方最后一次保存的文件。读回、各次预热和所有计时轮都要核对节点、次序及各路得分。重开不计入查询时延。报告另记驱动、构建脚本与 Rust 源码的 SHA-256，分别记录两端的库、程序、编译器和提交身份。为了让锁文件的摘要可跨系统复核，归档命令仅在该次调用中设置 `core.autocrlf=false` 和 `core.eol=lf`，不修改用户的 Git 配置。此项核对两版行为是否相同，近邻遗漏另用[授权范围内的精确检索](../../docs/04-modules/12-knowledge-search.md)评估。
