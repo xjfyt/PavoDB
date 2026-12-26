@@ -136,6 +136,50 @@ fn rejection_list_and_no_partial_visibility() -> Result<()> {
 }
 
 #[test]
+fn edge_preparation_keeps_linear_work_and_propagates_budget_errors() -> Result<()> {
+    let db = Database::memory();
+    let mut session = db.session();
+    session.execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())?;
+    session.execute("CREATE REL TABLE E(FROM V TO V)", Params::new())?;
+    let nodes = (0..=128).map(|id| BulkNode {
+        label: "V",
+        properties: Params::from_iter([("id".into(), json!(id))]),
+    });
+    session.bulk_insert(nodes, [], &Budget::default())?;
+    for endpoints in [|i| (i - 1, i), |i| (0, i), |i| (i, 0)] {
+        let edges: Vec<_> = (1..=128)
+            .map(|i| {
+                let (src, dst) = endpoints(i);
+                BulkEdge {
+                    label: "E",
+                    source: ("V", json!(src)),
+                    target: ("V", json!(dst)),
+                    properties: Params::new(),
+                }
+            })
+            .collect();
+        // One digest step and two for binding a relationship with one
+        // endpoint pair. The graph has no existing edges to scan.
+        let work = 3 * edges.len();
+        let run = |mode, steps, bytes| {
+            db.import_batch("linear", 1, &[], &edges, mode, &Budget::new(steps, bytes))
+        };
+        assert_eq!(run(Commit, work - 1, 1 << 20).unwrap_err().stage, "budget");
+        assert_eq!(run(Commit, work, 128 * 400).unwrap_err().stage, "budget");
+        let r = run(Preview, work, 1 << 20)?;
+        assert_eq!((r.status, r.inserted), (Ready, edges.len()));
+        assert_eq!(db.import_position("linear")?, 0);
+    }
+    assert_eq!(
+        session
+            .execute("MATCH ()-[:E]->() RETURN count(*)", Params::new())?
+            .rows,
+        vec![vec![json!(0)]]
+    );
+    Ok(())
+}
+
+#[test]
 fn full_star_import_and_correction_fit_one_scan_of_existing_edges() -> Result<()> {
     let db = Database::memory();
     let mut session = db.session();

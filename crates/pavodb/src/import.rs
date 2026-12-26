@@ -46,6 +46,10 @@ enum RowChange {
     Unchanged,
 }
 
+fn row_rejection(error: &Error) -> bool {
+    matches!(error.stage.as_str(), "import" | "constraint" | "bind")
+}
+
 impl ImportReport {
     pub fn new(position: u64) -> Self {
         Self {
@@ -74,9 +78,7 @@ impl ImportReport {
             Ok(RowChange::Inserted) => self.inserted += 1,
             Ok(RowChange::Updated) => self.updated += 1,
             Ok(RowChange::Unchanged) => self.unchanged += 1,
-            Err(e) if matches!(e.stage.as_str(), "import" | "constraint" | "bind") => {
-                self.reject(group, Some(index + 1), e)
-            }
+            Err(e) if row_rejection(&e) => self.reject(group, Some(index + 1), e),
             Err(e) => return Err(e),
         }
         Ok(())
@@ -249,7 +251,11 @@ enum EdgeMatch {
 type Target<'a> = (EdgeKey<'a>, EdgeMatch);
 
 impl<'a> EdgeKey<'a> {
-    fn resolve(g: &Graph, e: &BulkEdge<'a>) -> Result<Self> {
+    fn resolve(g: &Graph, e: &BulkEdge<'a>, b: &Budget) -> Result<Self> {
+        if e.label == TABLE {
+            return Err(invalid("reserved import table"));
+        }
+        bulk::charge(g, e.label, &e.properties, false, b)?;
         let endpoint = |(name, key): &(&str, Value)| {
             if *name == TABLE {
                 return Err(invalid("reserved endpoint"));
@@ -270,19 +276,26 @@ impl<'a> EdgeKey<'a> {
     }
 }
 
-// Node upserts are complete, so typed endpoint IDs are stable. Keep only the
-// requested keys, even when one source has millions of unrelated neighbors.
-fn match_edges<'a>(g: &Graph, edges: &[BulkEdge<'a>], b: &Budget) -> Result<Vec<Target<'a>>> {
-    b.charge(edges.len() * size_of::<Target>())?;
+struct EdgePlan<'a> {
+    rows: Vec<Result<EdgeKey<'a>>>,
+    targets: Vec<Target<'a>>,
+}
+
+// Node upserts are complete, so resolve each endpoint only once. Keep row
+// errors in input order and match only the requested keys against the graph.
+fn match_edges<'a>(g: &Graph, edges: &[BulkEdge<'a>], b: &Budget) -> Result<EdgePlan<'a>> {
+    b.charge(edges.len() * (size_of::<Result<EdgeKey>>() + size_of::<Target>()))?;
+    let mut rows = Vec::with_capacity(edges.len());
     let mut targets = Vec::with_capacity(edges.len());
-    for e in edges {
-        b.tick(1)?;
-        // Invalid rows are diagnosed in input order by upsert_edge.
-        if g.tables.get(e.label).is_some_and(|s| !s.is_node())
-            && let Ok(key) = EdgeKey::resolve(g, e)
-        {
-            targets.push((key, EdgeMatch::Missing));
+    for edge in edges {
+        b.check()?;
+        let row = EdgeKey::resolve(g, edge, b);
+        match row {
+            Ok(key) => targets.push((key, EdgeMatch::Missing)),
+            Err(ref e) if row_rejection(e) => (),
+            Err(e) => return Err(e),
         }
+        rows.push(row);
     }
     targets.sort_unstable_by_key(|t| t.0);
     targets.dedup_by_key(|t| t.0);
@@ -312,20 +325,16 @@ fn match_edges<'a>(g: &Graph, edges: &[BulkEdge<'a>], b: &Budget) -> Result<Vec<
             }
         }
     }
-    Ok(targets)
+    Ok(EdgePlan { rows, targets })
 }
 
 fn upsert_edge(
     g: &mut Graph,
     e: &BulkEdge,
+    key: EdgeKey,
     targets: &mut [Target<'_>],
     b: &Budget,
 ) -> Result<RowChange> {
-    if e.label == TABLE {
-        return Err(invalid("reserved import table"));
-    }
-    bulk::charge(g, e.label, &e.properties, false, b)?;
-    let key = EdgeKey::resolve(g, e)?;
     let found = key
         .find(targets)
         .ok_or_else(|| invalid("missing edge target"))?;
@@ -466,9 +475,10 @@ impl Database {
         for (index, node) in nodes.iter().enumerate() {
             report.row("node", index, upsert_node(g, node, &mut seen, budget))?;
         }
-        let mut targets = match_edges(g, edges, budget)?;
-        for (index, edge) in edges.iter().enumerate() {
-            let result = upsert_edge(g, edge, &mut targets, budget);
+        let EdgePlan { rows, mut targets } = match_edges(g, edges, budget)?;
+        for (index, (edge, row)) in edges.iter().zip(rows).enumerate() {
+            budget.check()?;
+            let result = row.and_then(|key| upsert_edge(g, edge, key, &mut targets, budget));
             report.row("edge", index, result)?;
         }
         budget.check()?;
