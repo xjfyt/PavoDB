@@ -1,7 +1,7 @@
 # 独立语义验证
 
 > **维护提示** — 固定语料版本、引擎、断言或分母变更时同步检查原始报告
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 ## 一、RDF 1.1
 
@@ -40,7 +40,7 @@ python tools/semantics/shacl_extended.py --checkout "$fixtures/data-shapes" --cl
 
 候选的 `ShapePath` 以树表示表达式，没有保存路径空白节点的共享身份。例如，`(_:inv _:inv)` 的两个位置指向同一个逆向路径节点。即使改名，仍共享该节点的参考图可以通过同构比较。候选报告会重建两个独立的逆向路径节点。即使取值相同，这种结构差异仍计为 `difference`。参见[共享路径与重复表达式的回归用例](test_shacl_reports.py)。
 
-此前的 27 项覆盖未引用的路径、封闭节点形状、属性值的集合与大小比较、`xsd:byte`、逻辑组合、节点形状及嵌套属性，包括重复引用 `node/xone-duplicate` 和共享子形状 `validation-reports/shared`。此前明确拒绝的 24 项中，新增 4 项限定参数和 11 项复合路径作为必检项。以上 42 项退回拒绝均计为错误。其余项目只在明确拒绝未支持的功能时单列为 `unsupported`，涉及正则、`rdf:HTML`、`xsd:dateTime` 和复合示例。必检项数量不代表实测匹配数。
+此前的 27 项覆盖未引用的路径、封闭节点形状、属性值的集合与大小比较、`xsd:byte`、逻辑组合、节点形状及嵌套属性，包括重复引用 `node/xone-duplicate` 和共享子形状 `validation-reports/shared`。此前明确拒绝的 24 项中，新增 4 项限定参数、11 项复合路径、5 项含模式约束的样本、2 项日期时间和 1 项含 `rdf:HTML` 的样本作为必检项。以上 50 项退回拒绝均计为错误。剩下的 `complex/shacl-shacl` 仅在明确拒绝未支持的功能时单列为 `unsupported`。必检项数量不代表实测匹配数。
 
 已记录的独立对照中，Jena 有 50 项符合 W3C 预期。`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。[合成报告测试](test_shacl_reports.py)复查这项差异和 `uniqueLang-001` 的值差异，确保诊断不会把失败计为通过。
 

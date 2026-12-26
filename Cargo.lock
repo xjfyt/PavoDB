@@ -690,6 +690,7 @@ dependencies = [
  "oxrdf",
  "oxttl",
  "pavodb",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

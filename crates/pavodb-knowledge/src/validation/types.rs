@@ -1,9 +1,13 @@
-//! Supported XSD lexical checks and exact integer/decimal comparison.
+//! Supported RDF and XSD lexical checks and exact range comparisons.
 use super::*;
 use oxrdf::Term;
 use std::cmp::Ordering;
 
+mod datetime;
+use datetime::DateTime;
+
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+const HTML: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#HTML>";
 
 fn pieces(s: &str) -> Option<(bool, &str, &str)> {
     let sign = s.starts_with('-');
@@ -31,8 +35,23 @@ fn number(t: &Term) -> Option<(bool, &str, &str)> {
 pub(super) fn numeric(term: &Term) -> bool {
     number(term).is_some()
 }
+fn timestamp(term: &Term) -> Option<DateTime<'_>> {
+    let Term::Literal(l) = term else {
+        return None;
+    };
+    if l.datatype().as_str().strip_prefix(XSD)? != "dateTime" {
+        return None;
+    }
+    DateTime::parse(l.value())
+}
+pub(super) fn bound(term: &Term) -> bool {
+    numeric(term) || timestamp(term).is_some()
+}
 pub(super) fn compare(left: &Term, right: &Term) -> Option<Ordering> {
-    Some(decimal_order(number(left)?, number(right)?))
+    if let Some(a) = number(left) {
+        return Some(decimal_order(a, number(right)?));
+    }
+    timestamp(left)?.compare(timestamp(right)?)
 }
 fn decimal_order((neg, a, b): (bool, &str, &str), (other, c, d): (bool, &str, &str)) -> Ordering {
     let abs = a
@@ -92,8 +111,8 @@ impl Operand {
             Some("byte") => text.parse::<i8>().ok().and_then(|_| pieces(text)),
             Some("string") => return Ok(Self::Text(text.into())),
             Some("boolean") => return Ok(truth(text).map_or(Self::Incomparable, Self::Boolean)),
-            // A datatype such as dateTime can be ordered in SPARQL, but this
-            // implementation cannot safely compare it. Reject the check.
+            // Pair comparisons have their own supported domains. In
+            // particular, dateTime is only supported for scalar bounds.
             _ => return Err(invalid("unsupported SHACL property comparison datatype")),
         };
         Ok(match parts {
@@ -121,49 +140,21 @@ impl Operand {
         })
     }
 }
-fn valid_date(s: &str) -> bool {
-    // Explicitly bounded calendar profile. Reject unsupported spellings at
-    // validation time rather than certifying an unchecked wide year/timezone.
-    if !s.is_ascii() || s.len() != 10 {
-        return false;
-    }
-    let p = s.split('-').collect::<Vec<_>>();
-    if p.len() != 3
-        || p[0].len() != 4
-        || p[1].len() != 2
-        || p[2].len() != 2
-        || !p
-            .iter()
-            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
-    }
-    let (Ok(y), Ok(m), Ok(d)) = (
-        p[0].parse::<u32>(),
-        p[1].parse::<u32>(),
-        p[2].parse::<u32>(),
-    ) else {
-        return false;
-    };
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days = match m {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => 0,
-    };
-    y > 0 && d > 0 && d <= days
-}
 pub(super) fn datatype(iri: &str) -> Result<()> {
     match iri {
-        "<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>" => Ok(()),
+        "<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>" | HTML => Ok(()),
         _ if iri
             .strip_prefix("<http://www.w3.org/2001/XMLSchema#")
             .is_some_and(|tail| {
                 matches!(
                     tail,
-                    "string>" | "integer>" | "decimal>" | "byte>" | "date>" | "boolean>"
+                    "string>"
+                        | "integer>"
+                        | "decimal>"
+                        | "byte>"
+                        | "date>"
+                        | "dateTime>"
+                        | "boolean>"
                 )
             }) =>
         {
@@ -184,8 +175,11 @@ pub(super) fn matches_type(value: &Term, iri: &str) -> bool {
         Some("integer" | "decimal") => numeric(value),
         Some("byte") => l.value().parse::<i8>().is_ok(),
         Some("boolean") => matches!(l.value(), "true" | "false" | "0" | "1"),
-        Some("date") => valid_date(l.value()),
-        _ => l.language().is_some(),
+        Some("date") => datetime::day(l.value()).is_some(),
+        Some("dateTime") => DateTime::parse(l.value()).is_some(),
+        // The lexical space of rdf:HTML includes every Unicode string.
+        // Datatype testing never parses markup or evaluates DOM equality.
+        _ => iri == HTML || l.language().is_some(),
     }
 }
 pub(super) fn kind(value: &Term, kind: &str) -> bool {

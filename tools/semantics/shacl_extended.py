@@ -29,10 +29,13 @@ REQUIRED = {
     "path/path-oneOrMore-001", "path/path-sequence-001", "path/path-sequence-002",
     "path/path-sequence-duplicate-001", "path/path-strange-001", "path/path-strange-002",
     "path/path-zeroOrMore-001", "path/path-zeroOrOne-001",
+    "node/minInclusive-002", "node/minInclusive-003", "property/or-datatypes-001",
+    "node/pattern-001", "node/pattern-002", "property/pattern-001", "property/pattern-002",
+    "complex/personexample",
 }
 UNSUPPORTED = (
     "unsupported SHACL predicate <", "unsupported SHACL property path",
-    "range bound must be integer or decimal", "unsupported sh:datatype",
+    "range bound must be integer, decimal or dateTime", "unsupported sh:datatype",
     "incompatible node and property shape parameters",
 )
 

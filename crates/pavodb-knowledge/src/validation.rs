@@ -9,6 +9,7 @@ mod graph;
 mod incremental;
 mod pairs;
 mod paths;
+mod pattern;
 mod qualified;
 pub use incremental::{CheckScope, ValidatedGraph};
 mod types;
@@ -64,6 +65,7 @@ enum Test {
     In(BTreeSet<String>),
     Language(BTreeSet<String>),
     Bound(Term),
+    Pattern(pattern::Pattern),
     Pair(Pair, String),
     Closed(BTreeSet<String>),
     Reference(Vec<String>),
@@ -123,7 +125,13 @@ impl Constraint {
                     size <= *n
                 }
             }),
+            Test::Pattern(compiled) => compiled.matches(&value, b)?,
             Test::Bound(bound) => {
+                // Re-reading a long fractional component for every focus
+                // has a cost even though we already own the parsed term.
+                if let Term::Literal(l) = bound {
+                    b.tick(l.value().len() / 64)?;
+                }
                 types::compare(&value, bound).is_some_and(|cmp| match self.field.as_str() {
                     "minInclusive" => cmp.is_ge(),
                     "minExclusive" => cmp.is_gt(),

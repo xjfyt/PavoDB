@@ -18,9 +18,12 @@
 
 - 支持显式目标节点、目标类、隐式类目标、指定谓词的主体或客体。类成员识别沿数据图的 `rdfs:subClassOf` 递归去重。支持节点形状、直接属性及单谓词逆向路径、停用形状和指定严重度。
 - 支持最小和最大数量、类、六类节点种类、数据类型、固定值、枚举列表、最小和最大长度、语言范围和同语言唯一性。长度按 Unicode 字符计。整数和十进制值域支持包含或排除边界的上下限，按十进制数位比较。无法比较的值逐项报告。
-- `sh:datatype` 限 string、integer、decimal、byte、boolean、date 和 rdf:langString。[xsd:byte](https://www.w3.org/TR/xmlschema11-2/#byte) 要求显式类型、带可选正负号的十进制整数和 -128 至 127 的闭区间。日期限定无时区、四位非零年份的公历年月日。不能用这个日期子集验证带时区输入。IRI、字面量的词法和语言须符合[交换合同](09-rdf-skos.md)。
+- `sh:datatype` 限 string、integer、decimal、byte、boolean、date、dateTime、rdf:langString 和 rdf:HTML。[xsd:byte](https://www.w3.org/TR/xmlschema11-2/#byte) 要求显式类型、带可选正负号的十进制整数和 -128 至 127 的闭区间。日期限定无时区、四位非零年份的公历年月日。不能用这个日期子集验证带时区输入。IRI、字面量的词法和语言须符合[交换合同](09-rdf-skos.md)。
 - [属性值集合比较](https://www.w3.org/TR/shacl/#EqualsConstraintComponent)使用 RDF 词项身份。`sh:equals` 对两侧独有的值分别报告，`sh:disjoint` 对交集逐值报告。节点形状取焦点本身作左侧值，属性形状按路径取值。右侧都从焦点沿指定谓词正向取值。同一参数的多个谓词分别检查。
 - 属性形状的 [`sh:lessThan` 和 `sh:lessThanOrEquals`](https://www.w3.org/TR/shacl/#LessThanConstraintComponent) 对两个属性值集逐对比较。每个违反条件或无法比较的组合都单独报告左值，同一左值可出现多次。任一侧为空时没有待比较的组合。比较工作、词项解析与结果分配都消耗预算。
+- [日期时间](https://www.w3.org/TR/xmlschema11-2/#dateTime)支持类型与上下限校验，使用四位公元年份、完整年月日及带秒的时间。可带小数秒和时区，时区限 `Z` 或不超过 14 小时的正负偏移。都有时区时按统一时间比较，都无时区时比较本地值。只有一方带时区且无法确定先后时按不可比报告。值域不受机器本地时区影响。
+- [rdf:HTML](https://www.w3.org/TR/rdf11-concepts/#section-html) 仅核对精确的类型标识，接受 Unicode 字符串。不会解析、显示标记或判断 DOM 等价。
+- [模式匹配](https://www.w3.org/TR/shacl/#PatternConstraintComponent)使用 `sh:pattern` 和可选的 `sh:flags`。按字面量词法或 IRI 文本匹配，空白节点总会违规。默认允许局部匹配，用锚点约束起止。只开放经检查的子集，`i` 采用 Unicode 简单大小写折叠，`s` 允许点号跨行。内联标志、反向引用、集合运算和未支持标志返回错误。见[模式约束回归](../../crates/pavodb-knowledge/tests/validation_pattern.rs)。
 - [比较运算](https://www.w3.org/TR/sparql11-query/#OperatorMapping)支持 integer、decimal 和 byte 之间的精确十进制数值、字符串之间的 Unicode 码点序、布尔值之间的假小于真。不同值域、这几类的错误词法、IRI、空白节点和带语言标签的字面量均不可比。未支持的数据类型参与比较时整次校验报错，包括 dateTime 和浮点类型。
 - [封闭节点形状](https://www.w3.org/TR/shacl/#ClosedConstraintComponent)用 `sh:closed true` 限制焦点的出边。允许的谓词来自 `sh:property` 声明的直接路径和可选的 `sh:ignoredProperties` IRI 列表。逆向路径不能放行同名正向谓词。每条额外出边报告实际谓词及客体。独立的忽略列表和属性形状上的 `sh:closed` 均明确拒绝。运行 `cargo test --locked -p pavodb-knowledge --test validation_properties` 复查增量、报告与提交拦截。
 - [逻辑约束](https://www.w3.org/TR/shacl/#core-components-logical)逐值检查 `sh:and`、`sh:or`、`sh:xone` 和 `sh:not`。列表可包含同一形状图内的空白节点。`sh:xone` 按列表中的出现次数计数，须恰好有一项通过。空列表的 `and` 通过，`or` 与 `xone` 不通过。任何分支的执行错误、取消或资源耗尽都会中止整次检查。

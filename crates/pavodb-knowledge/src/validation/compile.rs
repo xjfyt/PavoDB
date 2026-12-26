@@ -48,6 +48,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<
     let mut severity = sh("Violation");
     let mut property = None;
     let mut qualifier = None;
+    let mut pattern = None;
+    let mut flags = None;
     let mut disjoint = None;
     let mut qualified_count = false;
     let mut closed = None;
@@ -149,6 +151,14 @@ fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<
                 "minCount" | "maxCount" | "minLength" | "maxLength" => {
                     Test::Count(types::count(v)?)
                 }
+                "pattern" => {
+                    pattern = Some(v);
+                    continue;
+                }
+                "flags" => {
+                    flags = Some(v);
+                    continue;
+                }
                 "qualifiedValueShape" => {
                     qualifier = Some(v);
                     continue;
@@ -207,8 +217,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<
                 }
                 "minInclusive" | "minExclusive" | "maxInclusive" | "maxExclusive" => {
                     let value = model::term(v, true)?;
-                    if !types::numeric(&value) {
-                        return Err(invalid("range bound must be integer or decimal"));
+                    if !types::bound(&value) {
+                        return Err(invalid("range bound must be integer, decimal or dateTime"));
                     }
                     Test::Bound(value)
                 }
@@ -237,6 +247,15 @@ fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<
             }))
     {
         return Err(invalid("incompatible node and property shape parameters"));
+    }
+    if let Some(raw) = pattern {
+        constraints.push(Constraint {
+            field: "pattern".into(),
+            component: sh("PatternConstraintComponent"),
+            test: Test::Pattern(pattern::Pattern::compile(raw, flags, b)?),
+        });
+    } else if flags.is_some() {
+        return Err(invalid("sh:flags requires sh:pattern"));
     }
     let qualified = match (qualifier, qualified_count, disjoint) {
         (None, false, None) => None,
