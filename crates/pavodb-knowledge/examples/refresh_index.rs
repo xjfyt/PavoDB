@@ -5,7 +5,6 @@ use pavodb_knowledge::*;
 use serde_json::json;
 use std::{collections::BTreeSet, fs, path::PathBuf, time::Instant};
 
-const DOCS: usize = 128;
 const ROUNDS: u64 = 25;
 const PAGE: usize = 4;
 const QUERIES: usize = 8;
@@ -40,9 +39,9 @@ fn access(n: usize, revision: u64, public: bool) -> Access {
     }
 }
 
-fn corpus(seed: &mut u32) -> Batch {
+fn corpus(seed: &mut u32, suppliers: usize) -> Batch {
     let mut batch = Batch::new("certify", 1);
-    for n in 0..DOCS {
+    for n in 0..suppliers {
         let doc = Document {
             text: if n == 1 {
                 "sapphire".into()
@@ -77,15 +76,38 @@ fn refresh(
     cache: &mut RefreshIndex,
     source: &Knowledge,
     replica: &mut Knowledge,
-) -> Result<Coverage> {
+    documents: usize,
+) -> Result<(Coverage, Vec<Checkpoint>)> {
     let gap = source.head().seq - replica.head().seq;
+    let mut replay = vec![replica.head().clone()];
     for _ in 0..(gap as usize).div_ceil(PAGE) + 4 {
+        let before = replica.head().seq;
         let status = cache.advance(source, Some(replica), PAGE, &Budget::default())?;
+        let expected = (before + PAGE as u64).min(source.head().seq);
+        assert_eq!(replica.head().seq, expected);
+        assert_eq!(status.replica.as_ref(), Some(replica.head()));
+        assert_eq!(status.authoritative.as_ref(), Some(source.head()));
+        if expected > before {
+            replay.push(replica.head().clone());
+        }
         if status.ready {
             replica.require_head(source.head())?;
+            assert_eq!(status.replica_lag, Some(0));
+            assert_eq!(status.projected_documents, Some(documents));
             let coverage = status.coverage.unwrap();
             assert_eq!(&coverage.checkpoint, source.head());
-            return Ok(coverage);
+            assert_eq!(coverage.documents, documents);
+            assert_eq!(coverage.dimension, Some(16));
+            assert_eq!(
+                [
+                    coverage.lexical,
+                    coverage.vector,
+                    coverage.reasoning,
+                    coverage.communities
+                ],
+                [source.head().seq; 4]
+            );
+            return Ok((coverage, replay));
         }
     }
     panic!("refresh did not complete on the expected schedule")
@@ -134,6 +156,7 @@ fn compare(
     scope: &SearchScope,
     public: bool,
     seed: &mut u32,
+    suppliers: usize,
 ) -> Result<usize> {
     let mut q = Search {
         vector: Some(vector(seed)),
@@ -154,7 +177,8 @@ fn compare(
                 .unwrap()
                 .parse::<usize>()
                 .unwrap();
-            assert!(ids.insert(n) && n < DOCS && n % 8 != 0 && (public || n != 1));
+            assert!(ids.insert(n) && n < suppliers && n % 8 != 0 && (public || n != 1));
+            assert!(h.cosine.is_some_and(f64::is_finite));
             assert_eq!((h.origin.clone(), h.revision), (origin(n), 1));
         }
     }
@@ -169,11 +193,18 @@ fn compare(
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let root = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("expected a new directory")?,
-    );
+    let mut args = std::env::args_os().skip(1);
+    let root = PathBuf::from(args.next().ok_or("expected a new directory")?);
+    let count = args.next().unwrap_or_else(|| "128".into());
+    let suppliers = match count.to_str() {
+        Some("128") => 128,
+        Some("1280") => 1280,
+        _ => return Err("expected 128 or 1280 suppliers".into()),
+    };
+    if args.next().is_some() {
+        return Err("expected a new directory and optional supplier count".into());
+    }
+    let visible = suppliers - suppliers / 8;
     fs::create_dir(&root)?;
     let mut seed = 42;
     let file = root.join("authority.pavo");
@@ -189,18 +220,27 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         rules: RuleSet::rdfs(),
         model: "synthetic/v1".into(),
     };
-    source.append(corpus(&mut seed), &Budget::default())?;
+    let first = source.append(corpus(&mut seed, suppliers), &Budget::default())?;
+    assert!(first.written);
+    assert_eq!(first.checkpoint.seq, 1);
+    assert_eq!(&first.checkpoint, source.head());
+    let mut receipts = vec![first];
     let backup = source.copy_to(root.join("backup"))?;
     let mut cache = RefreshIndex::new(&source, scope.clone())?;
-    refresh(&mut cache, &source, &mut replica)?;
+    let (initial, _) = refresh(&mut cache, &source, &mut replica, visible)?;
     check_access(&mut cache, &source, &scope, true)?;
     let mut samples = vec![];
+    let mut queries = 0;
+    let mut matches = 0;
     for i in 1..=ROUNDS {
         let public = i % 2 == 0;
         let mut grant = Batch::new(format!("grant-{i}"), (1 + i) as i64);
         grant.access.push(access(1, 1 + i, public));
-        assert!(source.append(grant, &Budget::default())?.written);
+        let receipt = source.append(grant, &Budget::default())?;
         let start = Instant::now();
+        assert!(receipt.written);
+        assert_eq!(receipt.checkpoint.seq, i + 1);
+        assert_eq!(&receipt.checkpoint, source.head());
         assert_eq!(
             cache
                 .search(&source, &scope, &by_name(), &Budget::default())
@@ -208,12 +248,21 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .stage,
             "stale"
         );
-        let coverage = refresh(&mut cache, &source, &mut replica)?;
+        let (coverage, _) = refresh(
+            &mut cache,
+            &source,
+            &mut replica,
+            visible - usize::from(!public),
+        )?;
         let lag_ns = start.elapsed().as_nanos();
+        receipts.push(receipt);
         check_access(&mut cache, &source, &scope, public)?;
         let mut overlaps = vec![];
         for _ in 0..QUERIES {
-            overlaps.push(compare(&mut cache, &source, &scope, public, &mut seed)?);
+            let overlap = compare(&mut cache, &source, &scope, public, &mut seed, suppliers)?;
+            overlaps.push(overlap);
+            matches += overlap;
+            queries += 1;
         }
         samples.push(
             json!({"seq":coverage.checkpoint.seq,"documents":coverage.documents,
@@ -226,16 +275,25 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let source = Knowledge::open_read_only(&file, &Budget::default())?;
     source.require_head(&expected)?;
     let mut recovered = Knowledge::open_existing(&backup, &Budget::default())?;
-    assert_eq!(recovered.head().seq, 1);
+    recovered.require_head(&initial.checkpoint)?;
     let mut cache = RefreshIndex::new(&source, scope.clone())?;
-    let coverage = refresh(&mut cache, &source, &mut recovered)?;
+    let (coverage, replay) = refresh(&mut cache, &source, &mut recovered, visible - 1)?;
     check_access(&mut cache, &source, &scope, false)?;
     let recovery_ns = start.elapsed().as_nanos();
+    // Retry the last acknowledged event outside the recovery timing window.
+    let last = source.changes(&receipts[receipts.len() - 2].checkpoint, 1)?;
+    let duplicate = recovered.replay(&last[0], &Budget::default())?;
+    assert!(!duplicate.written);
+    assert_eq!(duplicate.checkpoint, expected);
+    recovered.require_head(&expected)?;
     drop((source, recovered, cache));
     println!(
         "{}",
         json!({
-            "version":1,"seed":42,"k":K,"ef":64,"page":PAGE,"samples":samples,
+            "version":2,"suppliers":suppliers,"seed":42,"k":K,"ef":64,"page":PAGE,
+            "initial":initial,"receipts":receipts,"samples":samples,
+            "queries":queries,"matches":matches,"denominator":queries*K,
+            "replay":replay,"duplicateReplay":duplicate,
             "recoveryNs":recovery_ns,"recovered":coverage,
             "sourceBytes":fs::metadata(file)?.len(),"replicaBytes":fs::metadata(follower)?.len(),
             "restoredBytes":fs::metadata(backup)?.len()

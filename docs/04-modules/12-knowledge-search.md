@@ -2,7 +2,7 @@
 
 > **对应代码** — [检索快照](../../crates/pavodb-knowledge/src/retrieval.rs) · [可恢复文件](../../crates/pavodb-knowledge/src/retrieval/saved.rs) · [回归](../../crates/pavodb-knowledge/tests/retrieval.rs)
 > **维护提示** — 修改身份、时间、过滤、嵌入维度或规则后重验召回、权限、检查点和重建
-> **最后验证** — 2026-12-21
+> **最后验证** — 2026-12-26
 
 ## 一、从主库取得当前版本
 
@@ -69,12 +69,15 @@ let hits = cache.search(&source, &scope, &request, &Budget::default())?;
 
 ## 六、供应商访问调整与恢复测量
 
-[工作进程](../../crates/pavodb-knowledge/examples/refresh_index.rs)为 128 家合成供应商各建一份证明、全文和 16 维向量，每 8 份中有 1 份对访客隐藏。固定获知时间和有效时间为首批录入时刻。对同一证明交替撤权和授权 25 次，最后一次撤权。每轮核对旧请求被拒、文本、推理和社区的可见性，并把 8 次近邻查询与同一身份的当前账本精确扫描对照。要求结果去重、匹配来源与修订、交集余弦分数一致且没有越权来源。Recall@10 分母为 2,000。
+[工作进程](../../crates/pavodb-knowledge/examples/refresh_index.rs)默认给 128 家合成供应商各建一份证明、全文和 16 维向量，也可指定 1,280 家，每 8 份中有 1 份对访客隐藏。固定获知时间和有效时间为首批录入时刻。对同一证明交替撤权和授权 25 次，最后一次撤权。每轮核对旧请求被拒、文本、推理和社区的可见性，并把 8 次近邻查询与同一身份的当前账本精确扫描对照。要求结果去重、匹配来源与修订、交集余弦分数一致且没有越权来源。Recall@10 分母为 2,000。
 
 ```bash
 cargo build --locked --release -p pavodb-knowledge --example refresh_index
 python tools/bench/refresh_index.py --worker target/release/examples/refresh_index --report refresh.json
+python tools/bench/refresh_index.py --worker target/release/examples/refresh_index --suppliers 1280 --report refresh-large.json
 ```
+
+规模参数只接受 `128` 或 `1280`，两档均用默认预算。初始可见 112 或 1,120 份，最后一次撤权后分别为 111 或 1,119 份。工作进程的 v2 测量记录含首批及 25 次权限调整的写入回执，恢复位置应依次为 `1, 5, 9, 13, 17, 21, 25, 26`。恢复计时结束后重放最后一个事件，要求游标不变且未再次写入。统计驱动按实际交集重新汇总 200 次查询，拒绝缺失报告或规模错配。旧 v1 测量记录只能用于 128 家样本，不提供逐次回执证据。
 
 Windows 加上 `.exe` 后缀。报告使用新路径。无 Git 元数据的源码包须另传 `--revision` 和完整提交号。[统计驱动](../../tools/bench/refresh_index.py)要求 Windows 或 Linux 的进程 I/O 计数。落后窗口从权威提交返回到副本追平及缓存发布，包含一次旧查询拒绝，取 25 次中第 24 小值作为 p95。恢复用时从重开源和首批备份开始，含每页 4 次提交的追平、重建和最终撤权验证。三份账本的关闭后文件长度、进程写入量分别记录。进程写入量包括标准输出等开销，不能等同于物理设备写入或仅归因于索引。缓存仅驻内存。此次合成样本不代表其他数据分布或并发更新。
 
