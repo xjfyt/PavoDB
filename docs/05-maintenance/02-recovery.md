@@ -1,6 +1,6 @@
 # 升级、回退与恢复演练
 
-> **对应代码** — [模式迁移](../../crates/pavodb/src/migration.rs) · [变更账本](../../crates/pavodb-knowledge/src/ledger.rs) · [双路径演练](../../tools/bench/recovery_drill.py) · [连续恢复](../../tools/bench/soak.py) · [离线复核](../../tools/bench/verify_soak.py)
+> **对应代码** — [模式迁移](../../crates/pavodb/src/migration.rs) · [变更账本](../../crates/pavodb-knowledge/src/ledger.rs) · [双路径演练](../../tools/bench/recovery_drill.py) · [连续恢复](../../tools/bench/soak.py) · [离线复核](../../tools/bench/verify_soak.py) · [会话复用](../../tools/bench/session_lifetime.py)
 > **维护提示** — 文件格式、确认点、索引策略、授权或恢复目标变化时重做冷副本、丢失回执和切换后回退验证
 > **最后验证** — 2026-12-26
 
@@ -76,3 +76,18 @@ python tools/bench/verify_soak.py soak.jsonl --cli target/release/pavo --require
 版本 2 日志有一条初始记录、每轮一条完整记录和唯一终态。驱动在开始和每轮结束核对候选程序 SHA-256。复核工具按运行标识、进程、参数、时序与批数核对每行，重算已确认写、取消、断开、冷备及可选回执分类。它还从每轮采样重算主写进程的最大句柄或文件描述符数、峰值驻留内存、两份数据文件的最大合计大小、最慢恢复和最长周期。每次恢复限 60 秒，单轮工作限 180 秒。准备夹具最多 60 秒，轮间计划暂停和收尾各容许 5 秒额外延迟，墙钟与单调时钟的累计差异不得超过 5 秒。容差内的短暂停顿和未被采样发现的程序替换无法据此排除。
 
 复核通过返回 0。缺尾、损坏、错序、失败或候选不符返回 1。指定 `--require-24h` 后，完整短测和缺少逐轮证据的旧格式报告返回 2。只有同次版本 2 运行的计划和最后一轮实测均达到 86400 秒、终态成功且全程复核通过，才认可 `completed24h=true`。请保留原始报告，禁止拼接短测。此项测量只覆盖单机合成循环，设备掉电和最低系统版本另验。
+
+## 七、单个写进程的持续复用
+
+[会话持续测试](../../tools/bench/session_lifetime.py)观察一个写进程处理多轮请求后的状态和资源使用。另起新报告，Windows 将程序名换成 `pavo.exe`。驱动只使用三节点临时图，计数依赖 Windows 或 Linux。工具只接受程序路径，不接收数据库路径。
+
+```bash
+python tools/bench/session_lifetime.py --cli target/release/pavo --report writer.jsonl --seconds 20 --interval 3 --batch 4
+python tools/bench/session_lifetime.py --cli target/release/pavo --report writer.jsonl --verify
+```
+
+`--seconds` 必填，取 1–604800 的整数。`--interval` 是两批间的暂停秒数，取 1–60，默认 5。`--batch` 是每批独立确认的写请求数，取 1–128，默认 8。每次写入前交替取消第一页和第二页后的请求，再发出一条必定耗尽预算的查询。核实两份未完成统计，固定旧快照，写入一条整数更改，核对回执、旧快照和当前读的值与会话修订。每批后检查全部数据与开库审计次数。写进程必须正常结束，随后由新只读进程重开、检查并正常退出。
+
+驱动在写进程完成初始检查后开始计时，第一批无需等待，末次只等待剩余时长。每批后记录进程峰值工作集或峰值 RSS、当时的句柄数或文件描述符数和源文件逻辑长度。输出列出起始、结束与最大样本。句柄和文件长度可能错过批内瞬时峰值，进程峰值也不等于当前内存。分析长期变化需保留原始序列。
+
+普通运行结束会自动复核。`--verify` 只读报告和程序文件，检查摘要、运行身份、批次顺序、时长、关闭与重开结果。缺行、计量不足、非零关闭或意外追加均返回非零。单轮间隔超过计划暂停加 60 秒、等待少于应有值超过 50 毫秒或墙钟与单调时钟相差超过 5 秒也需调查。这里只验证同一客户端串行复用，不能替代上一节的中断恢复、24 小时验收或并发负载。

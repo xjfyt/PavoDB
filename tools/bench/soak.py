@@ -25,6 +25,18 @@ from verify_soak import DAY, fingerprint, score_pair, validate
 KILL_CODE = 1 if os.name == "nt" else -signal.SIGKILL
 
 
+def linux_peak_rss(status):
+    # Linux may truncate the process name in the middle of a UTF-8 character.
+    # Parse the counter as bytes so unrelated fields never need decoding.
+    for line in status.splitlines():
+        if line.startswith(b"VmHWM:"):
+            fields = line.split()
+            if len(fields) == 3 and fields[1].isdigit() and fields[2] == b"kB":
+                return int(fields[1]) * 1024
+            break
+    raise RuntimeError("missing or invalid Linux VmHWM counter")
+
+
 def sample(proc):
     if os.name == "nt":
         import ctypes as c
@@ -35,8 +47,8 @@ def sample(proc):
             raise c.WinError(c.get_last_error())
         return count.value, windows_metrics(proc)["peakRssBytes"]
     root = Path("/proc") / str(proc.pid)
-    peak = next(row for row in (root / "status").read_text().splitlines() if row.startswith("VmHWM:"))
-    return len(list((root / "fd").iterdir())), int(peak.split()[1]) * 1024
+    peak = linux_peak_rss((root / "status").read_bytes())
+    return len(list((root / "fd").iterdir())), peak
 
 
 def verify(db, expected, scores, *, allow_change=False):

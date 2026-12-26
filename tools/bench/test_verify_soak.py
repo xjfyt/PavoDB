@@ -62,6 +62,14 @@ def audit(rows):
 
 
 class SoakEvidence(unittest.TestCase):
+    def test_linux_peak_ignores_non_utf8_process_names(self):
+        status = b"Name:\tgraph\xe5\x9b\nVmRSS:\t17 kB\nVmHWM:\t  513 kB\n"
+        self.assertEqual(soak.linux_peak_rss(status), 513 * 1024)
+        for invalid in [b"", b"VmRSS:\t123 kB", b"VmHWM:", b"VmHWM: -1 kB",
+                        b"VmHWM: 120", b"VmHWM: 1 MB", b"VmHWM: \xff kB"]:
+            with self.subTest(status=invalid), self.assertRaisesRegex(RuntimeError, "VmHWM"):
+                soak.linux_peak_rss(invalid)
+
     def test_short_and_duration_boundary(self):
         for lost in (True, False):
             short = audit(records(lost=lost))
