@@ -31,10 +31,10 @@ def equal_rows(actual, expected, ordered):
     return left == right if ordered else Counter(left) == Counter(right)
 
 
-def compare(steps, replies):
+def compare(steps, replies, *, first_id=1):
     if len(steps) != len(replies):
         return "difference", "wrong number of replies"
-    for i, (step, reply) in enumerate(zip(steps, replies), 1):
+    for i, (step, reply) in enumerate(zip(steps, replies), first_id):
         if (not isinstance(reply, dict) or type(reply.get("id")) is not int
                 or reply["id"] != i or type(reply.get("ok")) is not bool):
             return "difference", f"malformed envelope at {i}"
@@ -92,6 +92,51 @@ def replay(command, steps, timeout, reference=False):
     return result
 
 
+def c07_observation(result):
+    """Report the write and the following read even if compare stopped on the write."""
+    replies = result.get("replies", [])
+    stage = count = None
+    if len(replies) >= 3:
+        write = replies[2]
+        if isinstance(write, dict) and type(write.get("id")) is int and write["id"] == 3:
+            if write.get("ok") is True:
+                stage = "accepted"
+            elif (write.get("ok") is False and isinstance(write.get("stage"), str)
+                  and isinstance(write.get("error"), str) and write["error"]):
+                stage = write["stage"]
+    if len(replies) >= 4:
+        check = replies[3]
+        if (isinstance(check, dict) and type(check.get("id")) is int and check["id"] == 4
+                and check.get("ok") is True and check.get("more") is False
+                and check.get("columns") == ["n"]):
+            rows = check.get("rows")
+            if (isinstance(rows, list) and len(rows) == 1
+                    and isinstance(rows[0], list) and len(rows[0]) == 1
+                    and type(rows[0][0]) is int):
+                count = rows[0][0]
+    return dict(write=stage, countAfter=count)
+
+
+def c07_summary(row):
+    check = row["parameterCheck"]
+    parts = [f"缺参主键预期 {check['expected']}"]
+    for key, name in (("candidate", "候选"), ("reference", "原版")):
+        if key in check:
+            observed = check[key]
+            count = observed["countAfter"]
+            parts.append(f"{name} {observed['write'] or '?'}，写后 {count if count is not None else '?'} 行")
+    if (check["expected"] == "bind" and row["candidate"]["status"] == "pass"
+            and check["candidate"] == dict(write="bind", countAfter=0)
+            and check.get("reference") == dict(write="constraint", countAfter=0)):
+        parts.append("双方均拒绝写入，差异在拒绝阶段")
+    elif row["status"] != "pass":
+        for key in ("candidate", "reference"):
+            result = row.get(key, {})
+            if result.get("status") not in ("pass", None):
+                parts.append(result.get("reason") or result["status"])
+    return "，".join(parts)
+
+
 def direct(case, runner, reference, timeout, null_parameters=False):
     scenarios = NULL_PARAMETERS if null_parameters else SCENARIOS
     steps = [op("open"), *scenarios[case], op("close")]
@@ -112,6 +157,11 @@ def direct(case, runner, reference, timeout, null_parameters=False):
         # and physical IDs are not projected into the compared columns.
         if result["status"] == "pass" and baseline["status"] != "pass":
             result.update(status=baseline["status"], reason="reference did not meet fixture")
+    if case == "C07":
+        result["parameterCheck"] = dict(expected=steps[2].errors[0],
+                                        candidate=c07_observation(candidate))
+        if reference:
+            result["parameterCheck"]["reference"] = c07_observation(baseline)
     return result
 
 
@@ -229,6 +279,8 @@ def main():
             json.dump(report, out, indent=2, ensure_ascii=False, allow_nan=False)
     for case, row in report["cases"].items():
         detail = row.get("reason") or row.get("candidate", {}).get("reason", "")
+        if "parameterCheck" in row:
+            detail = c07_summary(row)
         print(case, row["name"], row["status"], detail[:200])
     print("M1", report["counts"], "core", report["corePassed"], "/ 10")
     expected = set(args.cases or REGISTRY)

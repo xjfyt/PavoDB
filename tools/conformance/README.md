@@ -1,7 +1,7 @@
 # M1 差分与验收工具
 
 > **维护提示** — 变更输入、对照版本或判定方式时更新
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-26
 
 ## 一、运行
 
@@ -20,7 +20,42 @@ python3.11 -m venv .local/oracle
 
 ## 二、两种参数约定
 
+### 1、复核 C07
+
 默认 `C07` 要求缺少主键参数在绑定阶段拒绝。附加 `--null-parameters` 时，直接查询组在候选 `open` 中设置 `missingParametersAsNull:true`，原版仍使用自身默认行为。`C07` 切换为独立预期，要求两个引擎均在约束阶段拒绝写入并保持零行，随后检查可空字段、`IS NULL` 和 `coalesce` 的缺参与显式空值。报告的 `directParameterPolicy` 和 `candidateOpen` 记录配置。此选项不会改变外部迁移、故障和宿主套件。不得合并两套结果或把一个阶段降格为另一阶段。
+
+对 `CREATE (:V {id:$missing})`，默认 PavoDB 先报 `bind`，Kuzu 0.11.1 和 Ladybug 0.21.2 均报 `constraint`。双方都拒绝写入，随后计数均为 0。这是主矩阵中[严格模式 39/40 与显式兼容模式 40/40](../../docs/08-progress/04-m2-integration.md)的差异。控制台及报告的 `cases.C07.parameterCheck` 分别列出拒绝阶段及写后计数，缺失的证据记为 `?` 或 JSON null。下面两次局部复核只执行 C07，预期退出码依次为 1、0，另 39 项保持未运行。
+
+```bash
+out=$(mktemp -d)
+.local/oracle/bin/python tools/conformance/run.py --runner target/release/pavo-runner --reference kuzu --cases C07 --report "$out/strict.json"
+.local/oracle/bin/python tools/conformance/run.py --runner target/release/pavo-runner --reference kuzu --cases C07 --null-parameters --report "$out/null.json"
+```
+
+### 2、逐项检查参数与预编译
+
+[参数探针](parameter_policies.py)的 `parameter-policies-v1` 单列 3 组正对照和 10 组边界序列，独立于 M1。每组在临时库中分别执行严格和兼容策略。PavoDB 走两条路径，`direct` 重发文本，`prepared` 调用一次 `prepare`，校验新进程的首个句柄为 1，用该句柄依次传入不同参数，最后释放。建表和写后复查始终使用文本。原版按[既有驱动](reference.py)直接执行相同请求一次，以同一组回复分别核对两套预期。这里没有测试原版的预编译接口。
+
+```bash
+out=$(mktemp -d)
+python3 tools/conformance/parameter_policies.py --runner target/release/pavo-runner --report "$out/candidate.json"
+uv run --offline --python 3.11 --with kuzu==0.11.1 --with ladybug==0.21.2 python tools/conformance/parameter_policies.py --runner target/release/pavo-runner --reference kuzu ladybug --report "$out/pair.json"
+```
+
+第二条命令需要本地已缓存的固定版本包，也可使用第一节的隔离环境。Windows 用新的本地报告路径和 `target/release/pavo-runner.exe`。仅运行候选且通过时返回 0。有任何差异、版本不符、执行失败或超时均返回非零。控制台逐组显示结果和首个差异。报告保留 `suiteSha256`、`runnerSha256`、`inputs`、`cases` 中的原始答复及 `reference.<引擎>.checks.<策略>.differences`。原版的 `complete` 只表示已取到版本确认和回复，逐项结果以 `checks` 为准。
+
+Windows x64、Python 3.11.13 实测如下。三组正对照均通过，涵盖参数齐全、同一参数多次引用和显式 NULL 后重绑。两条候选路径也都满足各自的边界断言。下表摘录部分边界输入，略去别名和辅助列。缺参指没有传入对应键。兼容策略会把含缺参的整个表达式替换成 NULL，写入可空字段时可能清空已有值。
+
+| 输入 | PavoDB 严格 | PavoDB 显式兼容 | Kuzu 0.11.1 | Ladybug 0.21.2 |
+|---|---|---|---|---|
+| `SET v.note=$x` 缺参，原值为 `saved` | `bind`，保留原值 | 清空 | 清空 | 清空 |
+| `RETURN $x IS NULL` 缺参 | `bind` | NULL | NULL | NULL |
+| `RETURN $x IS NULL` 显式传入 NULL | true | true | true | true |
+| `RETURN $x,$y` 只传 `x=17` | `bind` | `[17,null]` | `[17,null]` | `bind` |
+| `RETURN 7` 传入未使用的 `extra=42` | 7 | 7 | `bind` | 7 |
+| `RETURN $x+$x` 显式传入 NULL | NULL | NULL | 空串 | 空串 |
+
+### 3、其他表达式
 
 [表达式探针](expressions.py) 默认单列 40 条 UNION 及函数用例。`--suite conditional` 独立比较 10 条 CASE、三值逻辑、IN 和大整数样例，不计入默认分母。Python 原版驱动对整型求和可能返回 Decimal，参考进程仅将标度为零且在 INT128 范围内的此类值无损转为 JSON 整数，未验证跨引擎原生列类型相同。每条比较列别名、值和多重集。候选或原版任一不满足预期就计为差异并以非零状态退出，包括原版没有的函数和参数形式。使用同一隔离环境运行。
 
