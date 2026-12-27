@@ -367,6 +367,11 @@ impl StorageBackend for Payload {
 }
 
 #[cfg(test)]
+pub(super) fn test_payload(path: &Path) -> Result<impl StorageBackend> {
+    maintenance_payload(path)
+}
+
+#[cfg(test)]
 pub(super) fn make_legacy(path: &Path, graph: &Graph) -> Result<()> {
     let mut file = File::create_new(path).map_err(storage)?;
     file.write_all(MAGIC).map_err(storage)?;

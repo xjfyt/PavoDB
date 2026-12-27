@@ -5,6 +5,9 @@ use redb::{TableDefinition, TableHandle};
 use std::fs;
 use std::process::{self, Command};
 
+#[path = "point_io.rs"]
+mod point_io;
+
 fn seed(path: &Path, constrained: bool) -> Result<()> {
     let mut tx = Store::create_new(path)?.begin()?;
     let g = tx.graph();

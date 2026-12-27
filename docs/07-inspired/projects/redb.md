@@ -1,7 +1,7 @@
 # redb
 
 > **维护提示** — 候选版本与提交策略变化时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、试验依据
 
@@ -21,4 +21,8 @@
 
 2026-12-26 分别对照 redb 5.0.1 锁定源码中的 [`range`](https://github.com/cberner/redb/blob/5b78ec8227d473b9db7cc85e91befc460df82c98/src/table.rs#L514-L549) 和 [`lower_bound`](https://github.com/cberner/redb/blob/5b78ec8227d473b9db7cc85e91befc460df82c98/src/table.rs#L555-L573)。前者用于[比较分组阈值](../../09-archive/plans/2026-12-26-next-experiments.md)。后者的包含式下界允许从预期的第一个键开始读取，适合已经按端点、边编号排序的批次。
 
-PavoDB 的[关系核对](../../../prototypes/storage/src/index/audit.rs)只在同一批次同一方向的连续多键组中推进游标。一次下界定位不能证明预期键存在，仍要逐项比对完整键、检查总数、响应取消。意外键或到达表尾时对当前项重新做精确查找，保留原缺失诊断。独立端点、宽键和稠密顺扫另走原有路径。[两套平台的分组实测](../../08-progress/18-audit-and-pagination.md)区分批内端点出现次数、文件分布与进程耗时。这些结果不适用于未测的存储引擎或数据布局。
+在 `06ab0b8` 中，[关系核对](../../../prototypes/storage/src/index/audit.rs)先在同一批次、同一方向上沿排序后的完整二元组连续推进，允许相邻端点不同。每项比对完整键、核对总数并响应取消。遇到意外键或表尾，精确回查当前项并保留原缺失诊断。本方向本批余下的部分再按同端点分组核查，单键做点查。压缩与全宽键均适用。稠密顺扫另走原有路径。[两套平台的分组实测](../../08-progress/18-audit-and-pagination.md)区分批内端点出现次数、文件分布与进程耗时。这些结果不适用于未测的存储引擎或数据布局。
+
+## 五、按写入位置验证提交和关闭
+
+2026-12-27 对照 redb 5.0.1 的 [StorageBackend](https://github.com/cberner/redb/blob/5b78ec8227d473b9db7cc85e91befc460df82c98/src/db.rs#L68-L84)。[点写测试](../../../prototypes/storage/src/tests/point_io.rs)在 PavoDB 自有文件后端外记录对 `write`、`set_len`、`sync_data` 的调用，在选中位置模拟错误。相同的同步操作可能发生在扩容、提交或关闭期间，不能用调用名判定是否收到成功回执。准备阶段在另一份副本上先试算到回滚，成功路径和各故障路径分开核对。验收规则见[快照与并发](../../../prototypes/storage/TRANSACTIONS.md)。没有修改 redb 或生产后端的持久性。

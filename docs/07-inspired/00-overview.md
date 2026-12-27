@@ -1,7 +1,7 @@
 # 外部项目借鉴台账
 
 > **维护提示** — 对照版本、调研结果或实际采用内容变化时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、来源与边界
 
@@ -14,6 +14,8 @@
 | Rust 语言、执行和存储 | [HelixDB](projects/helixdb.md) · [Relate](projects/relate.md) · [redb](projects/redb.md) |
 | 查询对照与验收 | [openCypher](projects/opencypher.md) · [Neo4j](projects/neo4j.md) · [PostgreSQL 与 pgvector](projects/postgresql.md) · [Apache Jena](projects/jena.md) |
 | 可视化与桌面工具 | [AtlasGraph](projects/atlasgraph.md) |
+
+[SQLite 的逐次 I/O 失败测试](projects/sqlite.md)与 [redb 的文件后端接口](projects/redb.md)用于本仓的[点写故障复验](../../prototypes/storage/src/tests/point_io.rs)。
 
 ## 二、证据使用
 
