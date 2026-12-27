@@ -187,3 +187,14 @@ python3 tools/bench/compare_audit.py \
 - 每份样本、输入标记或结果行须为单个 UTF-8 JSON 对象。任一层解码后重名、非有限数值或无法编码为 UTF-8 的转义文本都会导致解析失败。
 - 这些固定结构最多允许 128 层对象和数组，根对象计一层，为汇总报告的外层结构保留编码空间。这个上限只约束测量工具的输入。
 - 审计进程已返回时，失败报告保留该进程的资源记录及之前的有效样本。解析失败的结果不放入报告，不生成成功汇总。工作负载在准备阶段收到无效输出时不发布输入标记。
+
+## 十二、核对精确检索输出
+
+[检索对照](compare_retrieval.py)只调用可信的本地 `pavo` 默认特性构建，在内存中生成 160 个节点和 152 条关系。无需单独启动服务。单程序模式用固定预期核对 `rag.search` 的同分排序、来源配额和前缀，`rag.context` 的种子及路径，以及 `rag.global` 的社区与成员。每个过程覆盖 64 组成功和 14 组预期错误。两种调用都要求新报告路径。
+
+```bash
+python3 tools/bench/compare_retrieval.py --cli target/release/pavo --report retrieval.json
+python3 tools/bench/compare_retrieval.py --baseline "$old" --candidate "$new" --report retrieval-diff.json
+```
+
+双程序模式要求文件摘要不同，并逐项比对退出码、标准输出和错误输出。报告保留程序和脚本摘要、已核对的用例数与每个过程的输出摘要。检查结束后重新核对程序摘要。请给 `old` 和 `new` 指定两个独立的程序副本，避开 Cargo 正在写入的目录。通过返回 0，检查失败返回 1，参数错误返回 2。静态索引的召回、耗时和重开仍用第八节单独测量。
