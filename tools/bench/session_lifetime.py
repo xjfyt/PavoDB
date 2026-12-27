@@ -59,17 +59,23 @@ def check_limits(seconds, interval, batch):
 def cache_sample(stats, revision, batches, previous):
     # The initial ALL succeeds. Each write reuses it for cancellation and
     # exhaustion, then reads POINT on two versions. Each batch ends with ALL.
+    return checked_cache(stats, previous, entries=2 if revision else 1,
+                         lookups=1 + 4 * revision + batches)
+
+
+def checked_cache(stats, previous, *, entries, lookups):
+    """The two endurance probes have different lookup schedules but never evict."""
     keys = {"entries", "bytes", "hits", "misses", "skipped", "evictions", "maxEntries", "maxBytes"}
     require(type(stats) is dict and set(stats) == keys and all(integer(v) for v in stats.values()),
             "missing or malformed cache counters")
-    n = 2 if revision else 1
     require(stats["maxEntries"] == 16 and stats["maxBytes"] == 2**20
-            and stats["entries"] == stats["misses"] == n
-            and stats["hits"] == 1 + 4 * revision + batches - n
+            and stats["entries"] == stats["misses"] == entries
+            and stats["hits"] == lookups - entries
             and stats["skipped"] == stats["evictions"] == 0, "unexpected reuse or eviction")
     require(0 < stats["bytes"] <= stats["maxBytes"]
-            and (previous is None or (stats["bytes"] > previous["bytes"] if batches == 1
-                                     else stats["bytes"] == previous["bytes"])),
+            and (previous is None or (stats["bytes"] > previous["bytes"]
+                                      if entries > previous["entries"]
+                                      else stats["bytes"] == previous["bytes"])),
             "unexpected cache occupancy")
     return stats
 

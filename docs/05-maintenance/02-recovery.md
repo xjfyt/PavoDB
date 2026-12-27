@@ -1,6 +1,6 @@
 # 升级、回退与恢复演练
 
-> **对应代码** — [模式迁移](../../crates/pavodb/src/migration.rs) · [变更账本](../../crates/pavodb-knowledge/src/ledger.rs) · [双路径演练](../../tools/bench/recovery_drill.py) · [连续恢复](../../tools/bench/soak.py) · [离线复核](../../tools/bench/verify_soak.py) · [会话复用](../../tools/bench/session_lifetime.py)
+> **对应代码** — [模式迁移](../../crates/pavodb/src/migration.rs) · [变更账本](../../crates/pavodb-knowledge/src/ledger.rs) · [双路径演练](../../tools/bench/recovery_drill.py) · [连续恢复](../../tools/bench/soak.py) · [离线复核](../../tools/bench/verify_soak.py) · [会话复用](../../tools/bench/session_lifetime.py) · [并发读取](../../tools/bench/shared_readers.py)
 > **维护提示** — 文件格式、确认点、索引策略、授权或恢复目标变化时重做冷副本、丢失回执和切换后回退验证
 > **最后验证** — 2026-12-27
 
@@ -100,9 +100,22 @@ python tools/bench/session_lifetime.py --cli target/release/pavo --report cached
 
 普通运行结束会自动复核。`--verify` 只读报告和程序文件，检查摘要、运行身份、批次顺序、时长、关闭与重开结果。缺行、计量不足、非零关闭或意外追加均返回非零。单轮间隔超过计划暂停加 60 秒、等待少于应有值超过 50 毫秒或墙钟与单调时钟相差超过 5 秒也需调查。这里只验证同一客户端串行复用，不能替代上一节的中断恢复、24 小时验收或并发负载。
 
-## 八、提前结束长测
+## 八、两个只读进程共享一个文件
 
-两种驱动都可在启动时指定 `--stop-file`。为每次运行新建专属目录，报告和停止标记使用两个不同的文件名。标记的父目录必须存在，标记本身在启动前必须不存在。不要让其他任务复用这个目录。未指定标记路径时仍按计划运行。
+用[双读演练](../../tools/bench/shared_readers.py)检查分页等待是否影响另一个会话。驱动只创建一份三节点临时图，不接收用户库。Windows 和 Linux 使用与单写演练相同的计时及进程计数来源。以下命令分别运行和离线复核。
+
+```bash
+python tools/bench/shared_readers.py --cli target/release/pavo --report readers.jsonl --seconds 20 --interval 2
+python tools/bench/shared_readers.py --cli target/release/pavo --report readers.jsonl --verify
+```
+
+两个进程分别只读打开同一文件，开启语句缓存并先查一次全图。第一个会话读到第一页后暂停确认。第二个会话先按主键读取，再以一步预算扫描并得到预期的预算错误。第一个会话取消分页，两端分别带不同参数点查。每轮交换一次角色，两个方向都完成才计一轮。
+
+第 `n` 轮结束后，两个进程都应只审计一次、各有两次未命中及 `5n−1` 次命中。交换前两端命中数应相差一。每次采样都核对两端的进程身份、缓存占用、句柄数、内存峰值、单调时间与墙钟、文件摘要。报告中的 `cancelled` 与 `exhausted` 分别累计两端的次数。两端正常关闭后，用新进程重开核对完整内容和原件摘要。该演练不覆盖写者并发、吞吐量或崩溃恢复。
+
+## 九、提前结束长测
+
+连续恢复、单写进程和双读演练都可在启动时指定 `--stop-file`。为每次运行新建专属目录，报告和停止标记使用两个不同的文件名。标记的父目录必须存在，标记本身在启动前必须不存在。不要让其他任务复用这个目录。未指定标记路径时仍按计划运行。
 
 ### 1、发出停止请求
 
@@ -115,7 +128,7 @@ python tools/bench/session_lifetime.py --cli target/release/pavo --report drill-
 
 确认报告已开始写入后，在另一终端的同一工作目录创建对应的空文件。例如提前结束第一项时，在 Bash 运行 `touch drill-a/stop`，在 PowerShell 运行 `New-Item -ItemType File -Path drill-a/stop`。第二项使用 `drill-b/stop`。保留标记直到驱动退出。工具只检查普通文件是否出现，不读取内容，不删除标记。不要用目录或符号链接代替。
 
-第一轮一定会开始。驱动在每轮完成后检查标记，轮间暂停时每次等待至多 200 毫秒再查。正在进行的写入、故障注入及恢复仍按原流程完成。实际停止时间还取决于本轮耗时、调度和清理。连续恢复须核实本轮已确认状态和冷备，单写进程须完成整批、采样、正常关闭并由只读进程重开核对。收尾失败不能记为已停止。强制结束进程可能只留下部分记录。
+第一轮一定会开始。驱动在每轮完成后检查标记，轮间暂停时每次等待至多 200 毫秒再查。正在进行的写入、故障注入及恢复仍按原流程完成。实际停止时间还取决于本轮耗时、调度和清理。连续恢复须核实本轮已确认状态和冷备，单写进程须完成整批、采样、正常关闭并由只读进程重开核对。双读演练须完成两个方向的查询并通过关闭与重开核对。收尾失败不能记为已停止。强制结束进程可能只留下部分记录。
 
 ### 2、复核终态
 
@@ -131,4 +144,4 @@ python tools/bench/session_lifetime.py --cli target/release/pavo --report drill-
 | `insufficient` | 2 | 连续恢复本身完成，但不满足 `--require-24h` |
 | `stopped` | 3 | 驱动看到了停止标记并完成收尾，未计入验收通过数 |
 
-两种驱动收到标记并成功收尾时也返回 3，终态含 `stopReason="stop-file"`。即使最后一轮恰好跨过请求时长，只要驱动在写终态前的检查中已发现标记，就保留 `stopped`。连续恢复的 `completed24h` 始终为假，不能凭结束时间认定达标。单写进程的 `elapsedSeconds` 只计到最后一次完整采样。复核不需要标记文件，也不接受把多份记录拼成一次长测。
+两种驱动收到标记并成功收尾时也返回 3，终态含 `stopReason="stop-file"`。即使最后一轮恰好跨过请求时长，只要驱动在写终态前的检查中已发现标记，就保留 `stopped`。连续恢复的 `completed24h` 始终为假，不能凭结束时间认定达标。单写进程和双读演练的 `elapsedSeconds` 只计到最后一次完整采样。复核不需要标记文件，也不接受把多份记录拼成一次长测。
