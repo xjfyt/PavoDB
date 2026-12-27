@@ -4,10 +4,12 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -183,6 +185,55 @@ def measure(command, cwd, plan, report, timeout):
             raise
 
 
+def mark_sparse(copy):
+    """Opt in on a new, private Windows clone only. Never modify a fixture."""
+    require(sys.platform == "win32", "sparse copy requires Windows")
+    before = copy.lstat()
+    require(copy.name == "clone.pavo" and stat.S_ISREG(before.st_mode)
+            and before.st_nlink == 1 and not before.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            "expected a private regular clone")
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    require(system.is_absolute(), "missing Windows system directory")
+    subprocess.run([system / "fsutil.exe", "sparse", "setflag", copy], cwd=system,
+                   stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
+    after = copy.lstat()
+    require(os.path.samestat(before, after) and stat.S_ISREG(after.st_mode)
+            and after.st_nlink == 1 and not after.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and after.st_file_attributes & stat.FILE_ATTRIBUTE_SPARSE_FILE,
+            "cannot confirm sparse clone")
+
+
+def reopen(cli, database, initial, timeout):
+    """Recheck the durable values on a fresh, read-only handle outside the timer."""
+    before = fingerprint(database)
+    frames = [dict(op="info")]
+    for key in (1, 2, 3):
+        frames.append(dict(op="query", query=disk_session.POINT, params={"id": key}))
+        frames.append(dict(op="next"))
+    script = "".join(json.dumps(f, separators=(",", ":")) + "\n" for f in frames)
+    command = [cli, "--disk-session", database, "--max-graph-bytes", "4294967296"]
+    process, raw, error = meter.execute(command, database.parent, script=script, timeout=timeout)
+    require("timeoutSeconds" not in process and process["exit"] == 0, "read-only reopen failed")
+    require(not error and process["streamFileBytes"]["stderr"] == 0, "diagnostics on reopen")
+    require(0 < process["peakRssBytes"] <= 128 * 2**20, "invalid reopen peak RSS")
+    lines = raw.split(b"\n")
+    require(len(lines) == 8 and lines[-1] == b"" and all(0 < len(s) < FRAME for s in lines[:-1]),
+            "unexpected reopen frames")
+    info, *rows = map(read_object, lines[:-1])
+    expected = {k: initial[k] for k in ("nodes", "edges", "logicalBytes")}
+    expected.update(type="done", writable=False, hasIndexes=True, audits=1,
+                    pinnedRevision=None, revision=0)
+    exact({k: info[k] for k in expected}, expected, "new read-only owner")
+    for k in (1, 2, 3):
+        score = 1_000_000 + k + (100 if k <= 2 else 0)
+        exact(rows[2 * k - 2], dict(type="batch", columns=["id", "score"], rows=[[k, score]]),
+              f"reopened node {k}")
+        exact(rows[2 * k - 1], dict(type="done", revision=0), "reopened terminal")
+    exact(fingerprint(database), before, "file changed on read-only reopen")
+    return dict(fileSha256=before, outputSha256=hashlib.sha256(raw).hexdigest(),
+                process=process, verifiedNodes=3)
+
+
 def run(args, report):
     spec = signature(args.scale, args.distribution)
     cli = args.cli.resolve(strict=True)
@@ -195,17 +246,25 @@ def run(args, report):
     exact(read_object(marker.read_bytes()), before, "fixture")
     report.update(fixture=before, cliSha256=fingerprint(cli), markerSha256=fingerprint(marker),
                   limitBytes=128 * 2**20, statementCache=args.statement_cache,
-                  pinWrites=args.pin_writes)
+                  pinWrites=args.pin_writes, sparseCopy=args.windows_sparse_copy,
+                  verifyReopen=args.verify_reopen or args.windows_sparse_copy)
     report["limitContext"] = install(report["limitBytes"])
     try:
         with tempfile.TemporaryDirectory(dir=root, prefix="latency-") as tmp:
             db = Path(tmp) / "clone.pavo"
             shutil.copyfile(source, db)
+            if args.windows_sparse_copy:
+                mark_sparse(db)
             exact(state(db, spec), before, "private copy")
             cmd = [cli, "--disk-session", db, "--write", "--max-graph-bytes", "4294967296"]
             if args.statement_cache:
                 cmd.append("--statement-cache")
             measure(cmd, tmp, build_plan(spec, args.pin_writes), report, args.timeout)
+            if report["verifyReopen"]:
+                report["reopen"] = reopen(cli, db, report["initial"], args.timeout)
+            if args.windows_sparse_copy:
+                require(db.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_SPARSE_FILE,
+                        "sparse attribute lost")
     finally:
         report["sourceUnchanged"] = state(source, spec) == before
         report["markerUnchanged"] = fingerprint(marker) == report["markerSha256"]
@@ -225,8 +284,14 @@ def main(argv=None):
     parser.add_argument("--statement-cache", action="store_true")
     parser.add_argument("--pin-writes", type=int, default=100, metavar="N",
                         help="release snapshot after N writes (0..100, default 100)")
+    parser.add_argument("--verify-reopen", action="store_true",
+                        help="check both updated keys and one control after a read-only reopen")
+    parser.add_argument("--windows-sparse-copy", action="store_true",
+                        help="mark the private Windows clone sparse, then also verify the reopen")
     parser.add_argument("--timeout", type=int, default=900, help="whole CLI session in seconds")
     args = parser.parse_args(argv)
+    if args.windows_sparse_copy and sys.platform != "win32":
+        parser.error("--windows-sparse-copy requires Windows")
     if not 0 <= args.pin_writes <= 100:
         parser.error("--pin-writes must be 0..100")
     commit = args.revision or revision()

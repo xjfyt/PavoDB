@@ -230,12 +230,107 @@ class Latency(unittest.TestCase):
                 target = {"sourceUnchanged": db, "markerUnchanged": marker, "cliUnchanged": cli}[field]
                 report = {}
                 args = SimpleNamespace(scale="small", distribution="uniform", cli=cli,
-                                       workspace=root, statement_cache=False, pin_writes=100, timeout=10)
+                                       workspace=root, statement_cache=False, pin_writes=100, timeout=10,
+                                       verify_reopen=False, windows_sparse_copy=False)
                 with patch.object(latency, "install", return_value="mock"), \
                         patch.object(latency, "measure", side_effect=lambda *a: target.write_bytes(b"new")), \
                         self.assertRaises(Failure):
                     latency.run(args, report)
                 self.assertIs(report[field], False)
+
+    def test_reopen_checks_both_changes_control_and_fresh_session(self):
+        initial = dict(nodes=100, edges=1000, logicalBytes=10000)
+        info = dict(initial, type="done", revision=0, pinnedRevision=None, hasIndexes=True,
+                    audits=1, writable=False)
+        replies = [info]
+        for k, score in enumerate((1_000_101, 1_000_102, 1_000_003), 1):
+            replies += [dict(type="batch", columns=["id", "score"], rows=[[k, score]]),
+                        dict(type="done", revision=0)]
+        frames = list(map(encode, replies))
+        metrics = dict(exit=0, peakRssBytes=4096, streamFileBytes={"stderr": 0})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(latency.meter, "execute") as worker:
+            db = Path(tmp) / "clone.pavo"
+            db.write_bytes(b"closed")
+            worker.return_value = metrics, b"".join(frames), ""
+            actual = latency.reopen("cli", db, initial, 60)
+            self.assertEqual(actual["verifiedNodes"], 3)
+            self.assertEqual(actual["fileSha256"], hashlib.sha256(b"closed").hexdigest())
+            argv, directory = worker.call_args.args
+            self.assertEqual(directory, db.parent)
+            self.assertEqual(argv, ["cli", "--disk-session", db, "--max-graph-bytes", "4294967296"])
+            sent = list(map(json.loads, worker.call_args.kwargs["script"].splitlines()))
+            self.assertEqual([f["op"] for f in sent], ["info"] + ["query", "next"] * 3)
+            self.assertEqual([f["params"]["id"] for f in sent[1::2]], [1, 2, 3])
+            for pos, field, value in ((0, "writable", True), (0, "revision", 100),
+                                      (1, "rows", [[1, 1_000_001]]), (3, "rows", [[2, 1_000_002]]),
+                                      (5, "rows", [[3, 1_000_103]]), (6, "revision", False)):
+                trial = frames.copy()
+                trial[pos] = encode(dict(replies[pos], **{field: value}))
+                worker.return_value = metrics, b"".join(trial), ""
+                with self.subTest(pos=pos, field=field), self.assertRaises(Failure):
+                    latency.reopen("cli", db, initial, 60)
+            raw = b"".join(frames)
+            for wrong in (raw[:-1], raw + b"\n", raw.replace(b'"rows":', br'"r\u006fws":[],"rows":', 1)):
+                worker.return_value = metrics, wrong, ""
+                with self.assertRaises((ValueError, Failure)):
+                    latency.reopen("cli", db, initial, 60)
+            for m in (dict(metrics, exit=1), dict(metrics, timeoutSeconds=60),
+                      dict(metrics, streamFileBytes={"stderr": 1}), dict(metrics, peakRssBytes=2**29)):
+                worker.return_value = m, raw, ""
+                with self.assertRaises(Failure):
+                    latency.reopen("cli", db, initial, 60)
+
+            def changed(*args, **kwargs):
+                db.write_bytes(b"new")
+                return metrics, raw, ""
+
+            worker.side_effect = changed
+            with self.assertRaises(Failure):
+                latency.reopen("cli", db, initial, 60)
+
+    def test_sparse_flag_rejects_links_wrong_file_and_unverified_result(self):
+        def entry(flags=0, inode=1, links=1):
+            return SimpleNamespace(st_mode=0o100600, st_nlink=links, st_dev=1, st_ino=inode,
+                                   st_file_attributes=flags)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(latency.sys, "platform", "win32"), \
+                patch.dict(latency.os.environ, SystemRoot=tmp), \
+                patch.object(latency.subprocess, "run") as call, patch.object(Path, "lstat") as meta:
+            path = Path(tmp) / "clone.pavo"
+            sparse = latency.stat.FILE_ATTRIBUTE_SPARSE_FILE
+            for target, old in ((path, entry(links=2)), (path, entry(latency.stat.FILE_ATTRIBUTE_REPARSE_POINT)),
+                                (path.with_name("graph.pavo"), entry())):
+                meta.return_value = old
+                with self.assertRaises(Failure):
+                    latency.mark_sparse(target)
+            call.assert_not_called()
+            meta.side_effect = [entry(), entry(sparse)]
+            latency.mark_sparse(path)
+            self.assertEqual(call.call_args.args[0], [Path(tmp) / "System32/fsutil.exe",
+                                                      "sparse", "setflag", path])
+            self.assertTrue(call.call_args.kwargs["check"])
+            for after in (entry(), entry(sparse, inode=2), entry(sparse, links=2),
+                          entry(sparse | latency.stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+                meta.side_effect = [entry(), after]
+                with self.assertRaises(Failure):
+                    latency.mark_sparse(path)
+            meta.side_effect = [entry()]
+            call.side_effect = subprocess.CalledProcessError(1, "fsutil")
+            with self.assertRaises(subprocess.CalledProcessError):
+                latency.mark_sparse(path)
+
+    def test_invalid_pin_or_platform_does_not_create_a_report(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(latency.sys, "platform", "linux"), \
+                patch.object(latency, "install") as install, redirect_stderr(io.StringIO()):
+            out = Path(tmp) / "never.json"
+            args = ["--workspace", tmp, "--scale", "small", "--distribution", "uniform",
+                    "--report", str(out), "--revision", "a" * 40]
+            for bad in (["--pin-writes", "-1"], ["--pin-writes", "101"], ["--windows-sparse-copy"]):
+                with self.subTest(options=bad), self.assertRaises(SystemExit) as exc:
+                    latency.main(args + bad)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertFalse(out.exists())
+            install.assert_not_called()
 
     def test_timeout_preserves_source_and_failure_report(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -191,6 +191,36 @@ python3 tools/bench/session_latency.py --workspace large-long-tail --scale large
 
 `fileBytes` 在首条状态和每次成功写入回执后读取，`closedFileBytes` 在进程退出后读取。均为文件逻辑长度，不能据此推断实际分配、刷盘量或空闲空间。回执耗时无法直接拆出存储层成本，也不能与一次性喂入整份请求的整场耗时互换。程序、驱动、请求、输出、夹具和标记均保留摘要。报告不含原始帧，重放需保留对应输入和程序。
 
+### 3、关闭后核对数据和 Windows 副本属性
+
+使用 `--verify-reopen` 对闭库后的副本做第二次核对。该步骤在计时窗口外另启一个只读 CLI，独立应用 128 MiB 和 `--timeout` 限制。要求只审计一次、会话版本从 0 开始、没有固定旧版、图的规模不变。检查节点 1、2 都是更新后的值，节点 3 保持原值，并核对重开前后的文件摘要。报告中 `reopen` 单列 `process`、`fileSha256`、`outputSha256` 和 `verifiedNodes`。不要将两次开库的耗时相加后归给写请求。
+
+Windows 可在同一个已经核对的图上分别执行下列命令。两次都使用全程持有快照的默认计划。请换用当前构建的完整路径和提交号。保留足够空间，以便普通副本完成扩容。
+
+```powershell
+python tools/bench/session_latency.py --workspace large-long-tail --scale large --distribution long-tail `
+  --cli $NewCli --revision $NewRev --report ordinary.json --verify-reopen
+python tools/bench/session_latency.py --workspace large-long-tail --scale large --distribution long-tail `
+  --cli $NewCli --revision $NewRev --report sparse.json --windows-sparse-copy
+```
+
+`--windows-sparse-copy` 自动启用只读重开。在临时目录复制出独立的 `clone.pavo` 后，才用系统的 [fsutil sparse setflag](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-sparse) 设置稀疏属性。检查单链接、普通文件、无重解析点和设置前后的文件身份。非 Windows 拒绝这个选项。设置或核验失败时不回退、不提升权限。实验只对本次私有副本生效，原始夹具、数据库默认创建方式和写入协议都保持不变。
+
+`sparseCopy` 与 `verifyReopen` 记录是否请求上述检查。默认都为假。对照同一输入时还要核对提交、程序、计划、计量脚本和请求的摘要，比较 `fileBytes` 及 `reopen.fileSha256`。文件系统、剩余空间和其他任务会影响长尾，按普通和稀疏两种先后顺序分别复测。
+
+### 4、离线复核单场时延
+
+保留与测量时一致的 `disk_session.py` 和 `workload_process.py`，然后执行下列命令。
+
+```bash
+python3 -m unittest discover -s tools/bench -p test_verify_latency.py
+python3 tools/bench/verify_latency.py pinned.json
+```
+
+[复核工具](verify_latency.py)读取一份不超过 2 MiB 的成功报告。用当前计划和计量脚本核对摘要，按分布、规模和释放位置重建请求序列，重算操作数、分类分位和最慢一笔。输出的 `slowestWrite` 从 1 起，并列时取首笔。`writeNs` 以纳秒为单位。另核对进程限制、首末状态、缓存、101 个文件长度样本和可选重开记录。开库时间不能与第二个及后续操作占用的时间相冲突，允许 32 毫秒时钟误差。旧报告同时缺少两个新开关时，按未启用处理。无效报告退出 2。
+
+这是对报告内部一致性的检查。程序、交互驱动、夹具、标记、响应和闭库文件的外部摘要只检查格式。仅凭这些摘要不能验证实际数据、进程身份、稀疏属性或测量经过。需要独立重放时，保留相应提交、工具链与合成输入。
+
 ## 九、按需查询的统计开销
 
 [对照驱动](profile_sessions.py)每次启动独立的 [Rust 进程](../../crates/pavodb/examples/profile_sessions.rs)。输入为前述已验证、已建索引的工作目录。关闭所有写者。开始和结束都对照源文件、生成规则、标记和程序摘要。Windows 的示例路径末尾增加 `.exe`，也可用 `--worker` 指定已构建的文件。
