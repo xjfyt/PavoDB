@@ -2,7 +2,7 @@
 
 > **对应代码** — [固定语料适配器](tck.py) · [合成回归](test_tck.py) · [结果比较](run.py)
 > **维护提示** — 升级语料时重审所有步骤、展开数量和类型，更新校验值与跳过边界
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-27
 
 ## 一、证据边界
 
@@ -52,3 +52,5 @@ python3 tools/conformance/tck.py --checkout "$work/openCypher" --runner target/r
 ```bash
 python3 tools/conformance/tck.py --checkout "$work/openCypher" --runner target/release/pavo-runner --container-values --baseline "$work/m23.json" --report "$work/m23-containers.json"
 ```
+
+同时启用时态与容器扩展后，使用[定点复核](m23-boundaries.md)核对完整报告、重放 34 项已适配差异，再执行逐位置编写的独立对照。独立对照的通过数不计入原报告。
