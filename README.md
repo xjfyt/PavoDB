@@ -118,6 +118,7 @@ fi
 
 | 目的 | 入口 |
 |---|---|
-| 核对候选与平台 | [发行页](https://github.com/xjfyt/PavoDB/releases) · [预览包、差分与恢复](docs/08-progress/17-preview-matrix.md) · [集成复验](docs/08-progress/19-integrated-preview.md) |
+| 核对候选与平台 | [发行页](https://github.com/xjfyt/PavoDB/releases) · [平台、包内程序与中断恢复](docs/08-progress/21-preview-validation.md) · [预览包、差分与恢复](docs/08-progress/17-preview-matrix.md) · [集成复验](docs/08-progress/19-integrated-preview.md) |
 | 评估大图和检索 | [按需查询与试导入](docs/08-progress/15-query-and-import.md) · [检索与语义](docs/08-progress/16-retrieval-and-validation.md) · [开库、准备与分页](docs/08-progress/18-audit-and-pagination.md) |
+| 评估按需点查与写入 | [文件保全、撤权与语义](docs/08-progress/20-storage-and-semantics.md) · [缓存与邻接审计](docs/08-progress/22-cache-and-audit.md) · [快照、慢回执与中断](docs/08-progress/25-write-latency.md) |
 | 追溯演进 | [内核差异](docs/08-progress/05-engine.md) · [K0 至 K8](docs/08-progress/09-knowledge-roadmap.md) · [大图实测](docs/08-progress/11-workload-results.md) · [导入与推理](docs/08-progress/14-import-audit-and-inference.md) · [路线图](docs/09-archive/plans/2026-12-19-roadmap.md) |
