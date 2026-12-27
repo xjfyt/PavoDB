@@ -230,14 +230,17 @@ python3 tools/bench/verify_latency.py pinned.json
 [中断驱动](session_crash.py)从同一组已核对的合成输入开始。它以 128 MiB 单进程限制执行 P1 的前缀，持有版本 0，逐帧核对到目标写入为止。每次只试一个时点。以第 55 笔为例，以下命令分别验证未发送、发送后等待 1 毫秒和已读成功答复。
 
 ```bash
-python3 -m unittest discover -s tools/bench -p test_session_crash.py
-out=$(mktemp -d)
-for trigger in before 1 ack
-do
-  python3 tools/bench/session_crash.py --cli target/release/pavo \
-    --workspace large-long-tail --scale large --distribution long-tail \
-    --write-number 55 --trigger "$trigger" --report "$out/cut-55-$trigger.json" || break
-done
+(
+  python3 -m unittest discover -s tools/bench -p test_session_crash.py || exit "$?"
+  out=$(mktemp -d) || exit "$?"
+  printf '报告目录 %s\n' "$out"
+  for trigger in before 1 ack
+  do
+    python3 tools/bench/session_crash.py --cli target/release/pavo \
+      --workspace large-long-tail --scale large --distribution long-tail \
+      --write-number 55 --trigger "$trigger" --report "$out/cut-55-$trigger.json" || exit "$?"
+  done
+)
 ```
 
 - `--write-number` 取 1 至 100。程序按[会话计划](disk_session.py)选取对应的双键更新。若使用其他构建，显式指定 `--cli` 和对应的完整提交号 `--revision`。报告必须使用新路径。Windows 可另加 `--windows-sparse-copy`，只对本轮新建的私有副本设置稀疏属性。
