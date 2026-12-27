@@ -70,7 +70,7 @@ python tools/semantics/shacl_controls.py --cli target/release/pavo-knowledge --j
 python tools/semantics/run_knowledge.py --release --report "$reports/knowledge-v1.json"
 ```
 
-离线依赖已备齐时可加 `--offline`。脚本锁定 Cargo 依赖，编译前后及执行结束时核对清单和断言文件。每个用例单独执行对应测试二进制，精确匹配名称，并确认一项执行、一项通过、零项忽略。执行器无法构建、缺少进程或超时计为未完整执行。全部通过返回 0，观测到断言差异返回 1，清单无效或缺少必要证据返回 2。分组与摘要见[验收合同](../../docs/06-build/03-core-acceptance.md)。
+离线依赖已备齐时可加 `--offline`，仍会构建并执行测试。脚本锁定 Cargo 依赖，编译前后及执行结束时核对清单和断言文件。仅记录这 38 项所用测试程序的运行前摘要，结束时逐一复查。程序发生变化或无法读取时，该目标已通过的行改记为 `INCOMPLETE`，已有失败项保留。每个用例单独执行对应测试二进制，精确匹配名称，并确认一项执行、一项通过、零项忽略。执行器无法构建、缺少进程或超时计为未完整执行。全部通过返回 0，观测到断言差异返回 1，清单无效或缺少必要证据返回 2。分组与摘要见[验收合同](../../docs/06-build/03-core-acceptance.md)。
 
 ## 四、跨系统知识副本往返
 

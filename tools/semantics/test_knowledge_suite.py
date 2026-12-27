@@ -1,4 +1,5 @@
 """The semantic suite cannot pass by selecting a smaller or changed corpus."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -67,6 +68,61 @@ class FrozenKnowledge(unittest.TestCase):
         for change in (dict(id="S99"), dict(id="S02"), dict(status="SKIP")):
             with patch.dict(rows[0], change), self.assertRaises(suite.Difference):
                 suite.summary(rows)
+
+    def run_with_change(self, target, remove=False, fail=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "report.json"
+            targets = {c["target"]: root / c["target"] for c in self.cases}
+            targets["unused"] = root / "unused"
+            for path in targets.values():
+                path.write_bytes(b"original\r\n")
+
+            def execute(binary, case):
+                self.assertEqual(binary, targets[case["target"]].resolve())
+                if fail and case["id"] == "S01":
+                    raise suite.Difference("test assertion failed")
+                if case["id"] == self.cases[-1]["id"]:
+                    if remove:
+                        targets[target].unlink()
+                    else:
+                        # Binary hashes must not normalize CRLF as source hashes do.
+                        targets[target].write_bytes(b"original\n")
+
+            argv = patch.object(suite.sys, "argv", ["run_knowledge", "--report", str(out)])
+            host = patch.object(suite.platform, "platform", return_value="test")
+            git = patch.object(subprocess, "check_output", return_value="a" * 40)
+            build = patch.object(suite, "build", return_value=targets)
+            run_case = patch.object(suite, "run_case", side_effect=execute)
+            with argv, host, git, build, run_case, patch("builtins.print"):
+                code = suite.main()
+            return code, json.loads(out.read_bytes())
+
+    def test_changed_or_missing_binary_invalidates_only_its_passes(self):
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                code, report = self.run_with_change("model", remove=remove)
+                self.assertEqual((code, report["status"], report["passed"]), (2, "INCOMPLETE", 36))
+                original = hashlib.sha256(b"original\r\n").hexdigest()
+                self.assertEqual(report["binaries"]["model"], original)
+                for row in report["cases"]:
+                    if row["target"] == "model":
+                        self.assertEqual(row["status"], "INCOMPLETE")
+                        self.assertIn("unavailable" if remove else "changed", row["reason"])
+                    else:
+                        self.assertEqual(row["status"], "PASS")
+
+    def test_binary_change_preserves_assertion_failure(self):
+        code, report = self.run_with_change("model", fail=True)
+        self.assertEqual((code, report["status"], report["incomplete"]), (1, "FAIL", 1))
+        first, second = report["cases"][:2]
+        self.assertEqual((first["status"], first["reason"]), ("FAIL", "test assertion failed"))
+        self.assertEqual(second["status"], "INCOMPLETE")
+
+    def test_unused_binary_does_not_affect_results(self):
+        code, report = self.run_with_change("unused", remove=True)
+        self.assertEqual((code, report["status"], report["passed"]), (0, "PASS", 38))
+        self.assertEqual(set(report["binaries"]), {c["target"] for c in self.cases})
 
 
 if __name__ == "__main__":

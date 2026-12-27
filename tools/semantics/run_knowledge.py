@@ -78,7 +78,7 @@ def build(release, offline):
         binary = event.get("executable")
         if binary and event["profile"]["test"]:
             require(name not in targets, f"duplicate test binary {name}")
-            targets[name] = Path(binary).resolve(strict=True)
+            targets[name] = Path(binary)
     return targets
 
 
@@ -108,9 +108,26 @@ def summary(rows):
                 status="FAIL" if failed else "PASS" if passed == COUNT else "INCOMPLETE")
 
 
+def recheck_binaries(report, targets):
+    # A concurrent Cargo build can replace one program shared by several cases.
+    problems = {}
+    for name, before in report["binaries"].items():
+        try:
+            if digest(targets[name]) != before:
+                problems[name] = "test binary changed during the run"
+        except OSError as exc:
+            problems[name] = f"test binary unavailable after the run ({type(exc).__name__})"
+    for row in report["cases"]:
+        if row["status"] == "PASS" and row["target"] in problems:
+            row.update(status="INCOMPLETE", reason=problems[row["target"]])
+            print(row["id"], row["status"], row["reason"], file=sys.stderr, flush=True)
+
+
 def run(report, release, offline):
     cases = frozen()
-    targets = build(release, offline)
+    built = build(release, offline)
+    needed = {case["target"] for case in cases}
+    targets = {key: path.resolve(strict=True) for key, path in built.items() if key in needed}
     report["binaries"] = {key: digest(path) for key, path in targets.items()}
     require(frozen() == cases, "assertions changed while compiling")
     for case in cases:
@@ -128,6 +145,7 @@ def run(report, release, offline):
         row["milliseconds"] = round((time.monotonic() - start) * 1000, 3)
         report["cases"].append(row)
         print(case["id"], row["status"], case["test"], flush=True)
+    recheck_binaries(report, targets)
     require(frozen() == cases, "assertions changed during the run")
 
 
