@@ -23,7 +23,7 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] [--max-open-records N] --copy SOURCE NEW_DIRECTORY
-pavo --disk-session DATABASE [--write] [--profile-open] [--max-graph-bytes N]
+pavo --disk-session DATABASE [--write] [--profile-open] [--statement-cache] [--max-graph-bytes N]
 pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json [--query-steps N] [--query-bytes N]
 pavo --disk-query DATABASE -c QUERY [--explain | --profile [--timing]] [--batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
@@ -37,6 +37,7 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --version            Print package version and exit
   --disk-session       Audited local v2 JSONL session, read-only unless --write
   --profile-open       Include the initial audit in disk-session info replies
+  --statement-cache    Keep parsed disk-session queries (16 entries, 1 MiB)
   --disk-import-preview  Preview one insert-only batch on a closed, indexed v2 file
   --input BATCH.json   UTF-8 object with nodes and edges arrays (4 MiB, 4096 rows total)
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
@@ -295,6 +296,7 @@ impl Options {
                         | "--explain"
                         | "--profile"
                         | "--profile-open"
+                        | "--statement-cache"
                         | "--timing"
                         | "--indexes"
                 )

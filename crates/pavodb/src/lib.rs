@@ -24,7 +24,10 @@ pub use json_input::check_json_integers;
 #[doc(hidden)]
 pub use pavodb_contracts::{unique_json, unique_object};
 mod disk_query;
-pub use disk_query::{DiskOperator, DiskProfile, DiskQuery, DiskReads, DiskTiming, SnapshotQuery};
+pub use disk_query::{
+    DiskCacheStats, DiskOperator, DiskProfile, DiskQuery, DiskReads, DiskStatementCache,
+    DiskTiming, SnapshotQuery,
+};
 mod explain;
 mod migration;
 pub use migration::{

@@ -1,8 +1,8 @@
 //! A measured read must be the read the application actually consumed.
 mod support;
 use pavodb::{
-    Budget, Database, DiskProfile, DiskQuery, DiskReads, Error, Params, PointWriter, RecordReader,
-    Result, StoreOptions, json,
+    Budget, Database, DiskProfile, DiskQuery, DiskReads, DiskStatementCache, Error, Params,
+    PointWriter, RecordReader, Result, StoreOptions, json,
 };
 use std::path::Path;
 
@@ -34,6 +34,234 @@ fn fixture(db: &Path) -> Result<()> {
 
 fn key(n: i64) -> Params {
     Params::from_iter([("key".into(), json!(n))])
+}
+
+#[test]
+fn cached_reads_rebind_every_parameter_and_charge_the_same_successes_and_errors() -> Result<()> {
+    let temp = support::Temp::new();
+    let db = temp.0.join("cached.pavo");
+    fixture(&db)?;
+    let disk = DiskQuery::open(&db)?;
+    let cache = DiskStatementCache::default();
+    let view = disk.with_cache(&cache);
+    let mut extra = key(1);
+    extra.insert("unused".into(), json!([1, 2]));
+    for params in [
+        key(1),
+        key(3),
+        key(i64::MAX),
+        key(i64::MIN),
+        Params::from_iter([("key".into(), json!(null))]),
+        Params::from_iter([("key".into(), json!("2"))]),
+        Params::from_iter([("key".into(), json!(u64::MAX))]),
+        Params::new(),
+        extra,
+    ] {
+        let mut a = DiskProfile::default();
+        let mut b = DiskProfile::default();
+        let expected = disk.profile(HIT, params.clone(), &Budget::default(), &mut a);
+        let actual = view.profile(HIT, params, &Budget::default(), &mut b);
+        assert_eq!(actual, expected);
+        assert_eq!(a, b);
+    }
+    assert_eq!((cache.stats().misses, cache.stats().hits), (1, 8));
+    for query in [
+        HIT,
+        HOPS,
+        "MATCH (n:V) WHERE n.score > $key RETURN n.id ORDER BY n.score DESC LIMIT 2",
+        "MATCH (n:V) RETURN count(*)",
+    ] {
+        let mut a = DiskProfile::default();
+        let mut b = DiskProfile::default();
+        let rows = disk.profile(query, key(1), &Budget::default(), &mut a)?;
+        view.explain(query, key(1), &Budget::default())?;
+        assert_eq!(
+            view.profile(query, key(1), &Budget::new(a.steps, a.bytes), &mut b)?,
+            rows
+        );
+        assert_eq!(a, b);
+        for (steps, bytes) in [(a.steps - 1, a.bytes), (a.steps, a.bytes - 1)] {
+            let mut reference = DiskProfile::default();
+            let expected = disk
+                .profile(query, key(1), &Budget::new(steps, bytes), &mut reference)
+                .unwrap_err();
+            assert_eq!(expected.stage, "budget");
+            assert_eq!(
+                view.profile(query, key(1), &Budget::new(steps, bytes), &mut b)
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(b, reference);
+        }
+        assert_eq!(view.execute(query, key(1), &Budget::default())?, rows);
+    }
+    assert_eq!(cache.stats().entries, 4);
+    assert_eq!(cache.stats().skipped, 0);
+    Ok(())
+}
+
+#[test]
+fn shared_syntax_never_shares_a_read_plan_or_a_callers_budget() -> Result<()> {
+    let temp = support::Temp::new();
+    let db = temp.0.join("shared.pavo");
+    fixture(&db)?;
+    let cache = DiskStatementCache::default();
+    let q = "MATCH (v:V {tag:$tag}) RETURN v.score";
+    let tags = || Params::from_iter([("tag".into(), json!("X"))]);
+    {
+        let disk = DiskQuery::open(&db)?;
+        let view = disk.with_cache(&cache);
+        assert_eq!(
+            view.explain(q, tags(), &Budget::default())?.rows[0][0],
+            "PropertySeek"
+        );
+        std::thread::scope(|scope| -> Result<()> {
+            let jobs = (1..=4)
+                .map(|id| {
+                    let view = &view;
+                    scope.spawn(move || -> Result<()> {
+                        for _ in 0..8 {
+                            let mut report = DiskProfile::default();
+                            let out =
+                                view.profile(HIT, key(id), &Budget::default(), &mut report)?;
+                            assert_eq!(out.rows, [[json!(10 * id)]]);
+                            assert_eq!(report.rows, 1);
+                            assert_eq!(report.operators[0].reads.unwrap().logical, 1);
+                        }
+                        Ok(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            for job in jobs {
+                job.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+    }
+    assert_eq!(cache.stats().entries, 2);
+    assert_eq!(cache.stats().hits + cache.stats().misses, 33);
+    RecordReader::replace_property_indexes(&db, StoreOptions::default(), &[], &Budget::default())?;
+    let disk = DiskQuery::open(&db)?;
+    let hits = cache.stats().hits;
+    assert_eq!(
+        disk.with_cache(&cache)
+            .explain(q, tags(), &Budget::default())?
+            .rows[0][0],
+        "NodeScan"
+    );
+    assert_eq!(cache.stats().hits, hits + 1);
+    Ok(())
+}
+
+#[test]
+fn syntax_cache_bounds_are_independent_and_lru_is_by_exact_text() -> Result<()> {
+    let temp = support::Temp::new();
+    let db = temp.0.join("capacity.pavo");
+    fixture(&db)?;
+    let disk = DiskQuery::open(&db)?;
+    let cache = DiskStatementCache::new(2, usize::MAX);
+    let run = |c: &DiskStatementCache, text: &str| {
+        disk.with_cache(c).execute(text, key(1), &Budget::default())
+    };
+    let first = run(&cache, HIT)?;
+    let bytes = cache.stats().bytes;
+    assert!(bytes > HIT.len());
+    let other = format!(" {HIT}");
+    run(&cache, &other)?;
+    run(&cache, HIT)?;
+    run(&cache, ALL)?;
+    run(&cache, HIT)?;
+    run(&cache, &other)?;
+    let s = cache.stats();
+    assert_eq!((s.entries, s.hits, s.misses, s.evictions), (2, 2, 4, 2));
+    for (n, cap) in [(0, usize::MAX), (16, 0), (16, bytes - 1)] {
+        let tiny = DiskStatementCache::new(n, cap);
+        assert_eq!(run(&tiny, HIT)?, first);
+        assert_eq!((tiny.stats().skipped, tiny.stats().bytes), (1, 0));
+    }
+    let exact = DiskStatementCache::new(usize::MAX, bytes);
+    run(&exact, HIT)?;
+    assert_eq!(run(&exact, &other)?, first);
+    assert_eq!(run(&exact, HIT)?, first);
+    let s = exact.stats();
+    assert_eq!(
+        (s.entries, s.bytes, s.hits, s.skipped, s.evictions),
+        (1, bytes, 1, 1, 0)
+    );
+    run(&exact, &HIT.replace("score AS score", "score AS SCORE"))?;
+    assert_eq!(exact.stats().evictions, 1);
+    assert!(exact.stats().bytes <= bytes);
+    let hot = DiskStatementCache::new(1, usize::MAX);
+    run(&hot, HIT)?;
+    let complex = "MATCH (n:V) RETURN n.score AS score LIMIT CASE WHEN true THEN 1 ELSE 2 END";
+    assert_eq!(run(&hot, complex)?, first);
+    run(&hot, HIT)?;
+    assert_eq!(
+        (hot.stats().hits, hot.stats().skipped, hot.stats().evictions),
+        (1, 1, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn failures_do_not_populate_cache_and_callbacks_can_reenter_it() -> Result<()> {
+    let temp = support::Temp::new();
+    let db = temp.0.join("nested.pavo");
+    fixture(&db)?;
+    let disk = DiskQuery::open(&db)?;
+    let cache = DiskStatementCache::default();
+    let view = disk.with_cache(&cache);
+    for q in [
+        "bad syntax",
+        "MATCH (n:V) SET n.score=1",
+        HIT,
+        "MATCH (n:V) RETURN n UNION MATCH (n:V) RETURN n",
+    ] {
+        assert!(view.execute(q, Params::new(), &Budget::default()).is_err());
+    }
+    let cancel = Budget::default();
+    let ack = Budget::default();
+    let err = view
+        .explain_with(HIT, key(1), &ack, |_| {
+            ack.cancel();
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.stage, "cancelled");
+    let error = view
+        .execute_batches(HIT, key(1), &cancel, 1, |_| {
+            cancel.cancel();
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.stage, "cancelled");
+    let before = cache.stats();
+    assert_eq!((before.entries, before.bytes, before.skipped), (0, 0, 0));
+    assert!(view.execute(HIT, key(1), &cancel).is_err());
+    assert_eq!(cache.stats(), before);
+    for _ in 0..2 {
+        view.execute_batches(HIT, key(1), &Budget::default(), 1, |batch| {
+            assert_eq!(batch.rows, [[json!(10)]]);
+            let nested = view.execute(HIT, key(2), &Budget::default())?;
+            assert_eq!(nested.rows, [[json!(20)]]);
+            Ok(())
+        })?;
+    }
+    assert_eq!((cache.stats().entries, cache.stats().hits), (1, 2));
+    drop(disk);
+    // Reuse across catalogues cannot resurrect a table or a bound plan.
+    let empty = temp.0.join("other.pavo");
+    Database::create_new(&empty)?
+        .session()
+        .execute("CREATE NODE TABLE U(id INT64 PRIMARY KEY)", Params::new())?;
+    let other = DiskQuery::open(empty)?;
+    let error = other
+        .with_cache(&cache)
+        .execute(HIT, key(1), &Budget::default())
+        .unwrap_err();
+    assert_eq!(error.stage, "bind");
+    assert_eq!(cache.stats().hits, 3);
+    Ok(())
 }
 
 #[test]

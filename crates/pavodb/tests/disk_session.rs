@@ -22,11 +22,12 @@ fn fixture(dir: &Temp) -> std::path::PathBuf {
 }
 
 fn run(db: &Path, write: bool, lines: &str) -> Vec<Value> {
+    run_flags(db, if write { &["--write"] } else { &[] }, lines)
+}
+
+fn run_flags(db: &Path, flags: &[&str], lines: &str) -> Vec<Value> {
     let mut cmd = Command::new(CLI);
-    cmd.arg("--disk-session").arg(db);
-    if write {
-        cmd.arg("--write");
-    }
+    cmd.arg("--disk-session").arg(db).args(flags);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -122,6 +123,108 @@ fn audited_pin_survives_batch_and_reopen() {
     assert_eq!(result[1]["rows"], json!([[11]]));
     assert_eq!(result[2]["revision"], 0);
     assert_eq!(result[3]["rows"], json!([[i64::MAX]]));
+}
+
+#[test]
+fn rejected_first_batch_does_not_populate_the_cache_for_any_operation() {
+    let dir = Temp::new();
+    let db = fixture(&dir);
+    for op in ["explain", "query", "profile"] {
+        let mut request = point(1, false);
+        request["op"] = json!(op);
+        let result = run_flags(
+            &db,
+            &["--statement-cache"],
+            &frames(&[
+                request.clone(),
+                json!({"op":"cancel"}),
+                request.clone(),
+                json!({"op":"info"}),
+                json!({"op":"info"}),
+                request,
+                json!({"op":"next"}),
+                json!({"op":"info"}),
+            ]),
+        );
+        assert_eq!(result[1]["code"], "cancelled");
+        assert_eq!(result[3]["code"], "protocol");
+        assert_eq!(result[4]["statementCache"]["entries"], 0);
+        assert_eq!(result[4]["statementCache"]["skipped"], 0);
+        assert_eq!(result[7]["statementCache"]["entries"], 1);
+        assert_eq!(result[7]["statementCache"]["misses"], 3);
+        assert_eq!(result[7]["statementCache"]["hits"], 0);
+    }
+}
+
+#[test]
+fn opt_in_statement_cache_shares_syntax_across_ops_and_revisions_only() {
+    let dir = Temp::new();
+    let db = fixture(&dir);
+    let info = json!({"op":"info"});
+    let next = json!({"op":"next"});
+    let plain = run(&db, false, &frames(std::slice::from_ref(&info)));
+    assert!(plain[0].get("statementCache").is_none());
+    let mut profile = point(1, false);
+    profile["op"] = json!("profile");
+    let mut explain = point(2, false);
+    explain["op"] = json!("explain");
+    let result = run_flags(
+        &db,
+        &["--statement-cache", "--write", "--profile-open"],
+        &frames(&[
+            info.clone(),
+            json!({"op":"pin"}),
+            point(1, false),
+            next.clone(),
+            write(),
+            point(2, true),
+            next.clone(),
+            profile,
+            next.clone(),
+            explain,
+            next.clone(),
+            json!({"op":"query","query":QUERY}),
+            point(2, false),
+            json!({"op":"cancel"}),
+            point(2, false),
+            next,
+            info,
+        ]),
+    );
+    assert_eq!(result.len(), 17);
+    assert!(result[0]["openAudit"].is_object());
+    assert_eq!(
+        result[0]["statementCache"],
+        json!({
+            "maxEntries":16,"maxBytes":1048576,"entries":0,"bytes":0,
+            "hits":0,"misses":0,"evictions":0,"skipped":0
+        })
+    );
+    assert_eq!(result[2]["rows"], json!([[10]]));
+    assert_eq!(result[5]["rows"], json!([[20]]));
+    assert_eq!(result[6]["revision"], 0);
+    assert_eq!(result[7]["rows"], json!([[11]]));
+    assert_eq!(result[8]["revision"], 1);
+    assert_eq!(result[8]["profile"]["complete"], true);
+    assert_eq!(result[9]["rows"][0][0], "PrimaryKeySeek");
+    assert_eq!(result[11]["code"], "bind");
+    assert_eq!(result[13]["code"], "cancelled");
+    assert_eq!(result[14]["rows"], json!([[22]]));
+    let end = &result[16]["statementCache"];
+    assert_eq!(end["entries"], 1);
+    assert_eq!(end["misses"], 1);
+    assert_eq!(end["hits"], 6);
+    assert!(end["bytes"].as_u64().unwrap() > QUERY.len() as u64);
+    assert_eq!(end.as_object().unwrap().len(), 8);
+    let reopened = run_flags(&db, &["--statement-cache"], "{\"op\":\"info\"}\n");
+    assert_eq!(reopened[0]["statementCache"], result[0]["statementCache"]);
+    let invalid = Command::new(CLI)
+        .arg("--disk-session")
+        .arg(&db)
+        .args(["--statement-cache", "--statement-cache"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
 }
 
 #[test]

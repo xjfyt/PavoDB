@@ -261,7 +261,7 @@ impl DiskQuery {
         budget: &Budget,
         profile: &mut DiskProfile,
     ) -> Result<Output> {
-        SnapshotQuery(&self.0).profile(query, params, budget, profile)
+        Self::from_reader(&self.0).profile(query, params, budget, profile)
     }
 
     /// See [SnapshotQuery::profile_batches].
@@ -274,6 +274,7 @@ impl DiskQuery {
         profile: &mut DiskProfile,
         consume: impl FnMut(Output) -> Result<()>,
     ) -> Result<()> {
-        SnapshotQuery(&self.0).profile_batches(query, params, budget, batch_rows, profile, consume)
+        Self::from_reader(&self.0)
+            .profile_batches(query, params, budget, batch_rows, profile, consume)
     }
 }

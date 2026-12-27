@@ -6,7 +6,7 @@
 
 ## 一、打开与关闭
 
-`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--profile-open] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。用 `pavo --version` 查看程序版本。不要向网络开放，也不要与其他写者共享目录。
+`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--profile-open] [--statement-cache] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。用 `pavo --version` 查看程序版本。不要向网络开放，也不要与其他写者共享目录。
 
 默认只读，按 [RecordReader](../../prototypes/storage/README.md) 打开，不能创建或修复。显式 `--write` 由 [PointWriter](../../prototypes/storage/TRANSACTIONS.md) 独占现有文件。两种模式均在首条请求前完整校验一次实体、端点和索引，失败在标准错误报告并以非零状态退出。旧 v2 缺少索引时，先在关闭的副本上执行 `pavo --indexes rebuild DATABASE`。不切换整图加载。写模式还要求目录不含额外约束，至多 1,024 张表和 1 MiB 表定义。
 
@@ -34,6 +34,7 @@
 实际客户端应等上一个回应再发下一帧。每个操作以 `{"type":"done","revision":0}` 或 `{"type":"error","code":"bind","message":"..."}` 结束。额外字段由操作决定。整数按 JSON 数字原样传输，调用方应支持有符号 64 位整数。
 
 - `info` 返回 `format`、`epoch`、`nodes`、`edges`、`logicalBytes`、`writable`、`hasIndexes`、`propertyIndexes`、`openMs`（打开及完整审计合计）、`audits`、`pinnedRevision`（未固定时为 null）及 `limits`。打开后不再次执行全图审计。
+- 显式传入 `--statement-cache` 后，`info.statementCache` 报告当前 `entries`、`bytes`，上限 `maxEntries`（16）、`maxBytes`（1 MiB），以及累计 `hits`、`misses`、`evictions`、`skipped`。查询、解释和统计共用[未绑定语法树](../../crates/pavodb/DISK_QUERY.md)，仍按请求选择新旧快照。命中和未命中按查找次数计，即使随后的绑定或消费失败也保留该次计数。`skipped` 只计执行成功但因容量或语句形状而放弃存入的未命中。统计不输出语句内容。默认关闭，响应不含此字段。
 - `revision` 是进程内版本，打开从 0 开始。每次实际修改一个或多个节点的成功批次加一。只读或无变化不递增。不能跨重开比较，也不能替代持久提交凭证。
 - `pin` 固定当前版本，重复固定报错。`unpin` 释放。固定将延迟旧磁盘页复用，读取后应尽快释放。示例中的两次查询分别返回 10 和 11，对应版本 0 与 1。
 - `set` 仅在写模式可用。`updates` 每次 1 至 4096 项，按表主键的实际类型给出互异的 `key`。只能更新同一标签下已存在节点的同一个非空、非主键、无索引 INT64 属性，前后 JSON 字节宽度须相同。整批一次同步提交，返回 `changed`（实际变化行数）和 `encodedBytes`。提交前检查失败不公布前缀。若进程异常退出、应答丢失或写入回执不完整，关闭并重开核对目标行，禁止按缺少应答推定未提交。

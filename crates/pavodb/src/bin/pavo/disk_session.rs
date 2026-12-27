@@ -1,8 +1,8 @@
 //! Interactive, half-duplex JSONL over a single local v2 file owner.
 //! A batch is provisional until its consumer acknowledges it and sees done.
 use pavodb::{
-    Budget, DiskProfile, DiskQuery, Error, Output, Params, PointSnapshot, PointWriter,
-    RecordReader, Result, StoreOptions, Value, json,
+    Budget, DiskProfile, DiskQuery, DiskStatementCache, Error, Output, Params, PointSnapshot,
+    PointWriter, RecordReader, Result, StoreOptions, Value, json,
 };
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::time::Instant;
@@ -192,6 +192,7 @@ struct Session<'a> {
     revision: u64,
     open_ms: f64,
     open_audit: Option<Value>,
+    cache: Option<DiskStatementCache>,
     options: StoreOptions,
 }
 
@@ -216,6 +217,14 @@ impl Session<'_> {
         });
         if let Some(audit) = &self.open_audit {
             frame["openAudit"] = audit.clone();
+        }
+        if let Some(cache) = &self.cache {
+            let s = cache.stats();
+            frame["statementCache"] = json!({
+                "maxEntries":s.max_entries,"maxBytes":s.max_bytes,
+                "entries":s.entries,"bytes":s.bytes,"hits":s.hits,
+                "misses":s.misses,"evictions":s.evictions,"skipped":s.skipped,
+            });
         }
         Ok(frame)
     }
@@ -314,7 +323,10 @@ impl Session<'_> {
                     _ => return Err(protocol("expected boolean pinned")),
                 };
                 complete(&request)?;
-                let reader = DiskQuery::from_reader(view.reader());
+                let mut reader = DiskQuery::from_reader(view.reader());
+                if let Some(cache) = &self.cache {
+                    reader = reader.with_cache(cache);
+                }
                 if let Some(report) = profile {
                     reader.profile_batches(&query, params, &budget, batch, report, |rows| {
                         io.deliver(rows, &budget)
@@ -323,7 +335,8 @@ impl Session<'_> {
                         json!({"type":"done","revision":revision,"profile":report.to_json()}),
                     );
                 } else if op == "explain" {
-                    io.deliver(reader.explain(&query, params, &budget)?, &budget)?;
+                    reader
+                        .explain_with(&query, params, &budget, |rows| io.deliver(rows, &budget))?;
                 } else {
                     reader.execute_batches(&query, params, &budget, batch, |rows| {
                         io.deliver(rows, &budget)
@@ -375,12 +388,14 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
     }
     let mut write = false;
     let mut profile_open = false;
+    let mut cache = None;
     let mut options = None;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--write" if !write => write = true,
             "--profile-open" if !profile_open => profile_open = true,
+            "--statement-cache" if cache.is_none() => cache = Some(DiskStatementCache::default()),
             "--max-graph-bytes" if options.is_none() => {
                 options = Some(StoreOptions::new(
                     flags.next().ok_or("missing graph size limit")?.parse()?,
@@ -419,6 +434,7 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
         revision: 0,
         open_ms: elapsed.as_secs_f64() * 1000.0,
         open_audit: audit.map(|a| super::indexes::audit_summary(&a, elapsed)),
+        cache,
         options,
     }
     .serve(Channel {

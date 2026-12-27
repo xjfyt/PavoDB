@@ -2,7 +2,7 @@
 
 > **对应代码** — [Rust 入口](src/disk_query.rs) · [节点执行器](../../prototypes/execution/src/scan/stream.rs) · [回归](tests/disk_query.rs) · [命令行](../../docs/11-hosts/00-overview.md)
 > **维护提示** — 扩展磁盘算子时同步差分样本、可接受的语句形状和预算口径
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、打开和查询
 
@@ -66,6 +66,29 @@ fn compare(writer: &PointWriter) -> Result<()> {
 ```
 
 已有视图不会随提交刷新。[并发回归](tests/snapshot_query.rs)在第一批输出后另起线程提交，验证剩余批次仍读取旧值，新快照只见完整提交。快照借用写者，查询视图借用快照。长时间保留旧快照会推迟磁盘页回收，完成读取后应及时释放。
+
+### 3、重复使用语法树
+
+开发预览版默认每次解析。在一个会话中反复点查时，可创建 [`DiskStatementCache`](src/disk_query/cache.rs)，通过 `disk.with_cache(&cache)` 或 `DiskQuery::from_snapshot(&snapshot).with_cache(&cache)` 取得视图。执行、解释和统计可共用缓存。下面假定已存在 `V(id INT64 PRIMARY KEY, score INT64)`。
+
+```rust
+use pavodb::{Budget, DiskQuery, DiskStatementCache, Params, Result, json};
+
+fn scores(disk: &DiskQuery) -> Result<()> {
+    let cache = DiskStatementCache::default();
+    let view = disk.with_cache(&cache);
+    for id in [1, 2] {
+        let params = Params::from_iter([("id".into(), json!(id))]);
+        view.execute("MATCH (n:V {id:$id}) RETURN n.score", params, &Budget::default())?;
+    }
+    assert_eq!(cache.stats().hits, 1);
+    Ok(())
+}
+```
+
+- 完整的原始文本是键，空格和注释也参与比较。文本中的字面量会保留到淘汰或缓存释放，业务值应通过参数传入。只存首次成功调用的未绑定语法。每次重新检查目录、参数、语句时点、预算和取消，重新选择访问计划。缓存不持有快照、参数值或输出。
+- 默认最多 16 项、1 MiB。可用 `DiskStatementCache::new(条目上限, 字节上限)` 分别限定，任一为零时不接纳条目。按最近最少使用顺序淘汰。若单条过大或含未支持计量的表达式，则正常执行并跳过存储，不挤走其他条目。
+- `stats().bytes` 计入有效槽、原文、共享语法树和其中字符串、向量的容量及表达式分配。未计入分配器开销、队列空槽、并行调用仍持有的引用和执行临时内存。该限制独立于 `Budget`，也不能代替进程内存限制。缓存锁只保护查找、更新和统计，调用方可以在批次回调里再次查询。
 
 ## 二、语句范围
 

@@ -2,12 +2,14 @@ use crate::{
     Budget, Error, Output, Params, PointSnapshot, RecordKind, RecordReader, Result, StoreOptions,
     Value,
 };
-use pavodb_contracts::Direction;
+use pavodb_contracts::{Direction, Statement};
 use pavodb_execution::{StreamAccess, StreamMatch};
 use pavodb_language::Parsed;
 use std::path::Path;
 
+mod cache;
 mod profile;
+pub use cache::{DiskCacheStats, DiskStatementCache};
 use profile::Trace;
 pub use profile::{DiskOperator, DiskProfile, DiskReads, DiskTiming};
 
@@ -27,25 +29,30 @@ impl DiskQuery {
 
     /// Query an existing reader, for example after auditing its indexes.
     pub fn from_reader(reader: &RecordReader) -> SnapshotQuery<'_> {
-        SnapshotQuery(reader)
+        SnapshotQuery(reader, None)
     }
 
     /// Read a pinned [PointSnapshot] in place without opening the file again
     /// or acquiring a writer lease. The view stays on this revision even when
     /// the owner commits changes. Acquire a fresh snapshot to see them.
     pub fn from_snapshot<'a>(snapshot: &'a PointSnapshot<'_>) -> SnapshotQuery<'a> {
-        SnapshotQuery(snapshot)
+        Self::from_reader(snapshot)
+    }
+
+    /// Reuse parsed statements for calls through this view.
+    pub fn with_cache<'a>(&'a self, cache: &'a DiskStatementCache) -> SnapshotQuery<'a> {
+        Self::from_reader(&self.0).with_cache(cache)
     }
 
     /// Show the physical disk plan without visiting entities.
     pub fn explain(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
-        SnapshotQuery(&self.0).explain(query, params, budget)
+        Self::from_reader(&self.0).explain(query, params, budget)
     }
 
     /// Execute a read-only single-node or rooted one/two-hop MATCH.
     /// See [SnapshotQuery::execute] for limits and budget accounting.
     pub fn execute(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
-        SnapshotQuery(&self.0).execute(query, params, budget)
+        Self::from_reader(&self.0).execute(query, params, budget)
     }
 
     /// Stream bounded batches. As with [SnapshotQuery::execute_batches],
@@ -58,14 +65,22 @@ impl DiskQuery {
         batch_rows: usize,
         consume: impl FnMut(Output) -> Result<()>,
     ) -> Result<()> {
-        SnapshotQuery(&self.0).execute_batches(query, params, budget, batch_rows, consume)
+        Self::from_reader(&self.0).execute_batches(query, params, budget, batch_rows, consume)
     }
 }
 
 /// Borrowed read-only Cypher view from [DiskQuery::from_snapshot].
 /// The view cannot outlive the snapshot or its owner. Keeping the snapshot
 /// pinned prevents reuse of superseded pages until the last reader drops it.
-pub struct SnapshotQuery<'a>(&'a RecordReader);
+pub struct SnapshotQuery<'a>(&'a RecordReader, Option<&'a DiskStatementCache>);
+
+impl<'a> SnapshotQuery<'a> {
+    /// Share syntax with other reads, including reads on different revisions.
+    /// Parameters, budgets, binding and access decisions are per invocation.
+    pub fn with_cache(self, cache: &'a DiskStatementCache) -> Self {
+        Self(self.0, Some(cache))
+    }
+}
 
 impl SnapshotQuery<'_> {
     // Bind, compile and consume the plan within one statement. A reused
@@ -80,6 +95,15 @@ impl SnapshotQuery<'_> {
         budget.check()?;
         #[cfg(feature = "temporal")]
         let budget = &budget.for_statement(None);
+        let execute = |stmt: &Statement| {
+            let graph = self.0.catalogue();
+            let bound = pavodb_binder::plan_with_budget(stmt, graph, params, budget)?;
+            let plan = StreamMatch::compile(&bound, graph, params, budget)?;
+            run(&plan, budget)
+        };
+        if let Some(syntax) = self.1.and_then(|cache| cache.lookup(query)) {
+            return execute(&syntax);
+        }
         let parsed = pavodb_language::parse_compound(query)?;
         if parsed.is_write() {
             return Err(Error::new("transaction", "read-only disk query"));
@@ -90,19 +114,41 @@ impl SnapshotQuery<'_> {
                 "disk query does not support UNION",
             ));
         };
-        let graph = self.0.catalogue();
-        let bound = pavodb_binder::plan_with_budget(&stmt, graph, params, budget)?;
-        let plan = StreamMatch::compile(&bound, graph, params, budget)?;
-        run(&plan, budget)
+        let output = execute(&stmt)?;
+        if let Some(cache) = self.1 {
+            cache.remember(query, stmt);
+        }
+        Ok(output)
     }
 
     /// Show the physical disk plan for this snapshot without visiting entities.
     /// Estimates describe candidate reads, never an exact result cardinality.
     pub fn explain(&self, query: &str, params: Params, budget: &Budget) -> Result<Output> {
+        self.explain_with(query, params, budget, Ok)
+    }
+
+    /// Offer the plan to a synchronous consumer. On a miss, admit syntax
+    /// only after acknowledgement, just like a streamed query.
+    #[doc(hidden)]
+    pub fn explain_with<T>(
+        &self,
+        query: &str,
+        params: Params,
+        budget: &Budget,
+        consume: impl FnOnce(Output) -> Result<T>,
+    ) -> Result<T> {
         self.with_plan(query, &params, budget, |plan, budget| {
             let access = plan.access(self.0.property_indexes());
             let info = self.0.info();
-            plan.explain(access, self.0.has_indexes(), info.nodes, info.edges, budget)
+            let output = consume(plan.explain(
+                access,
+                self.0.has_indexes(),
+                info.nodes,
+                info.edges,
+                budget,
+            )?)?;
+            budget.check()?;
+            Ok(output)
         })
     }
 

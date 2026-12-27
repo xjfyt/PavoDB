@@ -163,6 +163,16 @@ mod enabled {
             Ok(())
         })?;
         assert_eq!(json!(rows), json!([[0]]));
+        let cache = pavodb::DiskStatementCache::default();
+        let view = disk.with_cache(&cache);
+        let timed = "MATCH (v:V {id:timestamp()-timestamp()}) RETURN v.id";
+        for _ in 0..2 {
+            assert_eq!(
+                view.execute(timed, Params::new(), &stale)?.rows,
+                [[json!(0)]]
+            );
+        }
+        assert_eq!(cache.stats().hits, 1);
         let exhausted = Budget::new(1, 4096).for_statement(Some(UNIX_EPOCH));
         disk.explain("MATCH (v:V) RETURN v.id", Params::new(), &exhausted)?;
         assert_eq!(
@@ -172,6 +182,13 @@ mod enabled {
             "budget"
         );
         stale.cancel();
+        assert_eq!(
+            view.execute(timed, Params::new(), &stale)
+                .unwrap_err()
+                .stage,
+            "cancelled"
+        );
+        assert_eq!(cache.stats().hits, 1);
         assert_eq!(
             disk.execute(q, Params::new(), &stale).unwrap_err().stage,
             "cancelled"
