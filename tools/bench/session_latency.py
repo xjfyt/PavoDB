@@ -203,32 +203,44 @@ def mark_sparse(copy):
             "cannot confirm sparse clone")
 
 
-def reopen(cli, database, initial, timeout):
-    """Recheck the durable values on a fresh, read-only handle outside the timer."""
-    before = fingerprint(database)
+def reopen_script():
     frames = [dict(op="info")]
     for key in (1, 2, 3):
         frames.append(dict(op="query", query=disk_session.POINT, params={"id": key}))
         frames.append(dict(op="next"))
-    script = "".join(json.dumps(f, separators=(",", ":")) + "\n" for f in frames)
+    return "".join(json.dumps(f, separators=(",", ":")) + "\n" for f in frames)
+
+
+def reopen_frames(initial):
+    """Required info fields followed by the three exact batch and terminal pairs."""
+    info = {k: initial[k] for k in ("nodes", "edges", "logicalBytes")}
+    info.update(type="done", writable=False, hasIndexes=True, audits=1,
+                pinnedRevision=None, revision=0)
+    expected = [info]
+    for key in (1, 2, 3):
+        score = 1_000_000 + key + (100 if key <= 2 else 0)
+        expected.append(dict(type="batch", columns=["id", "score"], rows=[[key, score]]))
+        expected.append(dict(type="done", revision=0))
+    return expected
+
+
+def reopen(cli, database, initial, timeout):
+    """Recheck the durable values on a fresh, read-only handle outside the timer."""
+    before = fingerprint(database)
     command = [cli, "--disk-session", database, "--max-graph-bytes", "4294967296"]
-    process, raw, error = meter.execute(command, database.parent, script=script, timeout=timeout)
+    process, raw, error = meter.execute(command, database.parent, script=reopen_script(), timeout=timeout)
     require("timeoutSeconds" not in process and process["exit"] == 0, "read-only reopen failed")
     require(not error and process["streamFileBytes"]["stderr"] == 0, "diagnostics on reopen")
     require(0 < process["peakRssBytes"] <= 128 * 2**20, "invalid reopen peak RSS")
+    expected = reopen_frames(initial)
     lines = raw.split(b"\n")
-    require(len(lines) == 8 and lines[-1] == b"" and all(0 < len(s) < FRAME for s in lines[:-1]),
+    require(len(lines) == len(expected) + 1 and lines[-1] == b""
+            and all(0 < len(s) < FRAME for s in lines[:-1]),
             "unexpected reopen frames")
-    info, *rows = map(read_object, lines[:-1])
-    expected = {k: initial[k] for k in ("nodes", "edges", "logicalBytes")}
-    expected.update(type="done", writable=False, hasIndexes=True, audits=1,
-                    pinnedRevision=None, revision=0)
-    exact({k: info[k] for k in expected}, expected, "new read-only owner")
-    for k in (1, 2, 3):
-        score = 1_000_000 + k + (100 if k <= 2 else 0)
-        exact(rows[2 * k - 2], dict(type="batch", columns=["id", "score"], rows=[[k, score]]),
-              f"reopened node {k}")
-        exact(rows[2 * k - 1], dict(type="done", revision=0), "reopened terminal")
+    info = read_object(lines[0])
+    exact({k: info[k] for k in expected[0]}, expected[0], "new read-only owner")
+    for i, frame in enumerate(expected[1:], 1):
+        exact(read_object(lines[i]), frame, f"reopen response {i}")
     exact(fingerprint(database), before, "file changed on read-only reopen")
     return dict(fileSha256=before, outputSha256=hashlib.sha256(raw).hexdigest(),
                 process=process, verifiedNodes=3)

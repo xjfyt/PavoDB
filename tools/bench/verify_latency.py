@@ -11,7 +11,7 @@ from bench import Failure, fingerprint, require
 from compare_sessions import CLOCK_SLACK_SECONDS
 import disk_session
 from result_json import read_object
-from session_latency import TOTAL, build_plan, summarize, verify_final
+from session_latency import FRAME, TOTAL, build_plan, reopen_frames, reopen_script, summarize, verify_final
 import workload_process
 from workload_report import SIZES, exact, signature
 
@@ -51,7 +51,8 @@ def _plan(report):
     exact({k: info[k] for k in expected}, expected, "initial owner")
     exact(info["format"], 2, "indexed fixture format")
     exact(info["limits"]["maxGraphBytes"], 2**32, "graph limit")
-    require(type(info["epoch"]) is int and info["epoch"] >= 0 and _positive(info["logicalBytes"]),
+    require(type(info["epoch"]) is int and info["epoch"] >= 0 and _positive(info["logicalBytes"])
+            and info["logicalBytes"] <= info["limits"]["maxGraphBytes"],
             "invalid epoch or logical size")
     require(type(report["statementCache"]) is bool, "invalid cache flag")
     # verify_final advances the driver's counts. Keep the original report intact.
@@ -83,13 +84,23 @@ def _reopen(report, windows):
         reopened = report["reopen"]
         _digest(reopened["fileSha256"])
         _digest(reopened["outputSha256"])
+        require(reopened["fileSha256"] != report["fixture"]["sha256"],
+                "reopened copy matches fixture despite updates")
+        require(reopened["outputSha256"] != report["outputSha256"],
+                "reopen output matches writable session")
         exact(reopened["verifiedNodes"], 3, "reopened node count")
         proc = reopened["process"]
         _process(proc, windows)
         require(type(proc["seconds"]) in (int, float) and 0 < proc["seconds"] < 2**64,
                 "invalid reopen duration")
         sizes = proc["streamFileBytes"]
-        require(_positive(sizes["stdin"]) and _positive(sizes["stdout"]), "empty reopen streams")
+        # workload_process writes the UTF-8 script to a binary stream on both platforms.
+        exact(sizes["stdin"], len(reopen_script().encode("utf-8")), "reopen input length")
+        frames = reopen_frames(report["initial"])
+        minimum = sum(len(json.dumps(f, separators=(",", ":")).encode("utf-8")) + 1 for f in frames)
+        # Info may contain more fields. Each frame includes its final LF in the bound.
+        require(_positive(sizes["stdout"]) and minimum <= sizes["stdout"] <= len(frames) * FRAME,
+                "invalid reopen output length")
         exact(sizes["stderr"], 0, "reopen diagnostics")
         exact(sizes["total"], sizes["stdin"] + sizes["stdout"], "reopen stream total")
     return sparse, verify

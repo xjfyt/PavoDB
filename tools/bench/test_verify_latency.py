@@ -11,7 +11,7 @@ import unittest
 
 from bench import Failure, fingerprint
 import disk_session
-from session_latency import build_plan, summarize
+from session_latency import FRAME, build_plan, reopen_frames, reopen_script, summarize
 from verify_latency import main, review
 import workload_process
 from workload_report import signature
@@ -54,7 +54,8 @@ def example(pin=100, cache=False, windows=False, reopen=False):
         pinWrites=pin, statementCache=cache, responseNs=times, latencyNs=summarize(labels, times),
         fileBytes=[32768] * 60 + [65536] * 41, closedFileBytes=24576)
     if reopen:
-        sizes = dict(stdin=356, stdout=750, stderr=0, total=1106)
+        sent = len(reopen_script().encode("utf-8"))
+        sizes = dict(stdin=sent, stdout=750, stderr=0, total=sent + 750)
         result = dict(process=dict(process, seconds=0.123, streamFileBytes=sizes),
                       fileSha256="8" * 64, outputSha256="9" * 64, verifiedNodes=3)
         report.update(sparseCopy=windows, verifyReopen=True, reopen=result)
@@ -135,6 +136,39 @@ class VerifyLatency(unittest.TestCase):
             raw["initial"]["openMs"] = raw["final"]["openMs"] = opened
             with self.subTest(opened=opened), self.assertRaises(Failure):
                 review(self.save(raw))
+
+    def test_logical_size_cannot_exceed_the_graph_limit(self):
+        raw = example()
+        for field in ("initial", "final"):
+            raw[field]["logicalBytes"] = 2**32
+        review(self.save(raw))
+        for field in ("initial", "final"):
+            raw[field]["logicalBytes"] += 1
+        with self.assertRaises(Failure):
+            review(self.save(raw))
+
+    def test_reopen_hashes_and_binary_stream_sizes(self):
+        for windows in (False, True):
+            raw = example(windows=windows, reopen=True)
+            self.reject(raw, [
+                ("reopen", "fileSha256", raw["fixture"]["sha256"]),
+                ("reopen", "outputSha256", raw["outputSha256"]),
+            ])
+            proc = raw["reopen"]["process"]
+            sent = proc["streamFileBytes"]["stdin"]
+            frames = reopen_frames(raw["initial"])
+            self.assertEqual(len(frames), 7)
+            minimum = len(b"".join((json.dumps(f, separators=(",", ":")) + "\n").encode()
+                                    for f in frames))
+            for received in (minimum, minimum + 7, 7 * FRAME):
+                proc["streamFileBytes"] = dict(stdin=sent, stdout=received, stderr=0,
+                                               total=sent + received)
+                review(self.save(raw))
+            for length, received in ((sent - 1, minimum), (sent + 7, minimum),
+                                     (sent, minimum - 1), (sent, 7 * FRAME + 1), (1, 1)):
+                # Keep the stream total consistent to exercise the individual bounds.
+                sizes = dict(stdin=length, stdout=received, stderr=0, total=length + received)
+                self.reject(raw, [("reopen", "process", "streamFileBytes", sizes)])
 
     def test_reopen_is_separate_and_sparse_is_windows_only(self):
         self.reject(example(reopen=True), [("sparseCopy", True), ("verifyReopen", False)])
