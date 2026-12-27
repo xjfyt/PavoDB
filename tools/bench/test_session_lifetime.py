@@ -254,6 +254,40 @@ class WriterReport(unittest.TestCase):
                 r[i][key] = value
                 check(payload(r))
 
+    def test_first_batch_within_one_wall_clock_tick(self):
+        tick = life.SECOND // 20
+        for build in (records, linux_records):
+            for cache in (False, True):
+                r = build(cache)
+                with self.subTest(kind=r[0]["kind"]):
+                    r[2].update(elapsedNs=tick, wallNs=0)
+                    self.assertEqual(check(payload(r))["acknowledged"], 8)
+                    r[2]["elapsedNs"] += 1
+                    with self.assertRaisesRegex(ValueError, "invalid sample time"):
+                        check(payload(r))
+                    r[2]["wallNs"] = 1
+                    self.assertEqual(check(payload(r))["samples"], 3)
+
+    def test_short_final_wait_requires_wall_progress_after_50_ms(self):
+        for build in (records, linux_records):
+            for cache in (False, True):
+                r = build(cache)
+                with self.subTest(kind=r[0]["kind"]):
+                    before = r[3]["elapsedNs"] - life.SECOND // 20
+                    r[2].update(elapsedNs=before, wallNs=before)
+                    r[3]["wallNs"] = before
+                    self.assertEqual(check(payload(r))["elapsedSeconds"], 2)
+                    r[3]["wallNs"] = before - 1
+                    with self.assertRaisesRegex(ValueError, "invalid sample time"):
+                        check(payload(r))
+                    r[3]["wallNs"] = before
+                    r[3]["elapsedNs"] += 1
+                    with self.assertRaisesRegex(ValueError, "invalid sample time"):
+                        check(payload(r))
+                    r[-1].update(kind="stopped", stopReason="stop-file")
+                    with self.assertRaisesRegex(ValueError, "invalid sample time"):
+                        check(payload(r))
+
     def test_pause_after_first_batch_and_short_final_wait(self):
         r = records()
         r[0].update(seconds=3, interval=2)

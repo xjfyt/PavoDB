@@ -253,8 +253,11 @@ def verify(stream, digest):
         require(r["revision"] == revision and r["score"] == INITIAL - revision,
                 "skipped or repeated batch")
         gap = r["elapsedNs"] - elapsed
-        require(elapsed < duration and r["wallNs"] >= last_wall
-                and abs(r["elapsedNs"] - r["wallNs"]) <= 5 * SECOND, "invalid sample time")
+        # As with shared readers, a short batch can finish within one wall-clock tick.
+        wall = r["wallNs"]
+        require(elapsed < duration
+                and (wall > last_wall or (wall == last_wall and gap <= SECOND // 20))
+                and abs(r["elapsedNs"] - wall) <= 5 * SECOND, "invalid sample time")
         if samples:
             interval = header["interval"] * SECOND
             pause = min(interval, duration - elapsed) if samples > 1 else 0
@@ -269,7 +272,7 @@ def verify(stream, digest):
             first = maximum = last
         else:
             maximum = {k: max(maximum[k], last[k]) for k in counters}
-        elapsed, last_wall = r["elapsedNs"], r["wallNs"]
+        elapsed, last_wall = r["elapsedNs"], wall
         samples += 1
     require(header is not None, "empty report")
     if status is None:
