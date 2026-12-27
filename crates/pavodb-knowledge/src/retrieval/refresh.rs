@@ -104,11 +104,15 @@ impl RefreshIndex {
         source: Option<&Knowledge>,
         replica: Option<&Knowledge>,
     ) -> Result<RefreshStatus> {
+        // A sealed replica can fail its health check. Remember a verified
+        // advance (including a revocation) even when that check fails.
+        if let Some(source) = source {
+            self.observe(source)?;
+        }
         if let Some(r) = replica {
             r.checked_head()?;
         }
         let phase = if let Some(source) = source {
-            self.observe(source)?;
             if let Some(replica) = replica {
                 source.changes(replica.head(), 1)?;
             }

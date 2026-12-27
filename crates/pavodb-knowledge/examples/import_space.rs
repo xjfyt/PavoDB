@@ -167,6 +167,13 @@ fn main() -> Result<()> {
         assert_eq!(count, usize::from(n == 2));
         let mut replica = Knowledge::memory("test")?;
         replica.catch_up(&k, 10, b)?;
+        if n == 2 {
+            // Publish while both owners still agree on the public notice.
+            for _ in 0..4 {
+                refresh.advance(&replica, None, 1, b)?;
+            }
+            assert_eq!(refresh.search_exact(&replica, &scope, &query, b)?.len(), 1);
+        }
         exhaust(|| journal_batch(&mut k, n));
         assert!(k.checked_head().is_err());
         assert!(k.require_head(&head).is_err());
@@ -180,6 +187,43 @@ fn main() -> Result<()> {
         );
         assert!(refresh.status(Some(&k), None).is_err());
         assert!(refresh.status(Some(&replica), Some(&k)).is_err());
+        if n == 2 {
+            // A trusted source has committed the revocation. The failed local
+            // copy must not prevent the cache from retaining that newer cursor.
+            let mut authority = Knowledge::memory("test")?;
+            authority.catch_up(&replica, 10, b)?;
+            assert_eq!(journal_batch(&mut authority, n)?.status, Committed);
+            assert_eq!(
+                refresh
+                    .status(Some(&authority), Some(&k))
+                    .unwrap_err()
+                    .stage,
+                "storage"
+            );
+            assert_eq!(
+                refresh
+                    .search_exact(&replica, &scope, &query, b)
+                    .unwrap_err()
+                    .stage,
+                "gap"
+            );
+            assert_eq!(
+                refresh
+                    .search_exact(&authority, &scope, &query, b)
+                    .unwrap_err()
+                    .stage,
+                "stale"
+            );
+            for _ in 0..4 {
+                refresh.advance(&authority, None, 1, b)?;
+            }
+            assert!(
+                refresh
+                    .search_exact(&authority, &scope, &query, b)?
+                    .is_empty()
+            );
+            println!("revocation retained across sealed replica");
+        }
         if n > 1 {
             assert!(journal_batch(&mut k, n - 1).is_err());
         }

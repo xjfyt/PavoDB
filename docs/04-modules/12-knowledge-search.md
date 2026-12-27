@@ -2,7 +2,7 @@
 
 > **对应代码** — [检索快照](../../crates/pavodb-knowledge/src/retrieval.rs) · [可恢复文件](../../crates/pavodb-knowledge/src/retrieval/saved.rs) · [回归](../../crates/pavodb-knowledge/tests/retrieval.rs)
 > **维护提示** — 修改身份、时间、过滤、嵌入维度或规则后重验召回、权限、检查点和重建
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、从主库取得当前版本
 
@@ -62,12 +62,14 @@ let hits = cache.search(&source, &scope, &request, &Budget::default())?;
 ```
 
 1. 无副本时把第二个参数换成 `None`。每次 `advance` 重放 1 至 4096 个提交中的一页，或执行投影、检索索引、推理、社区与发布四步之一。最后一步成功才会发布。每步用独立的工作和物化预算，单步包含该阶段全量工作，预算不足需增大再试。可以传入同一预算限制累计工作。取消或超限保留已成功的步骤，重放仅保留已提交的前缀。此接口不设置后台线程、整体内存硬限或完成时限。
-2. 通过 `status(Some(&source), Some(&replica))` 读取下一步、权威和副本位置、相差提交数、投影文档数及已发布覆盖。传入 `None` 作为权威来源只会得到 `unknown`，不能据此对外返回结果。状态含内部元数据，仅管理员可见。查询总是核对权威来源，未要求副本时可直接从权威来源构建和服务。
+2. 通过 `status(Some(&source), Some(&replica))` 读取下一步、权威和副本位置、相差提交数、投影文档数及已发布覆盖。缺少权威来源时状态为 `unknown`，不能据此对外返回结果。若提供了副本，仍会检查副本健康状态，错误会向调用方返回。状态含内部元数据，仅管理员可见。查询总是核对权威来源，未要求副本时可直接从权威来源构建和服务。
 3. 观察到新提交时即淘汰旧缓存和半成品。投影、推理、社区和检索共用同一检查点。重建前的查询返回 `stale`，逆序、异流、分叉或副本游标不属于主库前缀返回 `gap`。撤权对历史时点同样有效。查询要求完全匹配的身份、有效时间、获知时间、规则和模型标识。即便向量同维也不复用其他模型的缓存。模型标识由应用按流和实际嵌入模型版本提供，账本没有模型字段，不能自动核实向量的生成方式。改换模型时应先完成整批向量迁移，再为新标识创建缓存。
 
 运行 `cargo test --locked -p pavodb-knowledge --test refresh_index` 复查[状态和拒绝路径](../../crates/pavodb-knowledge/tests/refresh_index.rs)。
 
 在同一已发布缓存上用 `cache.search_exact(&source, &scope, &request, &budget)` 复用可见投影做精确扫描。它和 `cache.search` 一样先核对权威游标及完整作用域。未发布、撤权、退回旧游标或模型不同均拒绝。请求不得指定 `ef`。若要绕过尚未追平的缓存，可用 `source.search_exact` 在当前授权下独立重建投影。
+
+`status`、`advance` 和 `advance_with_timing` 先确认权威游标，再检查副本。只要新提交通过前缀核验，即使副本因提交结果不明而报 `storage`，也已淘汰旧缓存和半成品。随后传入旧来源会得到 `gap`。用当前权威来源完成重建之前，检索、推理与社区读取均返回 `stale`。见[空间不足演练](../10-developer-api/02-resumable-import.md)和[多笔撤权回归](../../crates/pavodb-knowledge/tests/refresh_index.rs)。
 
 `advance_with_timing` 与 `advance` 入参相同。成功后返回下一步的 `RefreshStatus` 和本次已执行的 `RefreshTiming`。后者的 `phase` 是刚完成的工作，`elapsed` 包括游标和状态核对。仅 `Search` 带有[索引内部计时](07-indexed-search.md)，仅 `Communities` 带有社区计算和发布的计时。检查失败时沿用原有重试规则，不返回部分计时，也不提前发布。
 
