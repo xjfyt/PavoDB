@@ -2,7 +2,7 @@
 
 > **对应代码** — `crates/pavodb/src/lib.rs` 与 `crates/pavodb/tests/sessions.rs`
 > **维护提示** — 公开类型、查询方言、错误与资源语义变化时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 逐批预览、续传和更正见[可恢复导入](02-resumable-import.md)。
 
@@ -42,6 +42,8 @@ fn main() -> Result<()> {
 ## 三、方言
 
 参阅[解析范围](../../prototypes/language/README.md)和[遍历规则](../../prototypes/execution/README.md)。内省入口为 `CALL show_tables() RETURN *`、`CALL table_info('V') RETURN *`、`CALL show_constraints('V') RETURN *` 和 `CALL show_connection('E') RETURN *`。表序号按当前目录排序生成。聚合支持 count、sum、avg、min、max、collect，也可在分组后组合标量表达式。`UNION` 与 `UNION ALL` 支持只读分支，列按位置和类型核对。按[标量函数说明](../../prototypes/execution/README.md)区分方言，例如 `substr` 从 1 开始，`substring` 从 0 开始。
+
+`pavo` 参数与磁盘会话、磁盘导入预览、进程运行器、HTTP 参数和 C 接口使用[统一的 JSON 对象解码](../../prototypes/contracts/src/json_input.rs)。同一对象内的键解开转义后必须唯一，包括数组嵌套的对象。不同对象可使用相同的键。重名在执行前报错。
 
 `pavo` 的 `--params`、磁盘会话、进程运行器、HTTP、C 接口和知识账本对[原始 JSON 整数](../../crates/pavodb/src/json_input.rs)做额外检查。没有小数点和指数的数字必须在 `-9223372036854775808` 到 `18446744073709551615` 之间，超界会在分派前报输入错误，避免相邻整数被舍入为同一个 DOUBLE。字符串保持原样，显式小数、指数和 `-0` 按浮点数解码，整数零应写 `0`。各字段仍有自己的类型限制，例如运行器允许 `u64` 请求编号，但普通 Cypher 整数参数只允许 `i64`。
 

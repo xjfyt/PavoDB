@@ -5,7 +5,6 @@ mod cache;
 
 use cache::Cache;
 use pavodb::{Database, Error, Output, Params, Prepared, Result, Session, StoreOptions};
-use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
@@ -329,30 +328,6 @@ impl Connection {
     }
 }
 
-// Parsing directly to Value would silently overwrite duplicate command
-// fields, including op, readOnly or query, before dispatch validates them.
-struct Envelope;
-impl<'de> Visitor<'de> for Envelope {
-    type Value = serde_json::Map<String, Value>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON object with unique fields")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> std::result::Result<Self::Value, A::Error> {
-        let mut fields = serde_json::Map::new();
-        while let Some((key, value)) = map.next_entry::<String, Value>()? {
-            if fields.insert(key, value).is_some() {
-                return Err(serde::de::Error::custom("duplicate field"));
-            }
-        }
-        Ok(fields)
-    }
-}
-
 #[derive(Default)]
 struct Runner {
     connection: Option<Connection>,
@@ -403,8 +378,7 @@ impl Runner {
 
     fn request(&mut self, line: &[u8], id: &mut Value) -> Result<Page> {
         let mut decoder = serde_json::Deserializer::from_slice(line);
-        let mut fields = decoder
-            .deserialize_map(Envelope)
+        let mut fields = pavodb::unique_object(&mut decoder)
             .map_err(|_| protocol("expected one JSON object with unique fields"))?;
         decoder.end().map_err(|_| protocol("invalid JSON"))?;
         let token = fields.remove("id").ok_or_else(|| protocol("missing id"))?;

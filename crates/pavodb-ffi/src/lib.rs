@@ -181,8 +181,10 @@ fn run(state: &mut State, conn: &Connection, plan: &Prepared, parameters: &str) 
         Params::new()
     } else {
         pavodb::check_json_integers(parameters.as_bytes()).map_err(invalid)?;
-        serde_json::from_str::<Params>(parameters)
-            .map_err(|_| invalid("expected JSON parameter object"))?
+        let Ok(pavodb::Value::Object(params)) = pavodb::unique_json(parameters.as_bytes()) else {
+            return Err(invalid("expected JSON parameter object with unique fields"));
+        };
+        params
     };
     let budget = Budget::default();
     let active = || {
@@ -437,6 +439,29 @@ mod tests {
             assert_eq!(active.check().unwrap_err().stage, "cancelled");
             Ok(0)
         })?;
+        assert_eq!(pavodb_v1_release(session), OK);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_parameters_are_rejected_and_the_plan_is_reusable() -> Result<()> {
+        let db = register(Object::Database(Database::memory()))?;
+        let session = pavodb_v1_session(db).handle;
+        assert_eq!(pavodb_v1_release(db), OK);
+        let query = b"RETURN $x";
+        let plan = unsafe { pavodb_v1_prepare(session, query.as_ptr().cast(), query.len()) };
+        assert_eq!(plan.status, OK);
+        for (input, expected) in [
+            (r#"{"x":1,"\u0078":2}"#, ERROR),
+            (r#"{"x":[{"k":1,"k":2}]}"#, ERROR),
+            (r#"{"x":42}"#, OK),
+        ] {
+            let result =
+                unsafe { pavodb_v1_run(session, plan.handle, input.as_ptr().cast(), input.len()) };
+            assert_eq!(result.status, expected);
+            assert_eq!(pavodb_v1_release(result.handle), OK);
+        }
+        assert_eq!(pavodb_v1_release(plan.handle), OK);
         assert_eq!(pavodb_v1_release(session), OK);
         Ok(())
     }

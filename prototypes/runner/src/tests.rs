@@ -443,6 +443,23 @@ fn cache_hit_over_result_budget_rolls_back_every_page_before_commit() {
 }
 
 #[test]
+fn duplicate_parameters_do_not_execute_or_close_the_transaction() {
+    let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
+{"id":2,"op":"begin"}
+{"id":3,"op":"execute","query":"RETURN $x","params":{"x":1,"\u0078":2}}
+{"id":4,"op":"execute","query":"RETURN $x","params":{"x":[{"a":1,"a":2}]}}
+{"id":5,"op":"execute","query":"RETURN $x","params":{"x":2}}
+{"id":6,"op":"commit"}"#);
+    for i in [2, 3] {
+        assert_eq!(replies[i]["stage"], "protocol");
+        assert!(replies[i]["id"].is_null());
+    }
+    assert_eq!(replies[4]["rows"], json!([[2]]));
+    assert_eq!(replies[4]["inTransaction"], true);
+    assert_eq!(replies[5]["ok"], true);
+}
+
+#[test]
 fn duplicate_fields_and_trailing_objects_cannot_change_transaction_state() {
     let replies = run(r#"{"id":1,"op":"open","path":":memory:"}
 {"id":2,"op":"begin","readOnly":true,"readOnly":false}

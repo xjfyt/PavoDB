@@ -108,7 +108,7 @@ fn bind(input: &str) -> Result<Params> {
         return Err("parameters exceed 4 MiB".into());
     }
     pavodb::check_json_integers(input.as_bytes())?;
-    match input.parse::<Value>()? {
+    match pavodb::unique_json(input.as_bytes())? {
         Value::Object(values) => Ok(values),
         _ => Err("expected a JSON parameter object".into()),
     }

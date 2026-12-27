@@ -48,7 +48,8 @@ pavodb_v1_reply pavodb_v1_rollback(pavodb_v1_handle session);
  * Writes require begin(session,0). Errors from query/run in an explicit
  * transaction discard private writes and release the writer once the call
  * has acquired the session. The host must still roll back that session.
- * Empty params means {}. Output is a JSON
+ * Empty params means {}. All JSON objects, including nested parameters,
+ * must have unique keys after escape decoding. Output is a JSON
  * object with columns and rows. Plans bind anew for each run. */
 pavodb_v1_reply pavodb_v1_prepare(pavodb_v1_handle session, const char *query, size_t query_len);
 pavodb_v1_reply pavodb_v1_query(pavodb_v1_handle session, const char *query, size_t query_len,

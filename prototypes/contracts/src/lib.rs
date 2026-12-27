@@ -4,11 +4,14 @@
 #[cfg(feature = "temporal")]
 mod clock;
 mod graph;
+mod json_input;
 mod properties;
 mod syntax;
 #[cfg(feature = "temporal")]
 pub use clock::TemporalClock;
 pub use graph::{Graph, Records};
+#[doc(hidden)]
+pub use json_input::{unique_json, unique_object};
 pub use serde_json::{Value, json};
 use std::sync::{
     Arc,

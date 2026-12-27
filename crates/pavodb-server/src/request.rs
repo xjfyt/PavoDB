@@ -14,7 +14,7 @@ const MAX_STATEMENTS: usize = 128;
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub query: String,
-    #[serde(default, deserialize_with = "parameters")]
+    #[serde(default, deserialize_with = "pavodb::unique_object")]
     pub params: Params,
 }
 
@@ -49,28 +49,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
         }
         d.deserialize_map(OnlyMap(PhantomData))
     }
-}
-
-fn parameters<'de, D: Deserializer<'de>>(d: D) -> Result<Params, D::Error> {
-    struct Parameters;
-    impl<'de> Visitor<'de> for Parameters {
-        type Value = Params;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a JSON object with unique parameter names")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Params, A::Error> {
-            let mut params = Params::new();
-            while let Some((key, value)) = map.next_entry()? {
-                if params.insert(key, value).is_some() {
-                    return Err(A::Error::custom("duplicate parameter"));
-                }
-            }
-            Ok(params)
-        }
-    }
-    d.deserialize_map(Parameters)
 }
 
 fn statements<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Query>, D::Error> {
@@ -133,6 +111,7 @@ mod tests {
             r#"[false,[{"query":"CREATE (:V {id:2})"}]]"#,
             r#"{"readOnly":false,"statements":[["CREATE (:V {id:2})",{}]]}"#,
             r#"{"readOnly":true,"readOnly":false,"statements":[{"query":"RETURN 1"}]}"#,
+            r#"{"readOnly":false,"statements":[{"query":"RETURN 1"},{"query":"RETURN $x","params":{"x":[{"k":1,"k":2}]}}]}"#,
         ] {
             assert!(decode(body.as_bytes(), true).is_err());
         }
@@ -140,6 +119,7 @@ mod tests {
             r#"["RETURN 1",{}]"#,
             r#"{"query":"RETURN 1","params":null}"#,
             r#"{"query":"RETURN $x","params":{"x":3,"\u0078":4}}"#,
+            r#"{"query":"RETURN $x","params":{"x":{"a":true,"\u0061":false}}}"#,
             r#"{"query":"RETURN 1","query":"RETURN 2"}"#,
         ] {
             assert!(decode(body.as_bytes(), false).is_err());

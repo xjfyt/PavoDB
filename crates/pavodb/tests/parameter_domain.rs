@@ -3,6 +3,28 @@ use pavodb::{Budget, Database, DiskQuery, Params, Result, Value, json};
 mod support;
 use support::Temp;
 
+#[test]
+fn duplicate_params_are_rejected_before_opening_or_creating_a_file() {
+    let dir = Temp::new();
+    let path = dir.0.join("never.pavo");
+    let file = dir.0.join("params.json");
+    for raw in [r#"{"x":1,"\u0078":2}"#, r#"{"x":[{"v":1,"v":2}]}"#] {
+        std::fs::write(&file, raw).unwrap();
+        for (flag, data) in [("--params", raw), ("--params-file", file.to_str().unwrap())] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_pavo"))
+                .arg("--create")
+                .arg(&path)
+                .args([flag, data, "-c", "RETURN $x"])
+                .output()
+                .unwrap();
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(message.contains("duplicate JSON field"), "{message}");
+            assert!(!path.exists());
+        }
+    }
+}
+
 fn params(xs: Value) -> Params {
     Params::from_iter([("xs".into(), xs)])
 }

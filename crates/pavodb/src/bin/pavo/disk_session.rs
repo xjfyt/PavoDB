@@ -130,9 +130,10 @@ impl<R: BufRead, W: Write> Channel<R, W> {
             self.input.skip_until(b'\n').map_err(transport)?;
             return Err(protocol("expected a newline-terminated frame up to 1 MiB"));
         }
-        let json = std::str::from_utf8(&raw).map_err(|_| protocol("expected UTF-8"))?;
+        std::str::from_utf8(&raw).map_err(|_| protocol("expected UTF-8"))?;
         pavodb::check_json_integers(&raw).map_err(protocol)?;
-        object(json.parse().map_err(|_| protocol("invalid JSON"))?).map(Some)
+        object(pavodb::unique_json(&raw).map_err(|_| protocol("expected JSON with unique fields"))?)
+            .map(Some)
     }
 
     fn deliver(&mut self, batch: Output, budget: &Budget) -> Result<()> {

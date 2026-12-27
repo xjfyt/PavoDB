@@ -2,7 +2,7 @@
 
 > **对应代码** — `crates/pavodb/src/bin/pavo.rs`、`prototypes/runner`、`crates/pavodb-server` 与 `prototypes/hosts`
 > **维护提示** — 新增宿主、分发形式或 AtlasGraph 对接行为时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、桌面与开发工具
 
@@ -36,7 +36,7 @@ target/debug/pavo --read-only "$dir/demo.pavo" --format table \
 - 该参数要求文件路径，内存库或重复设置会报错。v2 超限时拒绝打开或提交，保留已提交的内容。旧版 v1 仍按原有限制读取。复制示例为 `pavo --max-graph-bytes 536870912 --copy SOURCE NEW_DIRECTORY`，源库的 v2 读取、目标 v2 写入和只读复核均使用相同限额。目标目录必须不存在，所在卷需支持硬链接。程序在临时文件通过重开和基本索引检查后才发布 `graph.pavo`。失败或中断时按[恢复手册](../05-maintenance/02-recovery.md)复核。复制模式也可搭配下述整库打开限制。
 - `--max-open-records N` 在整库打开 v2 文件前限制节点数与边数之和，默认不限。0 仅接受空图。超限返回 `budget`，不解码实体。旧版 v1 不能预查记录数，指定此参数时拒绝打开。该限制允许已打开的写者继续增加记录，重开时需要重新评估。按需查询、记录扫描和索引命令不接受此参数。它不能替代操作系统的进程内存上限。
 - `-c/--execute` 和管道逐行模式每次只接受一条语句，可带末尾分号。多条语句会在执行首条前拒绝。逐行模式以 LF 分隔输入记录，记录内的 CR 也能终止 `//` 注释。
-- `-f/--file PATH` 和 `--script` 分别从文件及标准输入读取 UTF-8 分号脚本，最后一个分号可省略。交互终端支持跨行语句，以分号结束。单行和单条各限 1 MiB。`--params` 或 `--params-file` 提供至多 4 MiB 的 JSON 参数对象，在同一次调用中复用。敏感值使用受保护的文件。
+- `-f/--file PATH` 和 `--script` 分别从文件及标准输入读取 UTF-8 分号脚本，最后一个分号可省略。交互终端支持跨行语句，以分号结束。单行和单条各限 1 MiB。`--params` 或 `--params-file` 提供至多 4 MiB 的 JSON 参数对象，在同一次调用中复用。各层对象的键解码后必须唯一，重名会在打开数据库前被拒绝。敏感值使用受保护的文件。
 - `--format json|csv|table` 控制输出。交互默认表格，表格截断长值。CSV 每个有列结果都有表头，NULL 留空，空串为双引号，复合值为 JSON。CSV 保留原始数据，不处理电子表格公式。
 - 独占一行的命令有 `:tables`、`:stats`、`:schema V`、`:procedures`、`:explain QUERY`、`:begin`、`:begin read`、`:commit`、`:rollback` 和 `:help`。普通交互可用 `:quit`。文件复制使用独立入口 `pavo --copy SOURCE NEW_DIRECTORY`。
 - `--atomic` 让整段输入共享事务，不能与手工事务命令混合，输出在成功退出前为暂定。脚本首错或事务未关闭时退出失败，回滚未提交内容。未加 `--atomic` 时先前提交仍保留。新文件在执行脚本前已创建，失败回滚不会删除文件。

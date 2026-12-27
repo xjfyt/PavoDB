@@ -166,6 +166,34 @@ fn discard_cancelled_batches_and_reset_each_budget() {
 }
 
 #[test]
+fn duplicated_command_update_parameter_and_ack_are_rejected_before_use() {
+    let dir = Temp::new();
+    let db = fixture(&dir);
+    let result = run(
+        &db,
+        true,
+        r#"{"op":"info","\u006fp":"set","label":"V","field":"score","updates":[{"key":1,"value":22}]}
+{"op":"set","label":"V","field":"score","updates":[{"key":1,"value":22},{"key":2,"\u0076alue":1,"value":42}]}
+{"op":"query","query":"MATCH (n:V) RETURN n.id","params":{"x":[{"a":1,"a":2}]}}
+{"op":"profile","query":"MATCH (n:V) RETURN n.id"}
+{"op":"cancel","op":"next"}
+{"op":"info"}
+{"op":"query","query":"MATCH (n:V) RETURN n.score"}
+{"op":"next"}
+"#,
+    );
+    assert_eq!(result.len(), 8);
+    for i in [0, 1, 2, 4] {
+        assert_eq!(result[i]["code"], "protocol");
+    }
+    assert_eq!(result[3]["type"], "batch");
+    assert_eq!(result[4]["profile"]["complete"], false);
+    assert_eq!(result[5]["revision"], 0);
+    assert_eq!(result[6]["rows"], json!([[10], [20], [i64::MAX]]));
+    assert_eq!(result[7]["type"], "done");
+}
+
+#[test]
 fn malformed_input_never_reinterpreted_as_a_write() {
     let dir = Temp::new();
     let db = fixture(&dir);

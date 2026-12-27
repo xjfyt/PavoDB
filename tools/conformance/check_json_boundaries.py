@@ -1,4 +1,4 @@
-"""Replay exact JSON integer boundaries against all six native preview entry points."""
+"""Replay JSON integer boundaries and duplicate-field rejection on native preview hosts."""
 import argparse
 import ctypes
 from http.client import HTTPConnection
@@ -19,6 +19,8 @@ INSERT = "CREATE (:V {id:1})"
 READ = "MATCH (v:V) RETURN v.id AS id"
 RETURN = "RETURN $x AS x"
 LOW, HIGH, WIDE = -(2**63) - 1, 2**64, 2**63
+# Keep both keys on the wire. A dictionary would erase the case we are testing.
+DUPLICATE = r'{"x":[{"k":1,"\u006b":2}]}'
 
 
 def expect(actual, expected):
@@ -50,6 +52,9 @@ def cli(binary, root):
                 invoke(*command, option, arg, status=1, diagnostic=reason)
             else:
                 expect(json.loads(invoke(*command, option, arg))["rows"], [[controls]])
+    path.write_text(DUPLICATE, encoding="utf-8")
+    for option, arg in [("--params", DUPLICATE), ("--params-file", path)]:
+        invoke(*command, option, arg, status=1, diagnostic=b"duplicate JSON field")
 
 
 def runner(binary):
@@ -102,10 +107,11 @@ def native(directory):
 
     try:
         db.execute(DDL)
-        for x, stage in [(HIGH, "ffi"), (WIDE, "bind")]:
+        for params, stage in [(encoded({"x": HIGH}), "ffi"), (encoded({"x": WIDE}), "bind"),
+                              (DUPLICATE, "ffi")]:
             db.ok(db.begin(db.session, 0))
             db.document(db.ok(send(INSERT)))
-            bad = send(RETURN, encoded({"x": x}).encode())
+            bad = send(RETURN, params.encode())
             expect([bad.status, db.document(bad.handle)["stage"]], [1, stage])
             commit = db.commit(db.session)
             expect([commit.status, db.document(commit.handle)["stage"]], [1, "transaction"])
@@ -126,9 +132,11 @@ def http(binary, root):
     write.write_text(token, encoding="ascii")
 
     def post(addr, statements, status=200):
+        return post_raw(addr, encoded(dict(readOnly=False, statements=statements)), status)
+
+    def post_raw(addr, body, status):
         conn = HTTPConnection(*addr, timeout=10)
         try:
-            body = encoded(dict(readOnly=False, statements=statements))
             conn.request("POST", "/v1/transaction", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer " + token})
             response = conn.getresponse()
@@ -147,6 +155,11 @@ def http(binary, root):
             expect([error["stage"], error.get("statementIndex")],
                    [stage, 1 if stage == "bind" else None])
             expect(post(addr, [dict(query=READ)])["results"][0]["rows"], [])
+        body = ('{"readOnly":false,"statements":[' + encoded(dict(query=INSERT))
+                + ',{"query":' + encoded(RETURN) + ',"params":' + DUPLICATE + '}]}')
+        error = post_raw(addr, body, 400)
+        expect([error["stage"], error.get("statementIndex")], ["protocol", None])
+        expect(post(addr, [dict(query=READ)])["results"][0]["rows"], [])
         result = post(addr, [dict(query=INSERT), dict(query=READ)])
         expect(result["results"][-1]["rows"], [[1]])
 

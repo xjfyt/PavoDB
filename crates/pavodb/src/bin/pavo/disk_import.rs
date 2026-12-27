@@ -6,17 +6,6 @@ use std::num::NonZeroUsize;
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-// The parsed JSON tree can have fewer members than the original only if
-// a repeated name was overwritten. Count separators outside strings after
-// the JSON parser has already accepted the syntax, including escaped names.
-fn members(value: &Value) -> usize {
-    match value {
-        Value::Object(map) => map.len() + map.values().map(members).sum::<usize>(),
-        Value::Array(rows) => rows.iter().map(members).sum(),
-        _ => 0,
-    }
-}
-
 fn read(path: &str) -> Result<Value> {
     let mut raw = Vec::new();
     File::open(path)?
@@ -26,24 +15,7 @@ fn read(path: &str) -> Result<Value> {
         return Err("batch exceeds 4 MiB".into());
     }
     pavodb::check_json_integers(&raw)?;
-    let tree = std::str::from_utf8(&raw)?.parse::<Value>()?;
-    let mut bytes = raw.into_iter();
-    let mut quoted = false;
-    let mut fields = 0;
-    while let Some(b) = bytes.next() {
-        match b {
-            b'"' => quoted = !quoted,
-            b'\\' if quoted => {
-                bytes.next();
-            }
-            b':' if !quoted => fields += 1,
-            _ => {}
-        }
-    }
-    if fields != members(&tree) {
-        return Err("duplicate JSON field in batch".into());
-    }
-    Ok(tree)
+    Ok(pavodb::unique_json(&raw)?)
 }
 
 fn label(v: &Value) -> Result<&str> {

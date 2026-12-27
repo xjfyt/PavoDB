@@ -21,6 +21,8 @@ pub use bulk::{BulkEdge, BulkIds, BulkNode};
 pub use import::{DiskImport, ImportMode, ImportRejection, ImportReport, ImportStatus};
 #[doc(hidden)]
 pub use json_input::check_json_integers;
+#[doc(hidden)]
+pub use pavodb_contracts::{unique_json, unique_object};
 mod disk_query;
 pub use disk_query::{DiskOperator, DiskProfile, DiskQuery, DiskReads, DiskTiming, SnapshotQuery};
 mod explain;
