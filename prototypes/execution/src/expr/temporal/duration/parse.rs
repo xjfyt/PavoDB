@@ -136,12 +136,13 @@ pub(super) fn iso(input: &str) -> Result<Duration> {
         .unwrap_or(input)
         .strip_prefix('P')
         .ok_or_else(invalid)?;
-    let alternate =
-        if body.as_bytes().get(4) == Some(&b'-') && body.as_bytes().get(7) == Some(&b'-') {
-            Some(extended(body)?)
-        } else {
-            None
-        };
+    // Component signs in e.g. PT-1H-1M-1S can occupy the very same positions
+    // as the two separators in P0001-02-03T04:05:06. Require a four-digit year.
+    let alternate = body
+        .split_once('-')
+        .filter(|(year, _)| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
+        .map(|_| extended(body))
+        .transpose()?;
     let mut rest = alternate.as_deref().unwrap_or(body);
     let mut parts = Components::default();
     let mut clock = false;

@@ -84,6 +84,96 @@ fn decimal_fields_and_negative_fractions_do_not_use_binary_float_arithmetic() ->
 }
 
 #[test]
+fn negative_duration_components_roundtrip_without_looking_like_a_calendar() -> Result<()> {
+    assert_eq!(
+        run(
+            "WITH duration.between(localdatetime('2024-01-02T01:01'),date('2024-01-01')) AS d
+             RETURN toString(d), d.days, d.seconds, duration(toString(d)) = d,
+                    duration('PT-1H-1M-1S').seconds,
+                    toString(duration('-P0001-02-03T04:05:06.007'))"
+        )?,
+        json!([[
+            "P-1DT-1H-1M",
+            -1,
+            -3660,
+            true,
+            -3661,
+            "P-1Y-2M-3DT-4H-5M-6.007S"
+        ]])
+    );
+    assert_eq!(
+        run(
+            "WITH duration.between(localdatetime('9999-12-31T00:00:00.000000001'),
+                                   localdatetime('9998-12-30T22:00:00.999999999')) AS d
+             RETURN d.months, d.days, d.seconds, d.nanosecondsOfSecond, duration(toString(d))=d"
+        )?,
+        json!([[-12, 0, -7200, 999999998, true]])
+    );
+    Ok(())
+}
+
+#[test]
+fn civil_differences_span_the_full_supported_calendar() -> Result<()> {
+    assert_eq!(
+        run("WITH date('0000-01-01') AS a, date('9999-12-31') AS b
+             RETURN duration.inMonths(a,b).months, duration.inMonths(b,a).months,
+                    duration.inDays(a,b).days, duration.inSeconds(b,a).seconds,
+                    toString(duration.between(a,b)), toString(duration.between(b,b))")?,
+        json!([[
+            119999,
+            -119999,
+            3652424,
+            -315569433600_i64,
+            "P9999Y11M30D",
+            "PT0S"
+        ]])
+    );
+    assert_eq!(
+        run("WITH localdatetime('9999-12-30T22:00:00.999999999') AS a,
+                  localdatetime('9999-12-30T22:00:01') AS b
+             RETURN duration.inSeconds(a,b).nanoseconds, duration.inSeconds(b,a).nanoseconds,
+                    toString(duration.between(a,b))")?,
+        json!([[1, -1, "PT0.000000001S"]])
+    );
+    Ok(())
+}
+
+#[test]
+fn civil_differences_share_missing_dates_and_count_only_whole_days() -> Result<()> {
+    assert_eq!(
+        run("WITH localdatetime('9999-12-31T23:59:59.999999999') AS a,
+                  localtime('23:59:59.999999998') AS b, date('9999-12-31') AS c
+             RETURN duration.inSeconds(b,a).nanoseconds, duration.inSeconds(a,b).nanoseconds,
+                    duration.between(c,b).nanoseconds, duration.inDays(a,c).days,
+                    duration.inDays(date('9999-12-30'),a).days,
+                    duration.inDays(a,date('9999-12-30')).days")?,
+        json!([[1, -1, 86_399_999_999_998_i64, 0, 1, -1]])
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_zone_differences_keep_timestamp_and_component_limits() -> Result<()> {
+    assert_eq!(
+        run("WITH time('00:00Z') AS t, date('9999-12-31') AS d
+             RETURN duration.inDays(t,d).days, duration.inMonths(d,t).months")?,
+        json!([[0, 0]])
+    );
+    for expr in [
+        "duration.inSeconds(time('00:00Z'),date('9999-12-31'))",
+        "duration.inSeconds(date('0000-01-01'),date('9999-12-31')).nanoseconds",
+        "date('10000-01-01')",
+    ] {
+        assert_eq!(
+            run(&format!("RETURN {expr}")).unwrap_err().stage,
+            "execute",
+            "{expr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn calendar_steps_are_whole_units_and_clock_steps_use_instants() -> Result<()> {
     assert_eq!(
         run("WITH date('2024-02-29') AS a, date('2025-02-28') AS b
@@ -156,6 +246,8 @@ fn reject_unknown_or_repeated_components_unsupported_precision_and_overflow() {
         "duration({nanoseconds:0.5})",
         "duration({seconds:1e-10})",
         "duration('P1.5Y1D')",
+        "duration('P0001-2-03T04:05:06')",
+        "duration('PT-1H--1M-1S')",
         "duration('PT1.1234567891S')",
         "duration('P')",
         "duration('PT')",

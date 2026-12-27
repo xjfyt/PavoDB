@@ -121,5 +121,11 @@ python3 tools/conformance/cypher.py --runner target/debug/pavo-runner --neo4j-lo
 
 两者的 `--suite temporal` 使用[启用时态特性的运行器](../../prototypes/execution/TEMPORAL.md)，投影普通标量验证历法、亚秒、夏令时、时间戳与截断。另运行 `python3 tools/conformance/temporal_replay.py --runner target/release/pavo-runner --report "$work/temporal.json"`。该工具启动两个独立 Rust 进程，先在 Python 端核验导出的类型及完整 ISO 串，再以参数回导给第二个进程，逐值比较类型与精度。覆盖夏令时重叠的两个偏移和纪元前一纳秒。
 
+[本地日期差复验](civil_differences.py)独立使用 Python 的公历日期和整数纳秒，年份 0 采用同为闰年的 2000 年映射。种子 12272026 生成 2,048 组无时区端点，交换方向后共 4,096 次查询。逐条核对完整月、完整日、经过的秒与纳秒余数以及分解后的期间。报告记录输入和预期行的联合摘要，使用新的报告路径。夏令时和带时区值仍由上述回放及 [Rust 测试](../../crates/pavodb/tests/duration.rs)覆盖。
+
+```bash
+python3 tools/conformance/civil_differences.py --runner target/release/pavo-runner --report "$work/civil.json"
+```
+
 - [Bolt 驱动验证](BOLT.md)分别检查隔离的 Neo4j 参考实例和本机 PavoDB 直连子集。独立登记协议、类型、事务、书签及范围限制，不合并两个分母。
 - [openCypher M23 场景复验](TCK.md)从固定修订读取官方特性文件，单列执行、失败和未支持的前提或断言。它和本页自编用例使用不同的分母。

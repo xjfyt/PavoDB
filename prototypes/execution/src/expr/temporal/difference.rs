@@ -1,21 +1,25 @@
-//! Calendar differences use the start zone. Elapsed seconds use instants.
+//! Zoned differences use the start zone for calendar units and instants for
+//! elapsed seconds. Civil values need no conversion to a time zone.
 //! For mixed inputs, missing dates and zones come from the other endpoint.
 use super::*;
+
+fn with_date(value: &Moment, other: &Moment) -> DateTime {
+    if value.has_date() {
+        value.local
+    } else {
+        other.local.date().to_datetime(value.local.time())
+    }
+}
 
 fn align(value: &Moment, other: &Moment) -> Result<Moment> {
     if value.kind == TemporalKind::DateTime {
         return Ok(value.clone());
     }
-    let date = if value.has_date() {
-        value.local.date()
-    } else {
-        other.local.date()
-    };
     let donor = if value.zoned() { value } else { other };
     let offset = donor.zone.is_none().then_some(donor.offset);
     Moment::resolve(
         TemporalKind::DateTime,
-        date.to_datetime(value.local.time()),
+        with_date(value, other),
         offset,
         donor.zone.clone(),
     )
@@ -69,9 +73,21 @@ fn difference(name: &str, a: Moment, b: Moment) -> Result<Duration> {
             Err(invalid())
         };
     }
+    let elapsed = name == "duration.inseconds" || !both_dates;
+    if !a.zoned() && !b.zoned() {
+        // The last civil day of year 9999 extends beyond Timestamp::MAX.
+        let start = with_date(&a, &b);
+        let end = with_date(&b, &a);
+        if elapsed {
+            return Duration::new(0, 0, start.duration_until(end).as_nanos());
+        }
+        return calendar(name, start, end, |day| {
+            Ok(day.to_datetime(start.time()).duration_until(end).as_nanos())
+        });
+    }
     let start = align(&a, &b)?;
     let end = align(&b, &a)?.timestamp()?;
-    if name == "duration.inseconds" || !both_dates {
+    if elapsed {
         return Duration::new(
             0,
             0,
@@ -82,8 +98,19 @@ fn difference(name: &str, a: Moment, b: Moment) -> Result<Duration> {
         .zone
         .as_ref()
         .map_or(start.offset, |z| z.to_offset(end));
-    let day = whole_days_end(start.local, end_offset.to_datetime(end))?;
-    let first = start.local.date();
+    calendar(name, start.local, end_offset.to_datetime(end), |day| {
+        Ok(end.as_nanosecond() - advance_date(&start, day)?.as_nanosecond())
+    })
+}
+
+fn calendar(
+    name: &str,
+    start: DateTime,
+    end: DateTime,
+    remainder: impl FnOnce(Date) -> Result<i128>,
+) -> Result<Duration> {
+    let day = whole_days_end(start, end)?;
+    let first = start.date();
     if name == "duration.indays" {
         return Duration::new(0, days_between(first, day), 0);
     }
@@ -94,8 +121,7 @@ fn difference(name: &str, a: Moment, b: Moment) -> Result<Duration> {
     let shift = checked(jiff::Span::new().try_months(months))?;
     let after_months = checked(first.checked_add(shift))?;
     let days = days_between(after_months, day);
-    let nanos = end.as_nanosecond() - advance_date(&start, day)?.as_nanosecond();
-    Duration::new(i128::from(months), days, nanos)
+    Duration::new(i128::from(months), days, remainder(day)?)
 }
 
 pub(in crate::expr) fn apply(name: &str, args: &[Value], budget: &Budget) -> Result<Value> {
