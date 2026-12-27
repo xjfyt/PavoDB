@@ -7,7 +7,9 @@ use std::borrow::BorrowMut;
 use std::collections::BTreeSet;
 
 mod disk;
+mod series;
 pub use disk::DiskImport;
+pub use series::{ImportBatch, ImportBatchPreview};
 
 const TABLE: &str = "PavoImportV1";
 const MAGIC: &str = "pavodb/import/v1";
@@ -597,6 +599,55 @@ impl Batch<'_> {
         }
         record(g, receipt.key, &receipt.digest)
     }
+
+    // Only a fully validated preview may serve as the baseline for another
+    // batch. A row rejection can leave earlier changes in the staging graph.
+    fn resident(
+        &self,
+        before: &Graph,
+        position: u64,
+        mut writer: Option<WriteTxn>,
+    ) -> Result<(ImportReport, Option<Graph>)> {
+        let mut report = ImportReport::new(position);
+        let Some(receipt) = self.prepare(&mut report, |r| {
+            Ok(before
+                .lookup(TABLE, &r.key)
+                .map(|row| row["digest"] == r.digest))
+        })?
+        else {
+            return Ok((report, None));
+        };
+        let mut preview = None;
+        let g = match writer.as_mut() {
+            Some(tx) => tx.graph(),
+            None => preview.insert(before.fork_for_write()),
+        };
+        self.stage(g, &mut report, receipt, Ok)?;
+        if report.status == ImportStatus::Rejected {
+            return Ok((report, None));
+        }
+        // The writer validates against its pinned baseline under the lease.
+        // Preview has no writer, so perform the same validation locally.
+        let result = match &preview {
+            Some(candidate) => candidate
+                .validate_for_commit(before)
+                .and_then(|()| self.budget.check()),
+            None => writer
+                .expect("commit mode acquired a writer before taking the snapshot")
+                .commit_with_budget(self.budget),
+        };
+        if let Err(e) = result {
+            if e.stage == "constraint" {
+                return Ok((report.batch_error(e), None));
+            }
+            return Err(e);
+        }
+        if preview.is_none() {
+            report.position = self.sequence;
+            report.status = ImportStatus::Committed;
+        }
+        Ok((report, preview))
+    }
 }
 
 impl Database {
@@ -618,11 +669,10 @@ impl Database {
         budget: &Budget,
     ) -> Result<ImportReport> {
         budget.check()?;
-        let mut writer = (mode == ImportMode::Commit)
+        let writer = (mode == ImportMode::Commit)
             .then(|| self.0.begin())
             .transpose()?;
         let before = self.0.snapshot()?;
-        let mut report = ImportReport::new(position(&before, source)?);
         let batch = Batch {
             source,
             sequence,
@@ -630,44 +680,7 @@ impl Database {
             edges,
             budget,
         };
-        let Some(receipt) = batch.prepare(&mut report, |r| {
-            Ok(before
-                .lookup(TABLE, &r.key)
-                .map(|row| row["digest"] == r.digest))
-        })?
-        else {
-            return Ok(report);
-        };
-        let mut preview;
-        let g = match writer.as_mut() {
-            Some(tx) => tx.graph(),
-            None => {
-                preview = before.fork_for_write();
-                &mut preview
-            }
-        };
-        batch.stage(g, &mut report, receipt, Ok)?;
-        if report.status == ImportStatus::Rejected {
-            return Ok(report);
-        }
-        // The writer validates against its pinned baseline under the lease.
-        // Preview has no writer, so perform the same validation locally.
-        let result = match mode {
-            ImportMode::Preview => g.validate_for_commit(&before).and_then(|()| budget.check()),
-            ImportMode::Commit => writer
-                .expect("commit mode acquired a writer before taking the snapshot")
-                .commit_with_budget(budget),
-        };
-        if let Err(e) = result {
-            if e.stage == "constraint" {
-                return Ok(report.batch_error(e));
-            }
-            return Err(e);
-        }
-        if mode == ImportMode::Commit {
-            report.position = sequence;
-            report.status = ImportStatus::Committed;
-        }
+        let (report, _) = batch.resident(&before, position(&before, source)?, writer)?;
         Ok(report)
     }
 }

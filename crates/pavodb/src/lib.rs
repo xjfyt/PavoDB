@@ -18,7 +18,10 @@ mod bulk;
 mod import;
 mod json_input;
 pub use bulk::{BulkEdge, BulkIds, BulkNode};
-pub use import::{DiskImport, ImportMode, ImportRejection, ImportReport, ImportStatus};
+pub use import::{
+    DiskImport, ImportBatch, ImportBatchPreview, ImportMode, ImportRejection, ImportReport,
+    ImportStatus,
+};
 #[doc(hidden)]
 pub use json_input::check_json_integers;
 #[doc(hidden)]

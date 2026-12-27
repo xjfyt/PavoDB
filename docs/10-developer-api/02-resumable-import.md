@@ -1,12 +1,14 @@
 # 可恢复导入
 
-> **对应代码** — [普通图导入](../../crates/pavodb/src/import.rs) · [磁盘试导入](../../crates/pavodb/src/import/disk.rs) · [知识导入](../../crates/pavodb-knowledge/src/ledger/import.rs) · [故障与重放测试](../../crates/pavodb/tests/import.rs)
+> **对应代码** — [普通图导入](../../crates/pavodb/src/import.rs) · [多批预览](../../crates/pavodb/src/import/series.rs) · [磁盘试导入](../../crates/pavodb/src/import/disk.rs) · [知识导入](../../crates/pavodb-knowledge/src/ledger/import.rs) · [故障与重放测试](../../crates/pavodb/tests/import.rs)
 > **维护提示** — 来源、业务键、恢复或收据变更时更新
 > **最后验证** — 2026-12-27
 
 ## 一、普通图
 
 常驻 `Database` 可预览和提交。已索引磁盘副本的只读预览见第五节。只对可信、可回退的副本写入。每个来源用稳定的非空标识，最多 1024 字节，不含控制字符。调用方负责固定源文件与分批规则、保留可重放输入和授权来源。序号从 1 开始连续递增。单批节点与关系合计 1 至 4096 行。
+
+### 1、预览或提交一批
 
 ```rust
 use pavodb::{Budget, BulkNode, Database, ImportMode, ImportStatus, Params, json};
@@ -30,6 +32,54 @@ assert_eq!(db.import_position("crm")?, 1);
 `Preview` 固定读快照，校验行及最终唯一性，不验证磁盘可用空间。提交时重新检查。`Rejected` 整批作废，查看 `rejections` 中分组与从 1 开始的行号，批级问题不带行号。查看 `inserted`、`updated` 和 `unchanged` 可知预计或已提交的行数。序号相同且内容一致返回 `Duplicate`，保留较新的修订，内容变化或跳号拒绝。预算、取消、存储失败返回错误。提交结果不明时关闭所有句柄，重开后查询 `import_position`，重送相同序号和输入确认，禁止跳号或在外部猜测已提交位置。
 
 普通图的新序号即使整批都为 `unchanged`，成功的 `Commit` 也会写入收据并推进来源位置。`Rejected` 和 `Duplicate` 的 `inserted`、`updated`、`unchanged` 均为 0。判断提交结果时要看 `status` 和 `position`，不能只看业务行变更数。
+
+### 2、按顺序预览多批
+
+第二批需要引用第一批新增的节点时，把两批一起交给 `Database::preview_import_batches`，或用[命令行多批预览](../11-hosts/00-overview.md)传入 JSON 文件。这个调用固定一个已提交快照，只在内存中逐批试算。可直接使用 `Database::open_read_only` 打开的常驻图。整个调用不申请写者，不写磁盘，不改变原图、收据或来源位置。
+
+```rust
+use pavodb::{Budget, BulkEdge, BulkNode, Database, ImportBatch, ImportStatus, Params, json};
+let db = Database::memory();
+let mut session = db.session();
+session.execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())?;
+session.execute("CREATE REL TABLE E(FROM V TO V)", Params::new())?;
+let nodes = [1, 2].map(|id| BulkNode {
+    label: "V",
+    properties: Params::from_iter([("id".into(), json!(id))]),
+});
+let edges = [BulkEdge {
+    label: "E",
+    source: ("V", json!(1)),
+    target: ("V", json!(2)),
+    properties: Params::new(),
+}];
+let batches = [
+    ImportBatch { sequence: 1, nodes: &nodes, edges: &[] },
+    ImportBatch { sequence: 2, nodes: &[], edges: &edges },
+];
+let plan = db.preview_import_batches("crm", &batches, &Budget::default())?;
+assert!(plan.iter().all(|p| p.report.status == ImportStatus::Ready));
+assert_eq!(plan[1].report.inserted, 1);
+assert_eq!(plan[1].projected_position, 2);
+assert_eq!(plan[1].report.position, 0);
+assert_eq!(db.import_position("crm")?, 0);
+```
+
+按原始输入顺序返回每项的 `ImportBatchPreview`。以数组位置识别批次，用 `sequence` 识别来源序号，拒绝行号仍在当前批次的节点组或关系组内从 1 起算。所有 `report.position` 都是起始快照的真实位置。`projected_position` 只表示试算到该项结束时的预计位置，不可用来确认提交、跳过已预览数据或更新外部检查点。
+
+| `report.status` | 后续批次看到的内容 |
+|---|---|
+| `Ready` | 本批的行和临时收据都可见，预计位置推进到本批序号，包括整批未变的情况 |
+| `Duplicate` | 现有收据或本次预览的临时收据匹配，保留之前的图与预计位置。判断是否已提交要另查实际收据 |
+| `Rejected` | 丢弃本批全部改动，继续核对后续输入。下一批直接跳号会被拒绝，可以先用原序号提供修正批 |
+
+最多 `ImportBatch::MAX_SERIES_BATCHES` 批（64），所有输入合计不超过 `ImportBatch::MAX_SERIES_ROWS` 行（65,536），重放和拒绝项也计入。空序列或超出整体上限返回 `import` 错误。整体限制内，单批为空或超过 4,096 行仍按该批 `Rejected` 处理。
+
+所有批次共用一个 `Budget`，包括结果数组和逐批检查。预算不足、取消或存储错误使整个调用返回错误。常驻快照、写时复制及唯一性校验另有内存成本，预算字节不能替代进程内存上限。正式提交须逐批重新校验并核对真实收据。
+
+`Ready` 只确认业务校验和收据规则。打开 v2 副本时，`max_graph_bytes` 限制已有图的逻辑值总量。预览不为预计结果执行落盘编码检查。正式提交还要满足[存储限制](../../prototypes/storage/README.md)，每条 JSON 编码值最多 8 MiB，目录、节点和关系三张表的值合计不得超过该句柄的 `max_graph_bytes`，收据也占用额度。写前另查物理可用空间，给索引、事务和文件增长留余量。预览不预留空间，逻辑总量也无法换算剩余磁盘容量。
+
+[容量回归](../../crates/pavodb/tests/import_batches.rs)把上限设为原图的 `logical_bytes`。新增节点和引用它的下一批关系均为 `Ready`，预计位置从 1 推至 3。在同一上限下实际提交首批会返回 `storage` 错误。原图和真实位置在失败后及重开后均保持不变。
 
 ## 二、持久化与回退
 
@@ -142,7 +192,7 @@ target/release/examples/disk_import fixture.pavo
 要预判第二批能否引用第一批的新节点，先确定两批使用哪份数据。[多批回归](../../crates/pavodb/tests/import_batches.rs)从同一合成原件出发，分别核对两种流程。
 
 - 独立预览时，来源已提交到 1，两批都在原件上用序号 2 试算。直接把第二批改成序号 3 会先遇到跳号，无法判断端点是否存在。
-- 累积核对时，在单独的常驻副本上提交第一批，重开确认位置为 2，才用序号 3 预览第二批。每次提交前都比较常驻和按需预览，提交后核对收据位置。原件全程只读。
+- 累积核对时，在只读常驻图上用第一节的 `preview_import_batches` 一次传入序号 2 和 3。另在单独的常驻副本上提交第一批，重开确认位置为 2，再预览并提交第二批。比较各批预测与副本结果，原件全程只读。`DiskImport::preview_batch` 仍只看一批。
 
 例如原件已有节点 0，输入依次为节点 1 至 4096，以及从 0 指向 4096 的关系。4097 行整批被拒。切分位置决定了第二批能否独立通过。
 

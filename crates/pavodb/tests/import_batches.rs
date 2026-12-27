@@ -1,7 +1,7 @@
-//! Compare independent previews against a sequence committed only on a disposable copy.
+//! Compare independent and cumulative previews with commits on a disposable copy.
 use pavodb::{
-    Budget, BulkEdge, BulkNode, Database, DiskImport, ImportMode::*, ImportReport, ImportStatus::*,
-    Params, RecordReader, Result, StoreOptions, json,
+    Budget, BulkEdge, BulkNode, Database, DiskImport, ImportBatch, ImportMode::*, ImportReport,
+    ImportStatus::*, Params, RecordReader, Result, StoreOptions, json,
 };
 use std::{fs, path::Path};
 
@@ -23,6 +23,25 @@ fn edge(src: i64, dst: i64) -> BulkEdge<'static> {
         source: ("V", json!(src)),
         target: ("V", json!(dst)),
         properties: Params::new(),
+    }
+}
+
+fn unique(id: i64, value: &str) -> BulkNode<'static> {
+    BulkNode {
+        label: "U",
+        properties: Params::from_iter([("id".into(), json!(id)), ("code".into(), json!(value))]),
+    }
+}
+
+fn batch<'a>(
+    sequence: u64,
+    nodes: &'a [BulkNode<'a>],
+    edges: &'a [BulkEdge<'a>],
+) -> ImportBatch<'a> {
+    ImportBatch {
+        sequence,
+        nodes,
+        edges,
     }
 }
 
@@ -147,6 +166,197 @@ fn rejected(r: &ImportReport, group: &str, row: Option<usize>, reason: &str) {
 }
 
 #[test]
+fn cumulative_preview_matches_commits_including_retries_and_late_rejections() -> Result<()> {
+    with_seed(|seed, copy| {
+        let original = [node(0)];
+        let first = [node(1), unique(1, "A")];
+        let missing = [edge(0, 1), edge(1, 99)];
+        let conflict = [node(2), unique(2, "A")];
+        let correction = [unique(1, "B")];
+        let outgoing = [edge(1, 2), edge(0, 0)];
+        let repeated = [node(3), node(3)];
+        let inputs = [
+            batch(1, &original, &[]),     // committed replay
+            batch(2, &first, &missing),   // last edge rejects all rows
+            batch(3, &first, &[]),        // still a gap
+            batch(2, &[], &missing[..1]), // node 1 did not leak
+            batch(2, &first, &[]),
+            batch(3, &[], &missing[..1]),    // now node 1 is visible
+            batch(4, &first, &missing[..1]), // unchanged, but advances
+            batch(5, &conflict, &[]),        // UNIQUE at validation
+            batch(5, &[], &outgoing[..1]),   // node 2 did not leak
+            batch(5, &correction, &[]),      // frees A
+            batch(6, &conflict, &[]),
+            batch(2, &first, &[]),      // projected replay after correction
+            batch(2, &correction, &[]), // receipt with other rows
+            batch(7, &repeated, &[]),
+            batch(7, &[], &outgoing),      // ambiguous parallel edges
+            batch(7, &[], &outgoing[..1]), // first edge did not leak
+        ];
+        let preview = || {
+            seed.resident
+                .preview_import_batches(FEED, &inputs, &Budget::default())
+        };
+        let projected = preview()?;
+        assert_eq!(projected.len(), inputs.len());
+        assert_eq!(projected[1].report.rejections[0].row, Some(2));
+        assert_eq!(projected[6].report.unchanged, 3);
+        assert_eq!(projected[7].report.rejections[0].error.stage, "constraint");
+        assert_eq!(projected[9].report.updated, 1);
+        assert_eq!(projected[11].report.status, Duplicate);
+        assert_eq!(projected[15].report.inserted, 1);
+        let reference = Database::open_existing(copy)?;
+        for (input, item) in inputs.iter().zip(&projected) {
+            let mut actual = reference.import_batch(
+                FEED,
+                input.sequence,
+                input.nodes,
+                input.edges,
+                Commit,
+                &Budget::default(),
+            )?;
+            assert_eq!(item.sequence, input.sequence);
+            assert_eq!(item.projected_position, actual.position);
+            if actual.status == Committed {
+                actual.status = Ready;
+            }
+            actual.position = 1;
+            assert_eq!(item.report, actual);
+        }
+        assert_eq!(reference.import_position(FEED)?, 7);
+        assert_eq!(seed.resident.import_position(FEED)?, 1);
+        assert_eq!(preview()?, projected);
+        Ok(())
+    })
+}
+
+#[test]
+fn ready_series_can_exceed_the_commit_capacity_without_advancing_receipts() -> Result<()> {
+    with_seed(|_, copy| {
+        let original = fs::read(copy).unwrap();
+        let before = RecordReader::open(copy)?.info();
+        let options = StoreOptions::new(before.logical_bytes)?;
+        let nodes = [node(1)];
+        let edges = [edge(0, 1)];
+        let inputs = [batch(2, &nodes, &[]), batch(3, &[], &edges)];
+        let check_original = |db: &Database| -> Result<()> {
+            assert_eq!(db.import_position(FEED)?, 1);
+            assert_eq!(
+                db.session()
+                    .execute("MATCH (v:V) RETURN v.id", Params::new())?
+                    .rows,
+                [[json!(0)]]
+            );
+            Ok(())
+        };
+        {
+            let db = Database::open_read_only_with_options(copy, options)?;
+            let plan = db.preview_import_batches(FEED, &inputs, &Budget::default())?;
+            assert_eq!(plan.len(), 2);
+            for item in &plan {
+                assert_eq!(item.report.status, Ready);
+                assert_eq!((item.report.position, item.report.inserted), (1, 1));
+                assert_eq!(item.projected_position, item.sequence);
+            }
+            check_original(&db)?;
+        }
+        assert!(
+            fs::read(copy).unwrap() == original,
+            "preview changed file bytes"
+        );
+        {
+            let db = Database::open_existing_with_options(copy, options)?;
+            let error = db
+                .import_batch(FEED, 2, &nodes, &[], Commit, &Budget::default())
+                .unwrap_err();
+            assert_eq!(error.stage, "storage");
+            assert!(error.message.contains("max_graph_bytes"));
+            check_original(&db)?;
+        }
+        assert_eq!(RecordReader::open(copy)?.info(), before);
+        check_original(&Database::open_read_only_with_options(copy, options)?)
+    })
+}
+
+#[test]
+fn cumulative_preview_uses_one_quota_and_ignores_pending_writes() -> Result<()> {
+    let db = Database::memory();
+    let mut writer = db.session();
+    writer.execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())?;
+    writer.begin(false)?;
+    writer.execute("CREATE (:V {id:1})", Params::new())?;
+    let rows = [node(1), node(2)];
+    let batches = [batch(1, &rows[..1], &[]), batch(2, &rows[1..], &[])];
+    let (metered, usage) = Budget::default().metered();
+    let first = db.preview_import_batches(FEED, &batches[..1], &metered)?;
+    assert_eq!(first[0].report.inserted, 1);
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    for (limit, stage) in [
+        (Budget::new(usage.used().0, usize::MAX), "budget"),
+        (Budget::new(usize::MAX, 0), "budget"),
+        (cancelled, "cancelled"),
+    ] {
+        assert_eq!(
+            db.preview_import_batches(FEED, &batches, &limit)
+                .unwrap_err()
+                .stage,
+            stage
+        );
+    }
+    let ready = db.preview_import_batches(FEED, &batches, &Budget::default())?;
+    assert_eq!(ready[1].projected_position, 2);
+    assert!(
+        ready
+            .iter()
+            .all(|r| r.report.position == 0 && r.report.inserted == 1)
+    );
+    writer.commit()?;
+    assert_eq!(db.import_position(FEED)?, 0);
+    assert_eq!(
+        writer.execute("MATCH (n) RETURN n.id", Params::new())?.rows,
+        [[json!(1)]]
+    );
+    Ok(())
+}
+
+#[test]
+fn series_limits_count_even_rejections_and_duplicates() -> Result<()> {
+    let db = Database::memory();
+    db.session()
+        .execute("CREATE NODE TABLE V(id INT64 PRIMARY KEY)", Params::new())?;
+    let rows: Vec<_> = (0..4096).map(node).collect();
+    let edges = [edge(0, 1)];
+    let full = batch(1, &rows, &[]);
+    let empty = batch(1, &[], &[]);
+    let run =
+        |batches: &[ImportBatch]| db.preview_import_batches(FEED, batches, &Budget::default());
+    assert_eq!(run(&[]).unwrap_err().stage, "import");
+    assert_eq!(run(&[empty; 65]).unwrap_err().stage, "import");
+    let mut mixed = [empty; 64];
+    mixed[0] = batch(1, &rows, &edges);
+    let rejected = run(&mixed)?;
+    assert_eq!(rejected.len(), 64);
+    assert!(
+        rejected
+            .iter()
+            .all(|r| r.report.status == Rejected && r.projected_position == 0)
+    );
+    let mut retries = vec![full; 16];
+    let at_limit = run(&retries)?;
+    assert_eq!(at_limit[0].report.inserted, 4096);
+    assert!(
+        at_limit[1..]
+            .iter()
+            .all(|r| r.report.status == Duplicate && r.projected_position == 1)
+    );
+    retries.push(batch(2, &[], &edges));
+    assert_eq!(run(&retries).unwrap_err().stage, "import");
+    assert_eq!(db.import_position(FEED)?, 0);
+    Ok(())
+}
+
+#[test]
 fn splitting_the_same_4097_rows_changes_only_independent_endpoint_visibility() -> Result<()> {
     with_seed(|seed, copy| {
         let nodes: Vec<_> = (1..=4096).map(node).collect();
@@ -172,8 +382,23 @@ fn splitting_the_same_4097_rows_changes_only_independent_endpoint_visibility() -
 
             let fork = copy.with_file_name(format!("split-{split}.pavo"));
             fs::copy(copy, &fork).unwrap();
+            let series = seed.resident.preview_import_batches(
+                FEED,
+                &[batch(2, head, &[]), batch(3, tail, &edges)],
+                &Budget::default(),
+            )?;
+            assert_eq!(series[0].report, first);
+            assert_eq!(series[0].projected_position, 2);
+            assert_eq!(series[1].projected_position, 3);
             assert_eq!(submit(&fork, 2, head, &[])?.matching(), first);
             let final_batch = submit(&fork, 3, tail, &edges)?.matching();
+            assert_eq!(
+                series[1].report,
+                ImportReport {
+                    position: 1,
+                    ..final_batch.clone()
+                }
+            );
             assert_eq!(
                 (
                     final_batch.status,
@@ -252,10 +477,6 @@ fn failed_tail_does_not_leak_rows_or_consume_a_sequence() -> Result<()> {
 
 #[test]
 fn corrections_and_extra_keys_need_the_full_graph_but_replay_needs_only_a_receipt() -> Result<()> {
-    let unique = |id: i64, value: &str| BulkNode {
-        label: "U",
-        properties: Params::from_iter([("id".into(), json!(id)), ("code".into(), json!(value))]),
-    };
     with_seed(|seed, copy| {
         let rows = [node(1), unique(1, "A")];
         let plans = submit(copy, 2, &rows, &[])?;

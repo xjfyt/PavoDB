@@ -38,7 +38,7 @@ PavoDB 为 `0.1.0-preview.1` 开发预览。[知识图谱与本体 K0 至 K8](09
 | 任务 | 能力与约束 |
 |---|---|
 | P1 | [常驻按需会话](../11-hosts/03-disk-session.md)复用审计和快照，可选语句缓存并显式统计读量和预算，写入限同宽整数 |
-| P2 | [提交内收据](../10-developer-api/02-resumable-import.md)支持幂等重放和位置查询。按需试导入仅预览插入，正式导入仍需常驻 |
+| P2 | [提交内收据](../10-developer-api/02-resumable-import.md)支持幂等重放和位置查询。按需试导入仅预览单批插入，常驻图可按顺序预览多批，正式导入仍需常驻 |
 | P3 | [可见范围索引](../04-modules/12-knowledge-search.md)按可信游标分阶段刷新，撤权或提交状态不明时拒绝旧视图 |
 | P4 | [Python](../../tools/python/README.md)、[TypeScript](../../tools/typescript/README.md)分页、取消与统计对照，另有[本地统计页](../../tools/bench/profile-report.md) |
 | P5 | [格式回归](../../prototypes/storage/COMPATIBILITY.md)、[连续恢复演练](../05-maintenance/02-recovery.md)以及[打包验证](../06-build/01-local-checks.md) |
