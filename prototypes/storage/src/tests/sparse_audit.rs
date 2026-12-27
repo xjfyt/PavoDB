@@ -128,6 +128,34 @@ fn an_extra_key_in_the_first_gap_cannot_hide_a_later_missing_edge() -> Result<()
 }
 
 #[test]
+fn a_singleton_scan_reports_the_missing_last_key_at_cursor_exhaustion() -> Result<()> {
+    for shape in [Shape::Singleton, Shape::WideSingleton] {
+        let spec = Spec { shape, base: BASE };
+        let rows = spec.count() as usize;
+        let (first, from, _) = spec.edge(0);
+        // The last edge wraps back to the first node, so the highest
+        // endpoint has different edge IDs in the two sorted directions.
+        let (out_id, high, low) = spec.edge(spec.count() - 1);
+        let (in_id, _, to) = spec.edge(spec.count() - 2);
+        assert_eq!((low, high), (from, to));
+        assert!(low < high && first < in_id && in_id < out_id);
+
+        let f = Fixture::new();
+        spec.create(&f.0)?;
+        for (table, column, id) in [("ix1_out", "_src", out_id), ("ix1_in", "_dst", in_id)] {
+            // Keep the entire direction in one batch. The substitute sorts
+            // before the initial seek, so no earlier gap breaks the scan.
+            let stray = (low, first - 1);
+            substitute_key(&f, table, (high, id), stray)?;
+            assert_missing(&f, shape, column, id, rows)?;
+            substitute_key(&f, table, stray, (high, id))?;
+        }
+        RecordReader::open(&f.0)?.verify_batched(&Budget::default(), rows)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_later_batch_can_interleave_at_an_endpoint_transition() -> Result<()> {
     // Eight wide or 24 packed entries per batch. Each endpoint occurs
     // once here, but edge 32 sorts between edges 0 and 1 in both tables.
