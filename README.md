@@ -1,13 +1,13 @@
 # PavoDB
 
 > **维护提示** — 当前能力、限制和运行命令变化时更新
-> **最后验证** — 2026-12-27
+> **最后验证** — 2026-12-28
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or a local HTTP or Bolt 5.4 server.
 
 PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预览**，支持强类型节点与多端点关系、参数化 Cypher、只读 UNION、属性更新、显式事务和按记录持久化。内置 25 个图算法过程，并提供带证据的 GraphRAG 检索和本体检查。默认构建无需 C++ 图数据库、Python、前端或后台服务。
 
-[文档中心](docs/README.md) · [命令行](docs/11-hosts/00-overview.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [跨平台实测](docs/08-progress/19-integrated-preview.md) · [下一阶段](docs/09-archive/plans/2026-12-26-next-experiments.md)
+[文档中心](docs/README.md) · [命令行](docs/11-hosts/00-overview.md) · [Rust 接口](docs/10-developer-api/00-overview.md) · [查询范围](prototypes/language/README.md) · [跨平台实测](docs/08-progress/27-package-evidence.md) · [下一阶段](docs/09-archive/plans/2026-12-28-next-priorities.md)
 
 ## 一、运行一个图
 
@@ -119,7 +119,8 @@ fi
 
 | 目的 | 入口 |
 |---|---|
-| 核对候选与平台 | [发行页](https://github.com/xjfyt/PavoDB/releases) · [平台、包内程序与中断恢复](docs/08-progress/21-preview-validation.md) · [预览包、差分与恢复](docs/08-progress/17-preview-matrix.md) · [集成复验](docs/08-progress/19-integrated-preview.md) |
+| 核对候选与平台 | [发行页](https://github.com/xjfyt/PavoDB/releases) · [归档、平台与程序核对](docs/08-progress/27-package-evidence.md) · [前次平台与恢复](docs/08-progress/21-preview-validation.md) · [预览包、差分与恢复](docs/08-progress/17-preview-matrix.md) · [集成复验](docs/08-progress/19-integrated-preview.md) |
 | 评估大图和检索 | [按需查询与试导入](docs/08-progress/15-query-and-import.md) · [检索与语义](docs/08-progress/16-retrieval-and-validation.md) · [开库、准备与分页](docs/08-progress/18-audit-and-pagination.md) |
-| 评估按需点查与写入 | [文件保全、撤权与语义](docs/08-progress/20-storage-and-semantics.md) · [缓存与邻接审计](docs/08-progress/22-cache-and-audit.md) · [快照、慢回执与中断](docs/08-progress/25-write-latency.md) |
+| 评估按需点查与写入 | [文件保全、撤权与语义](docs/08-progress/20-storage-and-semantics.md) · [缓存与邻接审计](docs/08-progress/22-cache-and-audit.md) · [开库与整场耗时](docs/08-progress/23-session-comparisons.md) · [长测记录](docs/08-progress/24-endurance.md) · [快照、慢回执与中断](docs/08-progress/25-write-latency.md) |
+| 评估导入与检索 | [试算内存、主键核对、近邻检索与社区刷新](docs/08-progress/26-import-and-search.md) · [复算操作](tools/bench/README.md) |
 | 追溯演进 | [内核差异](docs/08-progress/05-engine.md) · [K0 至 K8](docs/08-progress/09-knowledge-roadmap.md) · [大图实测](docs/08-progress/11-workload-results.md) · [导入与推理](docs/08-progress/14-import-audit-and-inference.md) · [路线图](docs/09-archive/plans/2026-12-19-roadmap.md) |

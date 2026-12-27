@@ -2,7 +2,7 @@
 
 > **对应代码** — [平台检查](../../scripts/check-platform.py) · [脚本回归](../../scripts/test_check_platform.py) · [本地集中检查](01-local-checks.md)
 > **维护提示** — 更换系统基线、原生工具链、二进制名或恢复判据时，同步更新命令和记录模板
-> **最后验证** — 2026-12-27
+> **最后验证** — 2026-12-28
 
 ## 一、换机后从这里开始
 
@@ -10,13 +10,13 @@
 
 | 环境 | 本轮状态 | 特别核对 |
 |---|---|---|
-| Windows x64 | [Windows 11 已复验](../08-progress/21-preview-validation.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
-| Linux x86_64 | [Ubuntu 与 AlmaLinux 8.10 用户空间已复验](../08-progress/21-preview-validation.md)。Linux 5.4 虚拟机仅查中断恢复。[Rocky 8 用户空间](../08-progress/10-platform-evidence.md)仅有此前候选记录 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
-| Linux arm64 | [交叉构建与模拟复验](../08-progress/21-preview-validation.md)，待实机验证 | 原生构建、指针宽度与 ABI、同一随机种子的查询结果 |
+| Windows x64 | [Windows 11 已复验](../08-progress/27-package-evidence.md)，Windows 10 待测 | MSVC、DLL 导出及搬移、NTFS 文件占用、中文路径、控制台进程组 |
+| Linux x86_64 | [Ubuntu 与 AlmaLinux 8.10 用户空间已复验](../08-progress/27-package-evidence.md)。Linux 5.4 虚拟机仅查中断恢复。[Rocky 8 用户空间](../08-progress/10-platform-evidence.md)仅有此前候选记录 | 实际动态加载、文件锁、共享库搜索路径、SIGTERM 与中断恢复 |
+| Linux arm64 | [交叉构建与模拟复验](../08-progress/27-package-evidence.md)，待实机验证 | 原生构建、指针宽度与 ABI、同一随机种子的查询结果 |
 | macOS arm64 | 本轮待实机验证，历史记录见[实施台账](../08-progress/01-status.md) | 安装名、运行路径、只读文件及进程退出 |
 | macOS Intel 或 macOS 12 最低目标 | 待实机验证 | 核对实际 CPU、系统版本和完整构建产物 |
 
-最新一组[归档复验](../08-progress/21-preview-validation.md)对应 `abf7782`。在 Windows 和 Ubuntu 上分别核对包内程序与同一源码的工作区构建。AlmaLinux 8.10 为 Ubuntu 宿主的容器用户空间。ARM64 为交叉构建后在模拟器验证的子集。表中的系统版本仅表示实际覆盖范围。
+最新一组[归档复验](../08-progress/27-package-evidence.md)对应 `a4b7233`。三套 x86_64 环境分别核对了平台清单、保留的发行程序和归档内文件。AlmaLinux 8.10 为 Ubuntu 宿主上的容器用户空间。ARM64 为 `c4842fc` 交叉构建与模拟运行的子集，后续客户端另行复验。表中的系统版本仅表示实际覆盖范围。
 
 [路线图](../09-archive/plans/2026-12-19-roadmap.md)中的最低版本是验证目标。高版本机器上构建成功、交叉编译或模拟器执行不能代替目标系统的运行记录。Windows arm64、Linux musl 等其他组合若有需要另开记录，不沿用上表结论。
 
