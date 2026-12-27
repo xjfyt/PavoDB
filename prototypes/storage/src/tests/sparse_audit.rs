@@ -54,7 +54,9 @@ fn sparse_switches_preserve_exact_limits_and_charges() -> Result<()> {
             result?;
             assert_eq!(charged, limit);
             let n = spec.count();
-            let packed = if matches!(shape, Shape::Offset | Shape::Wide) {
+            let packed = if spec.edge(0).1 > SHORT {
+                0
+            } else if matches!(shape, Shape::Offset | Shape::Wide) {
                 split
             } else {
                 n

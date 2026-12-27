@@ -13,15 +13,19 @@ pub enum Shape {
     Spaced,
     Offset,
     Wide,
+    WideSingleton,
+    WideSpaced,
 }
 
 impl Shape {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Singleton,
         Self::Rare,
         Self::Spaced,
         Self::Offset,
         Self::Wide,
+        Self::WideSingleton,
+        Self::WideSpaced,
     ];
 
     pub fn name(self) -> &'static str {
@@ -31,6 +35,8 @@ impl Shape {
             Self::Spaced => "spaced",
             Self::Offset => "offset",
             Self::Wide => "wide",
+            Self::WideSingleton => "wide-singleton",
+            Self::WideSpaced => "wide-spaced",
         }
     }
 }
@@ -47,10 +53,12 @@ impl Spec {
     }
 
     fn node_id(self, i: u64) -> u64 {
-        if self.shape == Shape::Wide && i >= self.base / 4 {
-            MAX_NODE + (i - self.base / 4)
-        } else {
-            i + 1
+        match self.shape {
+            Shape::Wide if i >= self.base / 4 => MAX_NODE + (i - self.base / 4),
+            // Both controls overflow the first packed key, but their IDs
+            // remain contiguous relative to the endpoint cache's first ID.
+            Shape::WideSingleton | Shape::WideSpaced => MAX_NODE + 1 + i,
+            _ => i + 1,
         }
     }
 
@@ -75,7 +83,17 @@ impl Spec {
             normal(i)
         };
         let (a, b) = match self.shape {
-            Shape::Singleton => (i, (i + 1) % self.count()),
+            Shape::Singleton | Shape::WideSingleton => (i, (i + 1) % self.count()),
+            Shape::WideSpaced => {
+                // Eight uses per active endpoint per full batch. Even the
+                // five-edge tail repeats both endpoints in each direction.
+                let groups = if i < self.base {
+                    self.base.min(1 << 18) / 8
+                } else {
+                    2
+                };
+                (i % groups, (i + 1) % groups)
+            }
             Shape::Rare => {
                 let k = i - u64::from(i % 128 == 1);
                 (k, (k + 1) % self.count())

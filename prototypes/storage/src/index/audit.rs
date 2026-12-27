@@ -183,45 +183,17 @@ impl Packed {
         ] {
             budget.check()?;
             self.keys.sort_unstable();
-            let mut cursor = None;
-            let mut keys = self.keys.iter_mut().peekable();
-            while let Some(key) = keys.next() {
-                budget.check()?;
+            let keys = self.keys.iter_mut().map(|key| {
                 let node = *key >> Self::SHIFT;
                 let offset = (*key >> Self::NODE_BITS) & Self::OFFSET;
-                // push() obtained this offset by checked subtraction from
-                // an actual u64 ID. Reconstructing it cannot overflow.
-                let expected = (node, self.first + offset);
-                let more = keys.peek().is_some_and(|k| **k >> Self::SHIFT == node);
-                // IDs in a batch increase even across holes. Seek once per run,
-                // stop at its last expected key and point-check singletons.
-                if more && cursor.is_none() {
-                    cursor = Some(
-                        table
-                            .lower_bound(std::ops::Bound::Included(expected))
-                            .map_err(storage)?,
-                    );
-                    budget.check()?;
-                }
-                if let Some(scan) = &mut cursor {
-                    let actual = scan.next().map_err(storage)?.map(|(k, _)| k.value());
-                    if actual != Some(expected) {
-                        // A stray key could precede a real one. Check the exact
-                        // key to preserve the missing-ID diagnostic and reseek.
-                        cursor = None;
-                        budget.check()?;
-                    }
-                }
-                if cursor.is_none() {
-                    check_key(table, name, expected)?;
-                }
-                if !more {
-                    cursor = None;
-                }
                 if out {
                     *key = (*key << Self::SHIFT) | (offset << Self::NODE_BITS) | node;
                 }
-            }
+                // push() obtained this offset by checked subtraction from
+                // an actual u64 ID. Reconstructing it cannot overflow.
+                (node, self.first + offset)
+            });
+            check_sorted(table, name, budget, keys)?;
         }
         self.keys.clear();
         Ok(())
@@ -290,10 +262,7 @@ impl<'a> Audit<'a> {
             self.budget.check()?;
             let key = |&(src, dst, id): &Endpoints| (if out { src } else { dst }, id);
             self.edges.sort_unstable_by_key(key);
-            for edge in &self.edges {
-                self.budget.check()?;
-                check_key(table, name, key(edge))?;
-            }
+            check_sorted(table, name, self.budget, self.edges.iter().map(key))?;
         }
         self.wide_edges += self.edges.len() as u64;
         self.edges.clear();
@@ -402,6 +371,47 @@ impl<'a> Audit<'a> {
         }
         Ok(())
     }
+}
+
+// Each batch is ordered by endpoint and then by edge ID. Seek once per
+// run, stop at its last expected key and point-check singletons. Neither
+// sparse IDs nor a run split across batches require a successor key.
+fn check_sorted(
+    table: &ReadOnlyTable<(u64, u64), ()>,
+    name: &str,
+    budget: &Budget,
+    keys: impl Iterator<Item = (u64, u64)>,
+) -> Result<()> {
+    let mut cursor = None;
+    let mut keys = keys.peekable();
+    while let Some(expected) = keys.next() {
+        budget.check()?;
+        let more = keys.peek().is_some_and(|next| next.0 == expected.0);
+        if more && cursor.is_none() {
+            cursor = Some(
+                table
+                    .lower_bound(std::ops::Bound::Included(expected))
+                    .map_err(storage)?,
+            );
+            budget.check()?;
+        }
+        if let Some(scan) = &mut cursor {
+            let actual = scan.next().map_err(storage)?.map(|(k, _)| k.value());
+            if actual != Some(expected) {
+                // A stray key could precede a real one. Check the exact
+                // key to preserve the missing-ID diagnostic and reseek.
+                cursor = None;
+                budget.check()?;
+            }
+        }
+        if cursor.is_none() {
+            check_key(table, name, expected)?;
+        }
+        if !more {
+            cursor = None;
+        }
+    }
+    Ok(())
 }
 
 fn check_key(table: &ReadOnlyTable<(u64, u64), ()>, name: &str, key: (u64, u64)) -> Result<()> {

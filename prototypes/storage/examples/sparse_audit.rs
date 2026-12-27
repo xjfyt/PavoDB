@@ -47,6 +47,8 @@ fn check_profile(a: &IndexAudit, spec: Spec) -> Result<()> {
     // Larger fixtures fit the 786,432-element packed array unless an ID spills.
     let (packed, wide, direct) = if n < 1 << 18 {
         (0, 0, n)
+    } else if matches!(spec.shape, Shape::WideSingleton | Shape::WideSpaced) {
+        (0, n, 0)
     } else if matches!(spec.shape, Shape::Offset | Shape::Wide) {
         (split, n - split, 0)
     } else {
@@ -113,7 +115,7 @@ fn run(prepare: bool, spec: Spec, path: &Path) -> Result<Value> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "expected prepare|sample singleton|rare|spaced|offset|wide BASE FILE";
+    let usage = "expected prepare|sample singleton|rare|spaced|offset|wide|wide-singleton|wide-spaced BASE FILE";
     let prepare = match args.next().as_deref().and_then(|s| s.to_str()) {
         Some("prepare") => true,
         Some("sample") => false,
@@ -131,6 +133,39 @@ fn main() -> Result<()> {
     }
     println!("{}", run(prepare, Spec { shape, base }, Path::new(&path))?);
     Ok(())
+}
+
+#[test]
+fn wide_controls_have_the_same_ids_and_distinct_per_batch_frequencies() {
+    let first = 1_u64 << 22;
+    for base in [262_144, 524_288] {
+        let single = Spec {
+            shape: Shape::WideSingleton,
+            base,
+        };
+        let repeated = Spec {
+            shape: Shape::WideSpaced,
+            base,
+        };
+        for start in (0..=base).step_by(262_144) {
+            let tail = start == base;
+            let mut counts = vec![[0u32; 2]; if tail { 2 } else { 32_768 }];
+            for i in start..(start + 262_144).min(single.count()) {
+                let (id, src, dst) = single.edge(i);
+                assert_eq!((src, dst), (first + i, first + (i + 1) % single.count()));
+                let (other, a, b) = repeated.edge(i);
+                assert_eq!(id, other);
+                assert_ne!(a, b);
+                counts[(a - first) as usize][0] += 1;
+                counts[(b - first) as usize][1] += 1;
+            }
+            if tail {
+                assert_eq!(counts, [[3, 2], [2, 3]]);
+            } else {
+                assert!(counts.iter().all(|&pair| pair == [8, 8]));
+            }
+        }
+    }
 }
 
 #[test]
