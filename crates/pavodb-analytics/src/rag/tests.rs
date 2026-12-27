@@ -74,6 +74,41 @@ fn query(name: &str, opts: Value) -> Result<Output> {
 }
 
 #[test]
+fn flat_search_matches_public_projection_and_still_validates_edges() -> Result<()> {
+    let mut g = corpus()?;
+    for has_edges in [true, false] {
+        if !has_edges {
+            for id in 4..=8 {
+                g.delete(id, false)?;
+            }
+            assert!(g.edges.is_empty());
+        }
+        let opts = props(json!({"vector":[0,1],"directed":false,"topK":2}));
+        let (full, all) = Budget::default().metered();
+        let graph = Projection::new(&g, &opts, &full)?;
+        assert_eq!(graph.adj.len(), graph.ids.len());
+        assert_eq!(graph.rev.len(), graph.ids.len());
+        let expected = run("rag.search", &graph, &opts, &full)?;
+        let (limited, used) = Budget::default().metered();
+        assert_eq!(call("RAG.SEARCH", &g, &opts, &limited)?, expected);
+        assert_eq!(used.used(), all.used());
+        let flat = Projection::build(&g, &opts, &Budget::default(), false)?;
+        assert_eq!((flat.adj.capacity(), flat.rev.capacity()), (0, 0));
+        let (work, bytes) = all.used();
+        for (n, b) in [(work - 1, bytes), (work, bytes - 1)] {
+            let err = call("rag.search", &g, &opts, &Budget::new(n, b)).unwrap_err();
+            assert_eq!(err.stage, "budget");
+        }
+        let bad = props(json!({"vector":[1,0],"weight":"missing"}));
+        assert_eq!(
+            call("rag.search", &g, &bad, &Budget::default()).is_err(),
+            has_edges
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn bm25_length_frequency_and_unicode_excerpt() -> Result<()> {
     let out = query("rag.search", json!({"query":"DATA","fields":["content"]}))?;
     let idf = (3.0_f64 / 2.5).ln();
@@ -105,6 +140,74 @@ fn hybrid_merges_before_top_k_and_ignores_missing_channel() -> Result<()> {
     assert_eq!(out.rows[0][0], 2);
     assert_eq!(out.rows[0][2], json!(2.0 / 62.0));
     assert_eq!(out.rows[0][4], json!(0.6));
+    Ok(())
+}
+
+#[test]
+fn selected_prefix_matches_full_order_for_ties_fusion_and_empty_results() -> Result<()> {
+    let mut g = corpus()?;
+    for i in 0..36 {
+        let embedding = ["[1,0]", "[0,1]", "[-1,0]"][i % 3];
+        let content = if i % 2 == 0 { "needle" } else { "other" };
+        g.insert_node(
+            "Doc",
+            props(json!({"id":format!("extra-{i}"), "content":content,
+                "source":"shared", "embedding":embedding})),
+        )?;
+    }
+    for input in [
+        json!({"vector":[1,0]}),
+        json!({"query":"needle"}),
+        json!({"query":"needle","vector":[1,0],"minCosine":0.1}),
+        json!({"query":"absent"}),
+    ] {
+        let mut opts = props(input);
+        // Isolate seeds in the context output, including tied rows across the cutoff.
+        opts.insert("edgeLabels".into(), json!([]));
+        let mut reference = opts.clone();
+        // This nonbinding quota forces a full sort before source diversification.
+        reference.insert("maxPerSource".into(), json!(1000));
+        reference.insert("topK".into(), json!(1000));
+        for name in ["rag.search", "rag.context"] {
+            let all = call(name, &g, &reference, &Budget::default())?.rows;
+            if !opts.contains_key("query") {
+                // The graph's first three perfect cosine matches span an edge-ID gap.
+                assert_eq!(
+                    [&all[0][0], &all[1][0], &all[2][0]],
+                    [&json!(3), &json!(9), &json!(12)]
+                );
+            }
+            for k in [1, 3, 8, all.len().max(1), 1000] {
+                opts.insert("topK".into(), json!(k));
+                let selected = call(name, &g, &opts, &Budget::default())?;
+                assert_eq!(selected.rows, all[..k.min(all.len())]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn small_top_k_still_charges_all_candidates_before_emitting_rows() -> Result<()> {
+    let g = corpus()?;
+    let mut opts = props(json!({"vector":[1,0],"topK":3}));
+    let (full, full_usage) = Budget::default().metered();
+    let all = call("rag.search", &g, &opts, &full)?;
+    opts.insert("topK".into(), json!(1));
+    let (limited, usage) = Budget::default().metered();
+    let top = call("rag.search", &g, &opts, &limited)?;
+    assert_eq!(top.rows, all.rows[..1]);
+    let (steps, bytes) = usage.used();
+    assert_eq!(steps, full_usage.used().0);
+    assert!(bytes < full_usage.used().1);
+    for (work, size) in [(steps - 1, bytes), (steps, bytes - 1)] {
+        let error = call("rag.search", &g, &opts, &Budget::new(work, size)).unwrap_err();
+        assert_eq!(error.stage, "budget");
+    }
+    assert_eq!(
+        call("rag.search", &g, &opts, &Budget::new(steps, bytes))?,
+        top
+    );
     Ok(())
 }
 

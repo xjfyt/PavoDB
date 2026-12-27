@@ -80,6 +80,14 @@ impl<'a> Projection<'a> {
             .map_err(|_| invalid(format!("node {id} outside projection")))
     }
     pub fn new(graph: &'a Graph, opts: &Props, budget: &Budget) -> Result<Self> {
+        Self::build(graph, opts, budget, true)
+    }
+    pub(super) fn build(
+        graph: &'a Graph,
+        opts: &Props,
+        budget: &Budget,
+        adjacency: bool,
+    ) -> Result<Self> {
         let directed = flag(opts, "directed", true)?;
         let node_labels = labels(graph, opts, "nodeLabels", true)?;
         let edge_labels = labels(graph, opts, "edgeLabels", false)?;
@@ -103,8 +111,11 @@ impl<'a> Projection<'a> {
                 nodes.push(v);
             }
         }
-        let mut adj = vec![Vec::new(); ids.len()];
-        let mut rev = vec![Vec::new(); ids.len()];
+        // Keep public projections complete. For rag.search, validate and bill
+        // every edge exactly as before, without materializing unused neighbors.
+        let slots = if adjacency { ids.len() } else { 0 };
+        let mut adj = vec![Vec::new(); slots];
+        let mut rev = vec![Vec::new(); slots];
         for (&id, edge) in &graph.edges {
             budget.tick(1)?;
             if !include(edge, &edge_labels, instant)? {
@@ -129,6 +140,9 @@ impl<'a> Projection<'a> {
             };
             let mut pair = |from: usize, to: usize| -> Result<()> {
                 budget.charge(2 * size_of::<ArcEdge>())?;
+                if !adjacency {
+                    return Ok(());
+                }
                 adj[from].push(ArcEdge {
                     to,
                     id,

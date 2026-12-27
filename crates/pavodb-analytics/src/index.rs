@@ -139,7 +139,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 // A score and document position form a total key. Keep the same tied rows
 // as a full sort while only sorting the prefix returned to the caller.
-fn top_k<T>(rows: &mut Vec<T>, k: usize, order: impl Fn(&T, &T) -> std::cmp::Ordering) {
+pub(super) fn top_k<T>(rows: &mut Vec<T>, k: usize, order: impl Fn(&T, &T) -> std::cmp::Ordering) {
     if rows.len() > k {
         rows.select_nth_unstable_by(k, &order);
         rows.truncate(k);

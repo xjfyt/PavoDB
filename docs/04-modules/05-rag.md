@@ -2,7 +2,7 @@
 
 > **对应代码** — [流程与上下文](../../crates/pavodb-analytics/src/rag.rs)、[词法打分](../../crates/pavodb-analytics/src/rag/lexical.rs)、[向量打分](../../crates/pavodb-analytics/src/rag/vectors.rs)、[社区排序与证据汇聚](../../crates/pavodb-analytics/src/rag/global.rs)
 > **维护提示** — 变更字段、排序、方向或限额时同步示例与回归
-> **最后验证** — 2026-12-20
+> **最后验证** — 2026-12-27
 
 ## 一、从问题定位到证据
 
@@ -57,6 +57,10 @@
 扫描和[倒排索引](07-indexed-search.md)对相同的候选文档和字段采用同一 BM25 算式，按分词后查询词的字典序逐项累加。词频和长度相同的文档即使词序不同也保持同分，节点 ID 较小者排在前面。片段位置仍按原文选取。[排序回归](../../crates/pavodb-knowledge/tests/bm25_order.rs)核对单路、混合检索及刷新后的分数与首项。
 
 双路分别按分数降序、节点 ID 升序排列。每个节点对命中的通道累计 `1 / (rrfK + rank)`，名次从 1 起算，融合后再截取 topK。输出列为 `nodeId, label, score, bm25, cosine, snippet, source`，未命中的通道为 null。片段截自首个词法命中附近。没有词法命中时取首个非空文本字段开头。
+
+[精确扫描](../../crates/pavodb-analytics/src/rag.rs)在每次调用中复用向量 JSON 的外层数组和归一化缓冲。每个字符串仍须完整解析并独立校验。预算按逐条处理计费。直接调用 `rag.search` 时不建立邻接表，仍逐条检查投影内的关系、方向、有效期和权重。[公开投影](../../crates/pavodb-analytics/src/projection.rs)、`rag.context` 和 `rag.global` 继续保留邻接表。
+
+没有来源配额时，`rag.search` 和 `rag.context` 只需要最终前 `topK` 项，可以先选择再排序。双路各自的完整排名、来源配额的补位范围和社区汇聚的输入不受这一截取影响。见[同分、配额和投影预算对照](../../crates/pavodb-analytics/src/rag/tests.rs)。
 
 一份文档拆成许多节点时，使用 `{"query":"树冠覆盖","topK":5,"maxPerSource":1,"sourceField":"documentId"}` 让后续文档有机会入选。配额在全部命中节点之间共享，按来源字段的字符串或整数精确分组，字符串 "1" 与整数 1 分开计。缺失、空值和全空白字符串不占名额。开启配额时，命中节点上该字段的其余类型会报错。配额只筛选检索起点，不限制展开得到的邻居、关系证据或社区成员资格。
 

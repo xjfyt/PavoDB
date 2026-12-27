@@ -103,11 +103,23 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
     if cfg.fields.iter().any(|s| s.starts_with('_')) {
         return Err(invalid("fields must name user properties"));
     }
-    let mut hits = search(g, opts, &cfg, budget)?;
-    if name == "rag.global" {
-        return global::aggregate(g, opts, &cfg, hits, budget);
+    let mut hits = score_hits(g, opts, &cfg, budget)?;
+    let order = |a: &Hit, b: &Hit| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index));
+    let quota = opts.contains_key("maxPerSource");
+    if quota || name == "rag.global" {
+        // A quota can refill from lower ranks, and every hit contributes to its group.
+        hits.sort_unstable_by(order);
+        if quota {
+            let cap = limit(opts, "maxPerSource", 1, 1000)?;
+            hits = diversify(hits, g, &cfg, cap, budget)?;
+        }
+        if name == "rag.global" {
+            return global::aggregate(g, opts, &cfg, hits, budget);
+        }
+        hits.truncate(cfg.top_k);
+    } else {
+        index::top_k(&mut hits, cfg.top_k, order);
     }
-    hits.truncate(cfg.top_k);
     if name == "rag.context" {
         return context(g, opts, &cfg, hits, budget);
     }
@@ -135,7 +147,12 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
     ))
 }
 
-fn search(g: &Projection<'_>, opts: &Props, cfg: &Config<'_>, budget: &Budget) -> Result<Vec<Hit>> {
+fn score_hits(
+    g: &Projection<'_>,
+    opts: &Props,
+    cfg: &Config<'_>,
+    budget: &Budget,
+) -> Result<Vec<Hit>> {
     let lexical = opts.contains_key("query");
     let vector = opts.contains_key("vector");
     if !lexical && !vector {
@@ -199,11 +216,6 @@ fn search(g: &Projection<'_>, opts: &Props, cfg: &Config<'_>, budget: &Budget) -
         }
     }
     budget.check()?;
-    hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
-    if opts.contains_key("maxPerSource") {
-        let cap = limit(opts, "maxPerSource", 1, 1000)?;
-        return diversify(hits, g, cfg, cap, budget);
-    }
     Ok(hits)
 }
 

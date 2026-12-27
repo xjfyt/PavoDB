@@ -32,7 +32,8 @@ pub fn call(name: &str, graph: &Graph, opts: &Props, budget: &Budget) -> Result<
         .iter()
         .find(|(names, _)| names.contains(&name.as_str()))
         .ok_or_else(|| invalid(format!("unknown procedure {name}")))?;
-    let projection = Projection::new(graph, opts, budget)?;
+    // Only the flat search consumes neither outgoing nor incoming arcs.
+    let projection = Projection::build(graph, opts, budget, name != "rag.search")?;
     let output = run(&name, &projection, opts, budget)?;
     budget.check()?;
     Ok(output)
