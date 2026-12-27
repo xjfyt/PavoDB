@@ -270,7 +270,7 @@ function decodePreview(expected: BatchShape[], output: Buffer, rejected: boolean
   }
   check(output.length > 1 && output.indexOf(10) === output.length - 1 &&
     !output.subarray(0, -2).includes(13));
-  const result: ImportSeriesPreview = parseFrame(output);
+  const result: ImportSeriesPreview = parseFrame(output, "counts");
   check(Object.keys(result).length === 3 && unsigned(result.projectedPosition) &&
     unsigned(result.position) && Array.isArray(result.batches) && result.batches.length === expected.length);
   let projected = BigInt(result.position), anyRejected = false;

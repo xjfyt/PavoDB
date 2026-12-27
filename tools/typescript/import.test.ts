@@ -64,7 +64,9 @@ test("series preview accepts a multi-megabyte rejection report and checks limits
 test("series preview checks the report against the input and process outcome", async t => {
   const {db, input} = await fixture(t);
   await writeFile(db, "");
-  await writeFile(input, JSON.stringify({batches: [first]}));
+  // Only the result must contain integer tokens. Input properties may be DOUBLE.
+  const batch = {...first, nodes: [{label: "V", properties: {id: 1, score: 0.25}}]};
+  await writeFile(input, JSON.stringify({batches: [batch]}));
   const ready = {sequence: 1, status: "ready", position: 0, projectedPosition: 1,
     inserted: 1, updated: 0, unchanged: 0, rejections: []};
   const report = (...batches: object[]) => JSON.stringify({position: 0, projectedPosition: 1, batches}) + "\n";
@@ -83,6 +85,8 @@ test("series preview checks the report against the input and process outcome", a
   t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   const preview = () => previewImportSeries(db, "crm", input, {cli});
   assert.equal((await preview()).projectedPosition, 1);
+  reply = [good.replace('"updated":0', '"updated":-0'), "", 0];
+  assert.equal((await preview()).batches[0].updated, 0);
   const error = {group: "node", row: 1, stage: "bind", message: "failed"};
   const bad = (...rejections: object[]) => JSON.stringify({position: 0, projectedPosition: 0,
     batches: [{...ready, inserted: 0, projectedPosition: 0, status: "rejected", rejections}]}) + "\r\n";
@@ -92,6 +96,13 @@ test("series preview checks the report against the input and process outcome", a
     [good, rejected, 1], [good, rejected + "extra", 1], [good, "", 2], [good, "extra", 0],
     [good + good, "", 0], [good.trim(), "", 0], [good.replace("{", '{"position":0,'), "", 0],
     [report(), "", 0], [report({...ready, sequence: 2}), "", 0], [report({...ready, inserted: 2}), "", 0],
+    [good.replace('"inserted":1', '"inserted":0.99999999999999999'), "", 0],
+    [good.replace('"updated":0', '"updated":1e-400'), "", 0],
+    [good.replace('"sequence":1', '"sequence":1.00000000000000001'), "", 0],
+    [good.replace('"projectedPosition":1', '"projectedPosition":1e0'), "", 0],
+    [good.replace('"position":0', '"position":-1e-400'), "", 0],
+    [good.replace('"unchanged":0', '"unchanged":-1'), "", 0],
+    [bad(error).replace('"row":1', '"row":1.0'), rejected, 1],
     [report({...ready, projectedPosition: 2}), "", 0], [report({...ready, rejections: undefined}), "", 0],
     [report({...ready, extra: 0}), "", 0], [bad(error), "", 0], [bad(error, error), rejected, 1],
     [bad({...error, stage: "budget"}), rejected, 1], [bad({...error, row: 2}), rejected, 1],
@@ -101,4 +112,17 @@ test("series preview checks the report against the input and process outcome", a
   reply = ["", "", -1];
   await assert.rejects(previewImportSeries(db, "crm", input, {cli, timeoutMs: 100}),
     {name: "PavoError", stage: "timeout", commitUnknown: false});
+
+  const max = 2n ** 64n - 1n;
+  const inputAt = (n: bigint) => JSON.stringify({batches: [batch]}).replace('"sequence":1', '"sequence":' + n);
+  await writeFile(input, inputAt(max));
+  reply = [good.replaceAll('"position":0', '"position":' + (max - 1n))
+    .replaceAll('"projectedPosition":1', '"projectedPosition":' + max)
+    .replace('"sequence":1', '"sequence":' + max), "", 0];
+  const result = await preview();
+  assert.deepEqual([result.position, result.projectedPosition, result.batches[0].sequence], [max - 1n, max, max]);
+  for (const n of [-1n, max + 1n]) {
+    await writeFile(input, inputAt(n));
+    await assert.rejects(preview(), TypeError);
+  }
 });

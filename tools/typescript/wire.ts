@@ -58,7 +58,7 @@ export function parameters(value: Params): unknown {
   return encode(value);
 }
 
-export function parseFrame(bytes: Buffer) {
+export function parseFrame(bytes: Buffer, numbers: "values" | "counts" = "values") {
   // JSON.parse calls the reviver for each surviving member, each array
   // element and once with a synthetic holder for the root (even for key "").
   let members = -1;
@@ -66,6 +66,13 @@ export function parseFrame(bytes: Buffer) {
   const frame = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
     function (this: unknown, _: string, value: unknown, context?: { source?: string }) {
       if (!Array.isArray(this)) members++;
+      // A fraction can round to an integer or underflow to zero in JSON.parse.
+      // Only import reports consist entirely of unsigned integer fields.
+      if (numbers === "counts" && typeof value === "number") {
+        const token = context?.source;
+        if (token === "-0") return 0; // Python decodes this integer as zero.
+        if (!token || !/^\d+$/.test(token)) throw new Error("expected an unsigned integer");
+      }
       if (typeof value === "number" && !Number.isFinite(value)) {
         throw new Error("non-finite number in response");
       }

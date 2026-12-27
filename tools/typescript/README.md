@@ -168,6 +168,6 @@ for (const batch of report.batches) {
 
 每次调用以 `pavo --import-series-preview` 完整只读打开现有数据库。输入文件最多 4 MiB，1 至 64 批，每批最多 4096 行，合计最多 65,536 行。客户端和 CLI 分别读取同一文件，调用期间请保持输入不变。预览不创建数据库、不改写文件、不推进收据。
 
-`position` 是实际位置。只有 `ready` 推进 `projectedPosition`，供后批引用。`duplicate` 和 `rejected` 保持预计位置，拒绝后可在后批用同一序号修正。发生业务拒绝时仍返回包含全部批次的 `ImportSeriesPreview`。实际提交前须重新核对。超出安全整数范围的序号与位置用 `bigint` 表示。
+`position` 是实际位置。只有 `ready` 推进 `projectedPosition`，供后批引用。`duplicate` 和 `rejected` 保持预计位置，拒绝后可在后批用同一序号修正。发生业务拒绝时仍返回包含全部批次的 `ImportSeriesPreview`。实际提交前须重新核对。超出安全整数范围的序号与位置用 `bigint` 表示。客户端还会检查报告中原始 JSON 数字的写法。序号、位置、计数和拒绝行号必须是整数。即使舍入后等于整数，带小数点或指数的报告字段也会被拒绝。整数 `-0` 与 Python 客户端一样按零处理。普通查询和输入属性仍可使用浮点数。
 
 `maxGraphBytes` 和 `maxOpenRecords` 限制完整开库，`querySteps` 和 `queryBytes` 限制整组试算。请使用安全整数，后三项也接受 `bigint`。默认子进程超时为 120000 毫秒，报告上限为 16 MiB。超时、进程异常或报告不完整会抛出 `PavoError`，`commitUnknown` 始终为 `false`。参数或输入预检失败可能抛出原生异常。
