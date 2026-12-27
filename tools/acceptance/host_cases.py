@@ -110,6 +110,8 @@ def check_ts(runner, spec):
 def check_smoke(binary, spec):
     args = [spec["script"], binary]
     if "pavodb-ffi" in spec["script"]:
+        if sys.platform == "win32" and not (binary / "pavodb_ffi.dll.lib").is_file():
+            raise Blocked("missing pavodb_ffi.dll.lib")
         compiler = "cl.exe" if sys.platform == "win32" else os.environ.get("CC", "cc")
         if not shutil.which(compiler):
             raise Blocked("missing C compiler")

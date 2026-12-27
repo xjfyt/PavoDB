@@ -82,6 +82,25 @@ class Reports(unittest.TestCase):
                 main(args)
             self.assertEqual(path.read_bytes(), original)
 
+    def test_missing_windows_import_library_blocks_native_checks(self):
+        cases = implementations()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pavodb_ffi.dll").touch()
+            with patch("sys.platform", "win32"), patch("host_cases.shutil.which", return_value="cl.exe"), \
+                    patch("host_cases.require_package"), patch("host_cases.invoke") as invoke:
+                runner = Executor(root)
+                for name in ("H16", "H17"):
+                    result = measure(runner, cases[name])
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["reason"], "missing pavodb_ffi.dll.lib")
+                invoke.assert_not_called()
+                (root / "pavodb_ffi.dll.lib").touch()
+                for name in ("H16", "H17"):
+                    output = "\n".join(cases[name].spec["lines"]).encode("utf-8")
+                    invoke.return_value = subprocess.CompletedProcess([], 0, output, b"")
+                    self.assertEqual(measure(runner, cases[name])["status"], "pass")
+
     def test_manifest_drift_blocks_execution(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             output = Path(tmp) / "report.json"

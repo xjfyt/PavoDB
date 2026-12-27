@@ -2,7 +2,7 @@
 
 > **对应代码** — [入口](../../tools/acceptance/run_core.py) · [冻结清单](../../tools/acceptance/core-v1.json) · [来源复核](../../tools/acceptance/registry.py)
 > **维护提示** — 新增验收项或调整固定预期时单独评审版本、来源与分母。报告保留在隔离目录
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、固定范围
 
@@ -48,7 +48,9 @@ M01 至 M05 遇到原版启动时关闭，且 H17 也失败时，先按[加载�
 
 ### 1、让两项检查使用同一组程序
 
-切换 Cargo 特性或重新构建后，目录中的文件可能已被替换。需要将核心结果关联到某份[平台检查](../../scripts/check-platform.py)时，保留原报告，先验收再切换配置。也可把报告对应的程序复制到独立的 `debug` 或 `release` 目录，按实际构建配置命名。Windows 上还须同时复制配套的 `pavodb_ffi.dll.lib` 供 C 测试链接，平台报告未单列此导入库。以下示例中的 `platform.json` 指向平台检查打印的文件，`core.json` 须为未占用的新路径。
+切换 Cargo 特性或重新构建后，目录中的文件可能已被替换。需要将核心结果关联到某份[平台检查](../../scripts/check-platform.py)时，保留原报告，先验收再切换配置。也可把报告对应的程序复制到独立的 `debug` 或 `release` 目录，按实际构建配置命名。Windows 上还须同时复制配套的 `pavodb_ffi.dll.lib` 供 C 测试链接，平台报告未单列此导入库。DLL 存在但缺少配套导入库时，H16 与 H17 在调用编译器前即返回 `blocked` 并列出缺少的文件名。
+
+核心清单还会执行 `cargo test`。若要逐字节保留整套产物，须将用于验收的程序副本与 Cargo 的构建目录分开。例如，将程序复制到 `artifacts/candidate/release`，仅在 `--bin-dir` 指向该目录。若此前为 `--smoke-only` 把 `CARGO_TARGET_DIR` 指向了 `artifacts/candidate`，运行核心清单前改回独立构建目录。以下示例中的 `platform.json` 指向平台检查打印的文件，`core.json` 须为未占用的新路径。
 
 ```bash
 python tools/acceptance/run_core.py --bin-dir target/release --platform-report platform.json --report core.json
