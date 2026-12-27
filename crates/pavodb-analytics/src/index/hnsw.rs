@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashSet},
 };
 const M: usize = 8;
 const LAYERS: usize = 9;
@@ -40,7 +40,8 @@ fn cosine(a: &[f64], b: &[f64], budget: &Budget) -> Result<f64> {
 // per-node build charge. A single query must not allocate for the whole graph.
 enum Visits {
     Build { marks: Vec<u32>, generation: u32 },
-    Query(BTreeSet<usize>),
+    // Membership only. Pending hits and neighbors determine traversal order.
+    Query(HashSet<usize>),
 }
 
 impl Visits {
@@ -68,10 +69,20 @@ impl Visits {
     }
 }
 
+// Keep heap capacity across layers, and during construction across all
+// insertions. Nothing here is persisted in the finished index.
+#[derive(Default)]
+struct Frontier {
+    pending: BinaryHeap<Reverse<Hit>>,
+    hits: Vec<Hit>,
+}
+
 struct Walk<'a> {
     vectors: &'a [Vector],
     query: &'a [f64],
     budget: &'a Budget,
+    // Only construction prunes the final output below the search width.
+    retain: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -101,14 +112,15 @@ impl Layers {
         }
         Ok(())
     }
-    fn layer(
+    fn layer<'a>(
         &self,
         walk: &Walk<'_>,
         start: usize,
         l: usize,
         ef: usize,
         seen: &mut Visits,
-    ) -> Result<Vec<Hit>> {
+        scratch: &'a mut Frontier,
+    ) -> Result<&'a [Hit]> {
         let hit = |id: usize| -> Result<Hit> {
             let score = cosine(walk.query, &walk.vectors[id].values, walk.budget)?;
             Ok(Hit(score, id))
@@ -118,8 +130,12 @@ impl Layers {
         seen.insert(start);
         // A node enters each heap at most once. Pop the strongest candidate
         // first while retaining the weakest accepted hit at the best-heap top.
-        let mut queue = BinaryHeap::from([Reverse(first)]);
-        let mut best = BinaryHeap::from([first]);
+        let queue = &mut scratch.pending;
+        queue.clear();
+        queue.push(Reverse(first));
+        scratch.hits.clear();
+        let mut best = BinaryHeap::from(std::mem::take(&mut scratch.hits));
+        best.push(first);
         while let Some(Reverse(current)) = queue.pop() {
             walk.budget.tick(1)?;
             if best.len() == ef && best.peek().is_some_and(|x| current > *x) {
@@ -135,16 +151,21 @@ impl Layers {
                 }
                 walk.budget.charge(96)?;
                 let h = hit(j)?;
-                if best.len() < ef || best.peek().is_some_and(|x| h < *x) {
+                if best.len() < ef {
                     queue.push(Reverse(h));
                     best.push(h);
-                    if best.len() > ef {
-                        best.pop();
-                    }
+                } else if let Some(mut weakest) = best.peek_mut()
+                    && h < *weakest
+                {
+                    queue.push(Reverse(h));
+                    *weakest = h;
                 }
             }
         }
-        Ok(best.into_sorted_vec())
+        // Finish the whole ef-wide walk before selecting construction edges.
+        scratch.hits = best.into_vec();
+        top_k(&mut scratch.hits, walk.retain, Hit::cmp);
+        Ok(&scratch.hits)
     }
     pub(super) fn build(vectors: &[Vector], budget: &Budget) -> Result<Self> {
         let mut out = Self::default();
@@ -153,6 +174,7 @@ impl Layers {
             marks: Vec::new(),
             generation: 0,
         };
+        let mut scratch = Frontier::default();
         for (i, v) in vectors.iter().enumerate() {
             // Fixed seed and physical order make builds reproducible.
             rng ^= rng << 13;
@@ -167,13 +189,14 @@ impl Layers {
                 vectors,
                 query: &v.values,
                 budget,
+                retain: M,
             };
             for l in (0..height).rev() {
                 let ef = if l < levels { CONSTRUCTION } else { 1 };
-                let hits = out.layer(&walk, cursor, l, ef, &mut seen)?;
+                let hits = out.layer(&walk, cursor, l, ef, &mut seen, &mut scratch)?;
                 cursor = hits.first().ok_or_else(corrupt)?.1;
                 if l < levels {
-                    edges[l] = hits.iter().take(M).map(|x| x.1).collect();
+                    edges[l] = hits.iter().map(|x| x.1).collect();
                 }
             }
             // Link only after all searches: the new node isn't traversable yet.
@@ -210,23 +233,25 @@ impl Layers {
         if vectors.is_empty() {
             return Ok(vec![]);
         }
-        let mut seen = Visits::Query(BTreeSet::new());
+        let mut seen = Visits::Query(HashSet::new());
+        let mut scratch = Frontier::default();
         let walk = Walk {
             vectors,
             query: q,
             budget,
+            retain: ef,
         };
         let mut cursor = self.entry;
         for l in (1..self.links[cursor].len()).rev() {
             cursor = self
-                .layer(&walk, cursor, l, 1, &mut seen)?
+                .layer(&walk, cursor, l, 1, &mut seen, &mut scratch)?
                 .first()
                 .ok_or_else(corrupt)?
                 .1;
         }
         Ok(self
-            .layer(&walk, cursor, 0, ef, &mut seen)?
-            .into_iter()
+            .layer(&walk, cursor, 0, ef, &mut seen, &mut scratch)?
+            .iter()
             .map(|h| (vectors[h.1].doc, h.0))
             .collect())
     }
@@ -292,19 +317,34 @@ mod tests {
             marks: vec![1; vectors.len()],
             generation: u32::MAX - 1,
         };
-        let mut query = Visits::Query(BTreeSet::new());
+        let mut query = Visits::Query(HashSet::new());
+        let mut scratch = Frontier::default();
         for ef in [1, 3, 7, 19, 48, 80, 96] {
             let walk = Walk {
                 vectors: &vectors,
                 query: &[1., 0.],
                 budget: &Budget::default(),
+                retain: ef,
             };
             let (expected, steps, bytes) = reference(&layers, &walk, ef);
+            for retain in [1, M, ef] {
+                let (b, usage) = Budget::new(steps, bytes).metered();
+                let bounded = Walk {
+                    budget: &b,
+                    retain,
+                    ..walk
+                };
+                assert_eq!(
+                    layers.layer(&bounded, 0, 0, ef, &mut build, &mut scratch)?,
+                    &expected[..retain.min(expected.len())]
+                );
+                assert_eq!(usage.used(), (steps, bytes));
+            }
             for seen in [&mut build, &mut query] {
                 for (ticks, size) in [(steps, bytes), (steps - 1, bytes), (steps, bytes - 1)] {
                     let b = Budget::new(ticks, size);
                     let limited = Walk { budget: &b, ..walk };
-                    let hits = layers.layer(&limited, 0, 0, ef, seen);
+                    let hits = layers.layer(&limited, 0, 0, ef, seen, &mut scratch);
                     if (ticks, size) == (steps, bytes) {
                         assert_eq!(hits?, expected);
                     } else {
