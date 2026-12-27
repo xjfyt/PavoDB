@@ -167,6 +167,8 @@ def check_cycle(row, prev):
     for key, sample in zip(PEAKS, ("handles", "peakRssBytes", "diskBytes")):
         value = cycle[sample]
         require(integer(value, 1) and row[key] == max(prev[key], value), f"inconsistent {key}")
+    if row["platform"].startswith("Linux-"):
+        require(cycle["peakRssBytes"] % 1024 == 0, "unaligned Linux peakRssBytes")
     require(row["slowestRecoverySeconds"] == max(prev["slowestRecoverySeconds"], recovered, probe)
             and row["longestCycleSeconds"] == max(prev["longestCycleSeconds"], duration),
             "inconsistent duration maxima")

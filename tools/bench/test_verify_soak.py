@@ -81,8 +81,8 @@ class SoakEvidence(unittest.TestCase):
                 n = cycle["sequence"]
                 work_calls.append(n)
                 stats.update(backups=n, acknowledged=n * batch, cancelled=n * batch, disconnects=n,
-                             maxHandles=1, maxPeakRssBytes=2, maxDiskBytes=3, slowestRecoverySeconds=1)
-                cycle.update(handles=1, peakRssBytes=2, diskBytes=3, recoverySeconds=1,
+                             maxHandles=1, maxPeakRssBytes=2048, maxDiskBytes=3, slowestRecoverySeconds=1)
+                cycle.update(handles=1, peakRssBytes=2048, diskBytes=3, recoverySeconds=1,
                              writerPid=1 if stats["driverPid"] != 1 else 2,
                              verifiedScore=expected - batch, scores=score_pair(0))
                 return expected - batch
@@ -255,6 +255,26 @@ class SoakEvidence(unittest.TestCase):
                         b"VmHWM: 120", b"VmHWM: 1 MB", b"VmHWM: \xff kB"]:
             with self.subTest(status=invalid), self.assertRaisesRegex(RuntimeError, "VmHWM"):
                 soak.linux_peak_rss(invalid)
+
+    def test_linux_peak_alignment_applies_to_each_v2_cycle(self):
+        rows = [dict(row, platform="Linux-test") for row in records()]
+        rows[2]["cycle"]["peakRssBytes"] = 3072
+        self.assertEqual(audit(rows)["maxPeakRssBytes"], 4096)
+        # A bad reading can be hidden by the previous cycle's larger peak.
+        for peak in (4095, 4097):
+            rows[2]["cycle"]["peakRssBytes"] = peak
+            rows[2]["maxPeakRssBytes"] = rows[3]["maxPeakRssBytes"] = max(4096, peak)
+            with self.subTest(peak=peak), self.assertRaisesRegex(ValueError, "Linux peakRssBytes"):
+                audit(rows)
+
+    def test_linux_peak_alignment_preserves_windows_and_legacy_reports(self):
+        windows = [dict(row, platform="Windows-test") for row in records()]
+        windows[2]["cycle"]["peakRssBytes"] = 4095
+        self.assertEqual(audit(windows)["status"], "pass")
+        legacy = [dict(row, platform="Linux-test") for row in records(lost=False, legacy=True)]
+        for row in legacy[1:]:
+            row["maxPeakRssBytes"] = 4095
+        self.assertEqual(audit(legacy)["status"], "pass")
 
     def test_short_and_duration_boundary(self):
         for lost in (True, False):
