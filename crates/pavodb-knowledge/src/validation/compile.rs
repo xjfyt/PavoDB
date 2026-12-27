@@ -40,7 +40,48 @@ fn starts_shape(id: &str, predicate: &str) -> bool {
         ))
 }
 
-fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<Shape> {
+#[derive(Default)]
+struct Declarations {
+    node: bool,
+    property: bool,
+    implicit_target: bool,
+}
+
+impl Declarations {
+    fn read(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<Self> {
+        let Some(types) = g.out[id].get(TYPE) else {
+            return Ok(Self::default());
+        };
+        // SHACL 2.1.3.3 checks both memberships in the shapes graph.
+        // The journal profile must replay its original direct-type rules.
+        let instance = |class: &str| {
+            if types.contains(class) {
+                Ok(true)
+            } else if extended && g.values(class, SUB_CLASS, true).next().is_some() {
+                g.instance(id, class, b)
+            } else {
+                Ok(false)
+            }
+        };
+        let node = instance("<http://www.w3.org/ns/shacl#NodeShape>")?;
+        let property = instance("<http://www.w3.org/ns/shacl#PropertyShape>")?;
+        let implicit_target = (!extended || node || property)
+            && instance("<http://www.w3.org/2000/01/rdf-schema#Class>")?;
+        Ok(Self {
+            node,
+            property,
+            implicit_target,
+        })
+    }
+}
+
+fn compile_shape(
+    g: &Graph<'_>,
+    id: &str,
+    declared: Declarations,
+    extended: bool,
+    b: &Budget,
+) -> Result<Shape> {
     let mut targets = Targets::default();
     let mut constraints = vec![];
     let mut links = vec![];
@@ -54,14 +95,10 @@ fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<
     let mut qualified_count = false;
     let mut closed = None;
     let mut ignored = None;
-    let mut typed_node = false;
-    let mut typed_property = false;
     for (&p, values) in &g.out[id] {
         b.tick(1 + values.len())?;
         if p == TYPE {
-            typed_node = values.contains(sh("NodeShape").as_str());
-            typed_property = values.contains(sh("PropertyShape").as_str());
-            if values.contains("<http://www.w3.org/2000/01/rdf-schema#Class>") {
+            if declared.implicit_target {
                 targets.classes.insert(iri(id)?);
             }
             continue;
@@ -236,8 +273,8 @@ fn compile_shape(g: &Graph<'_>, id: &str, extended: bool, b: &Budget) -> Result<
             });
         }
     }
-    if (typed_node && property.is_some())
-        || (typed_property && property.is_none())
+    if (declared.node && property.is_some())
+        || (declared.property && property.is_none())
         || (property.is_none()
             && constraints.iter().any(|c| {
                 matches!(
@@ -385,11 +422,12 @@ impl Shapes {
         let mut compiled = BTreeMap::new();
         for (&id, values) in &g.out {
             budget.tick(1 + values.len())?;
-            if values.keys().any(|p| starts_shape(id, p))
-                || g.values(id, TYPE, false)
-                    .any(|ty| matches!(short(ty), Some("NodeShape" | "PropertyShape")))
-            {
-                compiled.insert(id.into(), compile_shape(&g, id, extended, budget)?);
+            let declared = Declarations::read(&g, id, extended, budget)?;
+            if declared.node || declared.property || values.keys().any(|p| starts_shape(id, p)) {
+                compiled.insert(
+                    id.into(),
+                    compile_shape(&g, id, declared, extended, budget)?,
+                );
             }
         }
         if compiled.is_empty() {
@@ -427,6 +465,61 @@ mod tests {
                 .map(|a| a.fact)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn conformance_checks_keep_visible_report_costs_and_nested_failures() -> Result<()> {
+        let b = Budget::default();
+        let shapes = graph(
+            ":parent sh:targetNode :root ; sh:path :m ; sh:qualifiedValueShape :s ;
+                sh:qualifiedMinCount 1 .
+             :s sh:closed true ; sh:property :a, :b .
+             :a sh:path (:p :q) ; sh:in () .
+             :b sh:path :z ; sh:minCount 1 .
+             :off sh:deactivated true ; sh:in () .",
+        )?;
+        let facts = graph(":root :m :f . :f :p :mid . :mid :q :u, :v .")?;
+        let data = Graph::new(&facts, &b)?;
+        let program = Shapes::compile_profile(&shapes, true, &b)?;
+        let s = &program.items["<urn:s>"];
+        let (visible, charges) = b.metered();
+        let mut results = Vec::<Violation<ShapePath>>::new();
+        assert!(!s.inspect(&program, "<urn:f>", &data, Some(&mut results), &visible)?);
+        assert_eq!(results.len(), 4);
+        let hidden = |budget: &Budget| s.conforms(&program, "<urn:f>", &data, budget);
+        let (steps, bytes) = charges.used();
+        let (exact, actual) = Budget::new(steps, bytes).metered();
+        assert!(!hidden(&exact)?);
+        assert_eq!(actual.used(), (steps, bytes));
+        for limited in [Budget::new(steps - 1, bytes), Budget::new(steps, bytes - 1)] {
+            assert_eq!(hidden(&limited).unwrap_err().stage, "budget");
+        }
+        assert!(program.items["<urn:off>"].conforms(&program, "<urn:f>", &data, &b)?);
+        let outer = Shapes::validate_with_paths(&shapes, &facts, &b)?;
+        assert_eq!(outer.results.len(), 1);
+        assert_eq!(outer.results[0].source_shape, "<urn:parent>");
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_property_checks_keep_earlier_violations_and_later_errors() -> Result<()> {
+        let b = Budget::default();
+        let shapes = graph(
+            ":outer sh:targetNode :f ; sh:node :inner .
+             :inner sh:property :a, :b .
+             :a sh:path :required ; sh:minCount 1 .
+             :b sh:path :left ; sh:lessThan :right .",
+        )?;
+        let program = Shapes::compile(&shapes, &b)?;
+        let report = program.validate(&graph(":f :left 0 ; :right 1 .")?, &b)?;
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].source_shape, "<urn:outer>");
+        let invalid = graph(":f :left 1e4 ; :right 1 .")?;
+        assert_eq!(
+            program.validate(&invalid, &b).unwrap_err().stage,
+            "knowledge"
+        );
+        Ok(())
     }
 
     #[test]

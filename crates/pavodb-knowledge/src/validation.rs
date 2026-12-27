@@ -150,13 +150,14 @@ impl Shape {
         shapes: &Shapes,
         focus: &str,
         data: &Graph<'_>,
-        results: &mut Vec<Violation<P>>,
+        mut results: Option<&mut Vec<Violation<P>>>,
         b: &Budget,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         b.tick(1)?;
         if self.disabled {
-            return Ok(());
+            return Ok(true);
         }
+        let mut conforms = true;
         b.charge(96)?;
         let values = if let Some(p) = &self.property {
             p.values(focus, data, b)?
@@ -179,13 +180,23 @@ impl Shape {
                         + focus.len()
                         + value.map_or(0, str::len),
                 )?;
+                // Conformance checks discard the inner report. Keep its
+                // full quota cost (also during replay) without cloning it.
+                if unexpected.is_none()
+                    && let Some(path) = &self.property
+                {
+                    path.charge_copy(b)?;
+                }
+                conforms = false;
+                let Some(results) = results.as_deref_mut() else {
+                    return Ok(());
+                };
                 let result_path = if let Some(predicate) = unexpected {
                     Some(P::from(PropertyPath {
                         predicate: predicate.into(),
                         inverse: false,
                     }))
                 } else if let Some(path) = &self.property {
-                    path.charge_copy(b)?;
                     Some(P::project(path)?)
                 } else {
                     None
@@ -306,22 +317,22 @@ impl Shape {
         for id in &self.links {
             b.tick(1)?;
             for &value in &values {
-                shapes.items[id].inspect(shapes, value, data, results, b)?;
+                // A later child can fail even after an ordinary violation.
+                conforms &=
+                    shapes.items[id].inspect(shapes, value, data, results.as_deref_mut(), b)?;
             }
         }
-        Ok(())
+        Ok(conforms)
     }
 
     fn conforms(&self, shapes: &Shapes, focus: &str, data: &Graph<'_>, b: &Budget) -> Result<bool> {
-        let mut inner = Vec::<Violation<ShapePath>>::new();
-        self.inspect(shapes, focus, data, &mut inner, b)?;
-        Ok(inner.is_empty())
+        self.inspect::<ShapePath>(shapes, focus, data, None, b)
     }
 }
 impl Shapes {
-    /// Validate once offline with compound path expressions. Only this
-    /// entry point allows them. It cannot produce a journal policy or an
-    /// incremental snapshot that might miss a change several hops away.
+    /// Validate once offline with compound paths and shape declarations
+    /// inherited via rdfs:subClassOf in the shapes graph. This profile
+    /// cannot produce a journal policy or an incremental snapshot.
     pub fn validate_with_paths<'s, 'd>(
         shapes: impl IntoIterator<Item = &'s Fact>,
         data: impl IntoIterator<Item = &'d Fact>,
@@ -352,7 +363,7 @@ impl Shapes {
                 if only.is_some_and(|subset| !subset.contains(focus)) {
                     continue;
                 }
-                shape.inspect(self, focus, g, &mut results, budget)?;
+                shape.inspect(self, focus, g, Some(&mut results), budget)?;
             }
         }
         results.sort_unstable();

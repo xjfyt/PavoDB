@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import shacl_core as core
 import shacl_extended as ext
-from support import rdf
+from support import call, rdf
 
 
 def predicate(name, inverse=False):
@@ -49,6 +49,33 @@ def reference(module, body):
 
 
 class Reports(unittest.TestCase):
+    def test_malformed_json_never_becomes_a_conforming_report(self):
+        with patch("support.subprocess.run") as run:
+            run.return_value.returncode = 0
+            for raw in [
+                br'{"ok":false,"\u006fk":true}',
+                br'{"ok":1,"result":{"conforms":true}}',
+                br'{"ok":true,"result":{"conforms":false,"\u0063onforms":true}}',
+                br'{"ok":true,"result":{"results":[{"predicate":1,"predicate":2}]}}',
+                br'{"ok":true,"value":NaN}',
+                br'{"ok":true,"value":1e400}',
+            ]:
+                run.return_value.stdout = raw
+                with self.assertRaises(ValueError):
+                    call("test", {})
+            with TemporaryDirectory() as directory:
+                sample = Path(directory).resolve() / "sample.ttl"
+                expected = document("<urn:p>")
+                sample.write_text(expected, encoding="utf-8")
+                run.return_value.stdout = br'{"ok":true,"result":{"results":[],"results":[]}}'
+                args = argparse.Namespace(cli="test", candidate_only=False)
+                with patch.object(core, "jena", return_value=(reference(core, expected), 0)):
+                    case = core.check(args, sample.parent, sample)
+                self.assertEqual(case["status"], "fail")
+                self.assertIn("duplicate", case["diagnostic"])
+                self.assertTrue(case["jenaMatchesExpected"])
+                self.assertNotIn("candidate", case["reports"])
+
     def probe(self, module, expected, result, other):
         args = argparse.Namespace(cli="test", candidate_only=False)
         with TemporaryDirectory() as directory:
@@ -140,6 +167,87 @@ class Reports(unittest.TestCase):
         # single additional inverse-path triple for both list positions.
         self.assertEqual(len(reports["expected"]["pathTriples"]), 5)
         self.assertEqual(len(reports["candidate"]["pathTriples"]), 6)
+
+    def test_inverse_path_identity_is_preserved_across_result_rows(self):
+        shared = document("_:path", 2) + "_:path sh:inversePath <urn:p> ."
+        renamed = shared.replace("_:path", "_:alias")
+        separate = document("[sh:inversePath <urn:p>]", 2)
+        actual = reply(predicate("p", True), 2)
+        for module in (core, ext):
+            with self.subTest(module=module.__name__):
+                self.assertEqual(self.probe(module, separate, actual, separate)["status"], "pass")
+                case = self.probe(module, shared, actual, renamed)
+                self.assertTrue(case["jenaMatchesExpected"])
+                self.assertFalse(case["matchesExpected"])
+                self.assertFalse(case["matchesJena"])
+                self.assertEqual(case["status"], "fail" if module is core else "difference")
+                reports = case["reports"]
+                self.assertEqual(reports["expected"], reports["jena"])
+                for name, count in (("expected", 1), ("candidate", 2)):
+                    paths = reports[name]["pathTriples"]
+                    self.assertEqual(len(paths), count)
+                    field = "inverseNode" if module is core else "resultPath"
+                    self.assertEqual({p[0] for p in paths}, {r[field] for r in reports[name]["results"]})
+                    if module is core:
+                        for row in reports[name]["results"]:
+                            self.assertTrue(row["inverse"])
+                            self.assertEqual(row["resultPath"], "<urn:p>")
+
+    def test_candidate_terms_require_one_complete_wire_term(self):
+        for read in (core.candidate, ext.candidate_report):
+            for key, value in (("focusNode", "unlabelled"), ("focusNode", "_:a more"),
+                               ("focusNode", "_:"), ("value", '"x" trailing'),
+                               ("value", '"x"^^<relative>'), ("value", "001"),
+                               ("value", r'"bad\q"'), ("sourceConstraintComponent", "_:b"),
+                               ("resultSeverity", '"warn"'), ("resultPath", predicate("p> <urn:q"))):
+                record = reply(predicate("p"))
+                record["results"][0][key] = value
+                with self.subTest(read=read.__name__, key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        read(record)
+            for record in (dict(reply(None), conforms=True), reply(None, 0)):
+                with self.assertRaisesRegex(ValueError, "conforms"):
+                    read(record)
+        valid = reply(predicate("p"), 2)
+        valid["results"][0].update(focusNode="_:节点", value=r'"a\n\"b"@EN')
+        valid["results"][1].update(focusNode="_:节点", value='"001"^^<' + str(rdf.XSD.integer) + '>')
+        _, rows = core.candidate(valid)
+        self.assertEqual(rows[0]["focusNode"], rows[1]["focusNode"])
+        self.assertEqual(str(rows[0]["value"]), 'a\n"b')
+        self.assertEqual(str(rows[1]["value"]), "001")
+
+    def test_reference_requires_consistent_flag_and_iri_fields(self):
+        body = document("<urn:p>")
+        for module in (core, ext):
+            for changed in (body.replace("false", "true"), body.replace("false", '"false"'),
+                            body.replace("sh:Violation", "_:warn"), body.replace("<urn:p>", '"p"')):
+                with self.assertRaises(ValueError):
+                    reference(module, changed)
+        with self.assertRaisesRegex(ValueError, "missing reference report"):
+            core.references(rdf.Graph(), None)
+
+    def test_core_keeps_each_engine_observation_on_other_engine_failure(self):
+        args = argparse.Namespace(cli="test", candidate_only=False)
+        expected = reference(core, document("<urn:p>"))
+        other = reference(core, document("<urn:q>"))
+        with patch.object(core, "sample", return_value=("s", "d", {}, expected)):
+            for bad in ({"ok": False, "stage": "knowledge", "message": "unsupported"},
+                        {"ok": True, "result": reply(None, 0)}):
+                with patch.object(core, "call", return_value=bad), \
+                        patch.object(core, "jena", return_value=(other, 0)) as called:
+                    case = core.check(args, None, None)
+                called.assert_called_once_with(args, "s", "d")
+                self.assertEqual(case["status"], "fail")
+                self.assertFalse(case["jenaMatchesExpected"])
+                self.assertEqual(set(case["reports"]), {"expected", "jena"})
+                self.assertNotIn("matchesJena", case)
+            with patch.object(core, "call", return_value={"ok": True, "result": reply(predicate("p"))}), \
+                    patch.object(core, "jena", side_effect=RuntimeError("failed")):
+                case = core.check(args, None, None)
+            self.assertEqual(case["status"], "fail")
+            self.assertTrue(case["matchesExpected"])
+            self.assertEqual(case["jenaError"], "RuntimeError")
+            self.assertEqual(set(case["reports"]), {"expected", "candidate"})
 
     def test_ambiguous_paths_and_non_boolean_flags_fail_closed(self):
         p = predicate("p")

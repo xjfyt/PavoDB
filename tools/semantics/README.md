@@ -26,7 +26,9 @@ python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli ta
 
 保留三方比较。标准预期和独立参考分别记数，任一不一致严格模式返回非零。已知 `property/uniqueLang-001` 的三条违规在 W3C 预期中没有具体值，Jena 另附三个值。诊断中的 `sameExceptValue` 只用于定位，不能免除差异。该工具不把跳过、报告对照或 RDF 样本合入 200 个核心场景。
 
-两组检查都在本地报告的 `reports` 下分别保存已取得的 `expected`、`candidate`、`jena` 结果。每条违规记录焦点、路径、组件、值和严重度，缺失的可选字段为 `null`。固定组用 `inverse:true` 标记逆向，补充组的路径空白节点可从同一份结果的 `pathTriples` 追溯。空白节点编号只在各自结果中有效，比较仍以图同构为准。
+两组检查都在本地报告的 `reports` 下分别保存已取得的 `expected`、`candidate`、`jena` 结果。一方拒绝或出错时仍保留另一方的独立对照。每条违规记录焦点、路径、组件、值和严重度，缺失的可选字段为 `null`。固定组用 `inverse:true` 标记逆向，用 `inverseNode` 指向路径空白节点。补充组直接在 `resultPath` 保存路径节点。两组都可从同一份结果的 `pathTriples` 追溯结构。空白节点编号只在各自结果中有效，比较仍以图同构为准。
+
+检查使用未截断的完整报告，按 [`sh:conforms` 的定义](https://www.w3.org/TR/shacl/#conforms)核对标志与违规条数。候选的每个非空词项字段须给出一个完整词项，组件与严重度须为 IRI。无标记的文本、前缀名、多个词项和字面量后的多余文本都会报错。词项的数值词法、同一空白节点在多条违规间的共享关系都参与比较。
 
 ### 1、冻结清单外的独立检查
 
@@ -36,7 +38,7 @@ python tools/semantics/shacl_core.py --checkout "$fixtures/data-shapes" --cli ta
 python tools/semantics/shacl_extended.py --checkout "$fixtures/data-shapes" --cli target/release/pavo-knowledge --java "$JAVA_HOME/bin/java" --jena "$JENA_HOME" --report "$reports/shacl-extended.json"
 ```
 
-补充工具为离线 `validate` 请求开启 `complexPaths`。固定 47 项仍使用默认请求。检查器将候选报告中的路径还原为 RDF 图，保留嵌套路径、列表次序和重复项，按图同构检查空白节点的共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。
+补充工具为离线 `validate` 请求开启 `complexPaths`，检查[复合路径和继承的形状声明](../../docs/04-modules/11-validation.md)。固定 47 项仍使用默认请求。检查器将候选报告中的路径还原为 RDF 图，保留嵌套路径、列表次序和重复项，按图同构检查空白节点的共享关系。每项都交给 PavoDB 处理，候选拒绝时仍比较 Jena 和 W3C。
 
 候选的 `ShapePath` 以树表示表达式，没有保存路径空白节点的共享身份。例如，`(_:inv _:inv)` 的两个位置指向同一个逆向路径节点。即使改名，仍共享该节点的参考图可以通过同构比较。候选报告会重建两个独立的逆向路径节点。即使取值相同，这种结构差异仍计为 `difference`。参见[共享路径与重复表达式的回归用例](test_shacl_reports.py)。
 

@@ -1,4 +1,8 @@
 //! Opt-in paths must preserve the expression, not just the reachable values.
+mod common;
+#[path = "../../pavodb/tests/support/mod.rs"]
+mod support;
+
 use pavodb_knowledge::*;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -7,7 +11,8 @@ use std::process::{Command, Stdio};
 fn text(body: &str) -> String {
     format!(
         "@prefix : <urn:> . @prefix sh: <http://www.w3.org/ns/shacl#> .
-         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . {body}"
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . {body}"
     )
 }
 
@@ -35,6 +40,103 @@ fn reached(path: &str, data: &str) -> Result<Vec<String>> {
         .into_iter()
         .map(|v| v.value.unwrap())
         .collect())
+}
+
+const INHERITED: &str = ":Meta rdfs:subClassOf :Branch, :Other .
+    :Branch rdfs:subClassOf :Meta, sh:NodeShape .
+    :Other rdfs:subClassOf rdfs:Class .
+    :S a :Meta ; sh:in (:good) .";
+const INSTANCES: &str = ":bad a :Child . :good a :Child . :Child rdfs:subClassOf :S .";
+
+#[test]
+fn implicit_targets_use_the_shapes_graph_then_the_data_graph() -> Result<()> {
+    // Same target and violation as W3C targets/targetClassImplicit-001,
+    // then derive both shape types via a cyclic subclass graph.
+    let direct = ":S a sh:NodeShape, rdfs:Class ; sh:in (:good) .";
+    let expected = run(direct, INSTANCES)?;
+    assert_eq!(expected.results.len(), 1);
+    assert_eq!(expected.results[0].focus_node, "<urn:bad>");
+    assert_eq!(run(INHERITED, INSTANCES)?, expected);
+    let explicit = INHERITED.replace("sh:in", "sh:targetClass :S ; sh:in");
+    assert_eq!(run(&explicit, INSTANCES)?, expected);
+
+    let shapes = ":S a sh:NodeShape, :Meta ; sh:in () .";
+    let data = ":Meta rdfs:subClassOf rdfs:Class . :bad a :S .";
+    assert!(run(shapes, data)?.conforms);
+    let only_in_shapes = format!("{INHERITED} :Child rdfs:subClassOf :S .");
+    assert!(run(&only_in_shapes, ":bad a :Child .")?.conforms);
+    let untyped = ":S a rdfs:Class ; sh:in () .";
+    assert!(run(untyped, INSTANCES)?.conforms);
+    let property = ":Meta rdfs:subClassOf sh:PropertyShape, rdfs:Class .
+        :S a :Meta ; sh:path (:p :name) ; sh:minCount 1 .";
+    let report = run(property, ":x a :S . :y a :S ; :p :z . :z :name :valid .")?;
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].focus_node, "<urn:x>");
+    Ok(())
+}
+
+#[test]
+fn inherited_type_conflicts_are_checked_before_evaluation() -> Result<()> {
+    for body in [
+        ":Meta rdfs:subClassOf sh:NodeShape . :x a :Meta ; sh:path :p .",
+        ":Meta rdfs:subClassOf sh:PropertyShape . :x a :Meta .",
+        ":Meta rdfs:subClassOf sh:NodeShape, rdfs:Class . [] a :Meta .",
+    ] {
+        let shapes = format!(":ok sh:targetNode :other . {body}");
+        assert_eq!(run(&shapes, "").unwrap_err().stage, "knowledge");
+        Shapes::compile(&facts(&shapes)?, &Budget::default())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_policy_and_replay_keep_direct_shape_declarations() -> Result<()> {
+    let budget = Budget::default();
+    let data = facts(INSTANCES)?;
+    let shapes = facts(INHERITED)?;
+    let program = Shapes::compile(&shapes, &budget)?;
+    assert!(program.validate(&data, &budget)?.conforms);
+    let untyped = facts(":S a rdfs:Class ; sh:in () .")?;
+    assert_eq!(
+        Shapes::compile(&untyped, &budget)?
+            .validate(&data, &budget)?
+            .results
+            .len(),
+        2
+    );
+    let mut request = json!({"op":"validate","shapes":text(INHERITED),"data":text(INSTANCES)});
+    assert_eq!(call(&request, true)["result"]["conforms"], true);
+    request["complexPaths"] = json!(true);
+    assert_eq!(call(&request, true)["result"]["conforms"], false);
+
+    let temp = support::Temp::new();
+    let path = temp.0.join("legacy.pavo");
+    let mut ledger = Knowledge::create_new(&path, "legacy")?;
+    let mut batch = Batch::new("load", 1);
+    batch.revisions.push(common::revision("source", 1, data));
+    batch.validation = Some(ValidationPolicy {
+        revision: 1,
+        profile: Some(ValidationProfile {
+            graph: None,
+            rules: None,
+            mode: ValidationMode::Enforce,
+            shapes,
+        }),
+    });
+    assert!(
+        ledger
+            .append(batch, &budget)?
+            .validation
+            .unwrap()
+            .report
+            .conforms
+    );
+    let head = ledger.head().clone();
+    drop(ledger);
+    let reopened = Knowledge::open_read_only(&path, &budget)?;
+    assert_eq!(&head, reopened.head());
+    assert!(reopened.last_validation().unwrap().conforms);
+    Ok(())
 }
 
 #[test]

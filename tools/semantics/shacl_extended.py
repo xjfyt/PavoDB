@@ -2,13 +2,13 @@
 from collections import Counter
 import hashlib
 import logging
-from pathlib import Path
-import subprocess
 
 from rdflib.compare import isomorphic
 
-from rdf11 import MF, fixture, term
-from shacl_core import FIELDS, INCLUDE, PARTS, REV, SH, SHT, candidate, evidence, opts, predicate_path
+from rdf11 import MF, fixture
+import shacl_core as core
+from shacl_core import (INCLUDE, PARTS, REV, SH, SHT, candidate, check_rows, evidence,
+                        opts, predicate_path, reference_rows, results)
 from support import arguments, call, rdf, save
 
 
@@ -66,47 +66,12 @@ def inventory(checkout):
 
 
 def report_graph(conforms, rows, source=None):
-    if type(conforms) is not bool:
-        raise ValueError("missing boolean sh:conforms")
-    output = rdf.Graph()
-    pending, copied = [], set()
-    for row in rows:
-        result = rdf.BNode()
-        for key in FIELDS:
-            value = row[key]
-            if value is None:
-                if key not in ("resultPath", "value"):
-                    raise ValueError("missing required " + key)
-                continue
-            if key == "resultPath":
-                if source is None and row.get("inverse"):
-                    path = rdf.BNode()
-                    output.add((path, SH.inversePath, value))
-                    value = path
-                elif isinstance(value, rdf.BNode):
-                    pending.append(value)
-            output.add((result, SH[key], term(value)))
-    # Copy complete RDF path expressions, including ordered lists, nested
-    # operators and shared subexpressions. Do not flatten to a predicate.
-    while pending:
-        path = pending.pop()
-        if path in copied:
-            continue
-        copied.add(path)
-        if source is None or not any(source.predicate_objects(path)):
-            raise ValueError("unresolved blank result path")
-        for predicate, obj in source.predicate_objects(path):
-            output.add((path, predicate, term(obj)))
-            if isinstance(obj, rdf.BNode):
-                pending.append(obj)
-    return conforms, len(rows), output
+    check_rows(conforms, rows)
+    return conforms, len(rows), results(rows, source)
 
 
 def reference(graph, root):
-    flag = graph.value(root, SH.conforms, any=False)
-    rows = [{k: graph.value(r, SH[k], any=False) for k in FIELDS}
-            for r in graph.objects(root, SH.result)]
-    return report_graph(flag.toPython() if flag is not None else None, rows, graph)
+    return report_graph(*reference_rows(graph, root), graph)
 
 
 def expression(graph, path, depth=1):
@@ -175,41 +140,13 @@ def path_diagnostic(expected, other):
 
 
 def sample(path):
-    manifest = rdf.Graph().parse(path, format="turtle")
-    test, = manifest.subjects(rdf.RDF.type, SHT.Validate)
-    action = manifest.value(test, MF.action, any=False)
-    root = manifest.value(test, MF.result, any=False)
-    if action is None or root is None:
-        raise ValueError("missing test action or expected report")
-    data = fixture(path.parent, manifest.value(action, SHT.dataGraph, any=False))
-    shapes = fixture(path.parent, manifest.value(action, SHT.shapesGraph, any=False))
-    expected = reference(manifest, root)
-    if shapes == path:
-        # Remove just the embedded expected report, never disconnected shapes
-        # or path expressions. Jena and the data input use the original files.
-        for result in list(manifest.objects(root, SH.result)):
-            manifest.remove((result, None, None))
-        manifest.remove((root, None, None))
-        shape_text = manifest.serialize(format="nt")
-    else:
-        shape_text = shapes.read_text(encoding="utf-8")
-    request = {"op": "validate", "complexPaths": True, "shapes": shape_text, "shapeBase": shapes.as_uri(),
-               "data": data.read_text(encoding="utf-8"), "dataBase": data.as_uri()}
+    shapes, data, request, expected = core.sample(path.parent, path, reference)
+    request["complexPaths"] = True
     return shapes, data, request, expected
 
 
 def jena(args, shapes, data):
-    config = Path(__file__).with_name("jena-log4j2.properties").resolve().as_uri()
-    command = [args.java, "-Dlog4j.configurationFile=" + config, "-Xmx384m",
-               "-XX:ActiveProcessorCount=2", "-Dfile.encoding=UTF-8",
-               "-cp", str(args.jena / "lib" / "*"), "shacl.shacl", "validate",
-               "--shapes=" + shapes.as_uri(), "--data=" + data.as_uri()]
-    result = subprocess.run(command, capture_output=True, timeout=90)
-    if result.returncode:
-        raise RuntimeError(f"Jena exited {result.returncode}")
-    graph = rdf.Graph().parse(data=result.stdout, format="turtle")
-    root, = graph.subjects(rdf.RDF.type, SH.ValidationReport)
-    return reference(graph, root), len(result.stderr.splitlines())
+    return core.jena(args, shapes, data, reference)
 
 
 def check(args, key, path):
@@ -220,6 +157,8 @@ def check(args, key, path):
     actual = None
     try:
         reply = call(args.cli, request)
+        if type(reply["ok"]) is not bool:
+            raise ValueError("invalid candidate status")
         if reply["ok"]:
             actual = candidate_report(reply["result"])
             reports["candidate"] = evidence(actual[0], actual[2])

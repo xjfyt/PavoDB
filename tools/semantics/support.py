@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import platform
 import subprocess
@@ -32,11 +33,28 @@ def arguments(revision, extra=None):
     return args
 
 
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate candidate field")
+    return obj
+
+
+def finite(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite candidate number")
+    return value
+
+
 def call(cli, request):
     proc = subprocess.run([cli], input=json.dumps(request, ensure_ascii=False).encode("utf-8"),
                           capture_output=True, timeout=30)
-    out = json.loads(proc.stdout)
-    if (proc.returncode, out.get("ok")) not in [(0, True), (1, False)]:
+    out = json.loads(proc.stdout.decode("utf-8"), object_pairs_hook=unique,
+                     parse_constant=finite, parse_float=finite)
+    if not isinstance(out, dict) or type(out.get("ok")) is not bool:
+        raise ValueError("invalid candidate status")
+    if proc.returncode != (0 if out["ok"] else 1):
         raise RuntimeError("exit and reply disagree")
     return out
 

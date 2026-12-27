@@ -17,6 +17,7 @@
 ## 二、可用范围
 
 - 支持显式目标节点、目标类、隐式类目标、指定谓词的主体或客体。类成员识别沿数据图的 `rdfs:subClassOf` 递归去重。支持节点形状、直接属性及单谓词逆向路径、停用形状和指定严重度。
+- 默认编译、增量快照和账本重放沿用形状图的直接类型声明。已识别的形状只要直接声明为 `rdfs:Class` 即产生隐式目标。若形状图使用继承来的类型声明，建议显式写出 `sh:targetClass`，或使用下文的离线扩展模式。
 - 支持最小和最大数量、类、六类节点种类、数据类型、固定值、枚举列表、最小和最大长度、语言范围和同语言唯一性。长度按 Unicode 字符计。整数和十进制值域支持包含或排除边界的上下限，按十进制数位比较。无法比较的值逐项报告。
 - `sh:datatype` 限 string、integer、decimal、byte、boolean、date、dateTime、rdf:langString 和 rdf:HTML。[xsd:byte](https://www.w3.org/TR/xmlschema11-2/#byte) 要求显式类型、带可选正负号的十进制整数和 -128 至 127 的闭区间。日期限定无时区、四位非零年份的公历年月日。不能用这个日期子集验证带时区输入。IRI、字面量的词法和语言须符合[交换合同](09-rdf-skos.md)。
 - [属性值集合比较](https://www.w3.org/TR/shacl/#EqualsConstraintComponent)使用 RDF 词项身份。`sh:equals` 对两侧独有的值分别报告，`sh:disjoint` 对交集逐值报告。节点形状取焦点本身作左侧值，属性形状按路径取值。右侧都从焦点沿指定谓词正向取值。同一参数的多个谓词分别检查。
@@ -29,7 +30,8 @@
 - [逻辑约束](https://www.w3.org/TR/shacl/#core-components-logical)逐值检查 `sh:and`、`sh:or`、`sh:xone` 和 `sh:not`。列表可包含同一形状图内的空白节点。`sh:xone` 按列表中的出现次数计数，须恰好有一项通过。空列表的 `and` 通过，`or` 与 `xone` 不通过。任何分支的执行错误、取消或资源耗尽都会中止整次检查。
 - [限定计数](https://www.w3.org/TR/shacl/#QualifiedValueShapeConstraintComponent)在属性形状上指定 `sh:qualifiedValueShape` 和至少一个非负整数边界 `sh:qualifiedMinCount` 或 `sh:qualifiedMaxCount`。同一焦点的不同值分别检查，符合被引用形状的值各计一次。上下限共享计数，违反哪个边界就报告对应组件，保留外层位置和严重度，不附具体值。被引用的形状可以是节点形状或属性形状。属性形状只给出上下限或互斥标志、缺少 `sh:qualifiedValueShape` 时，编译报错。节点形状不能指定 `sh:qualifiedValueShape`，单独给出的限定上下限或互斥标志只检查参数类型，不产生限定计数约束。
 - 开启 `sh:qualifiedValueShapesDisjoint` 后，从所有通过 `sh:property` 引用当前属性形状的父形状收集其各属性的限定形状，去掉当前限定形状并去重。还符合其中任一兄弟形状的值不计入。兄弟属性可以使用不同路径，也无须开启互斥。所有检查都须执行成功，不能用已确定的计数掩盖兄弟形状的错误。参见[限定计数的离线与提交检查](../../crates/pavodb-knowledge/tests/validation_qualified.rs)。
-- [`sh:node`](https://www.w3.org/TR/shacl/#NodeConstraintComponent) 只引用节点形状。引用检查以当前值为焦点，忽略子形状的目标选择器。`sh:node` 与逻辑约束均只报告外层组件、路径、值和严重度。相比之下，`sh:property` 可逐层进入属性值，保留子形状自己的结果。多条路径到达同一子形状和同一值时，每条路径各报告一次。子形状如有独立目标，还会另作直接验证。
+- [`sh:node`](https://www.w3.org/TR/shacl/#NodeConstraintComponent) 只引用节点形状。引用检查以当前值为焦点，忽略子形状的目标选择器。`sh:node` 与逻辑约束均只报告外层组件、路径、值和严重度。它们和限定计数在内部只记录子形状是否符合，省去临时违规列表。所有分支仍须执行，路径复制和结果的预算计费保持不变。
+- `sh:property` 可逐层进入属性值，保留子形状自己的结果。多条路径到达同一子形状和同一值时，每条路径各报告一次。子形状如有独立目标，还会另作直接验证。
 - 形状引用必须指向图中有明确声明、目标或约束的形状。停用形状在引用检查中视作通过。编译拒绝缺失引用、错误的节点或属性形状类型、循环引用和超过 16 个形状的嵌套链，根形状计入上限。运行 `cargo test --locked -p pavodb-knowledge --test validation_nested` 复查组合语义、报告重数与失败路径。
 - 不接受跨图空白节点目标、命名图直接混检、任意 SPARQL 约束、脚本或未支持的 SHACL 谓词。标注消息不参与判定。该子集不覆盖完整 SHACL Core。运行 `cargo test --locked -p pavodb-knowledge --test validation` 复验。
 
@@ -53,7 +55,13 @@
 - `zeroOrOnePath`、`zeroOrMorePath` 和 `oneOrMorePath` 分别表示零或一步、任意步和至少一步。零步包含起点。数据图允许环，重复到达同一值只计一次。报告保留路径嵌套、次序和重复步骤。封闭形状的允许列表只采用直接谓词。
 - 路径表达式最多 16 层，包括根和末端谓词。出现 `rdf:first` 的列表头按序列解析，即使列表头另有 `sh:inversePath` 也不改变求值方向。拒绝列表环、表达式循环引用、缺失参数或多义的操作符节点。Turtle 的 `()` 与 IRI `rdf:nil` 在图中相同，直接用作路径时按谓词处理。解析、遍历、去重及报告复制都消耗同一预算。任何错误中止整次校验，不返回部分结果。
 
-运行 `cargo test --locked -p pavodb-knowledge --test validation_paths --test validation_qualified` 复查[路径与命令行](../../crates/pavodb-knowledge/tests/validation_paths.rs)和限定计数。
+### 2、离线扩展模式的形状声明
+
+`Shapes::validate_with_paths` 和 `"complexPaths":true` 同时启用[隐式类目标](https://www.w3.org/TR/shacl/#implicit-targetClass)的形状图继承规则，即使路径只有一步也适用。先在形状图里沿 `rdf:type` 和零条或多条 `rdfs:subClassOf` 边识别类型。形状须同时是 `sh:NodeShape` 或 `sh:PropertyShape` 的实例，以及 `rdfs:Class` 的实例，才会隐式选取数据图中的该类成员。隐式目标必须是 IRI。继承来的形状类型也参与编译检查，例如节点形状带 `sh:path` 会报错。
+
+例如形状图中 `:Meta rdfs:subClassOf sh:NodeShape, rdfs:Class` 且 `:S a :Meta`，数据图中 `:x a :S`，则扩展模式会检查 `:x`。两个图独立求值，单在数据图中声明 `:Meta` 的父类不会使 `:S` 成为隐式目标。只有 `rdfs:Class` 声明和约束、没有相应形状类型的节点也不会自动选取类成员。启用扩展模式的结果不能替代账本策略的预检。
+
+运行 `cargo test --locked -p pavodb-knowledge --lib --test validation_paths --test validation_qualified` 复查[路径、目标和账本重开](../../crates/pavodb-knowledge/tests/validation_paths.rs)、限定计数与内部检查的预算边界。
 
 ## 三、增量复核
 
