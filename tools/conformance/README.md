@@ -65,7 +65,7 @@ python3 tools/conformance/run.py --runner target/debug/pavo-runner --reference l
 python3 tools/conformance/expressions.py --runner target/debug/pavo-runner --reference ladybug --report "$out/expressions.json"
 ```
 
-### 4、核对本机程序的整数边界
+### 4、核对本机程序的整数边界和重名字段
 
 [跨接口复验](check_json_boundaries.py)只用 Python 3.9 及以上标准库，从仓库根目录调用。传入同一组可信的默认构建产物，也可以指定已核对的[预览包](../../docs/06-build/01-local-checks.md)内的 `bin`。服务只在回环地址启动，在 Windows 保留共享控制台。所有写入都在内存库或合成临时库中完成。
 
@@ -77,7 +77,7 @@ python3 tools/conformance/check_json_boundaries.py --bin-dir target/release
 - JSONL 中的协议拒绝不得提交或撤销已开事务，绑定失败后写事务必须回滚。磁盘会话发生这两类错误后仍可查询。知识账本在请求解析时拒绝越界的批量上限。
 - C 接口和 HTTP 各测试两类错误。查验失败批次的先前写入均未落库，之后的新事务仍能提交。
 
-主分支还用手写的 JSON 复验嵌套对象中解码后同名的字段。命令行的内联参数与参数文件均须拒绝，C 接口须使显式事务进入待回滚状态，HTTP 批次的第二条含重名字段时整批返回 400，第一条写入不可见。
+六个入口还用原始 JSON 复验嵌套对象中解码后同名的字段。命令行的内联参数与参数文件均须拒绝。JSONL 必须保留已开启的事务并允许后续有效查询与提交。磁盘会话须能继续读出原记录。知识命令拒绝重名限定词后核对文件字节和账本位置，再提交同一批次的合法版本。C 接口须使显式事务进入待回滚状态。HTTP 批次的第二条含重名字段时整批返回 400，第一条写入不可见。
 
 六组各输出一行 `PASS`，遇到首个失败即非零退出。此工具不加载 Kuzu、Ladybug 或 Neo4j 驱动，不计入原版差分或冻结验收。
 

@@ -23,6 +23,10 @@ LOW, HIGH, WIDE = -(2**63) - 1, 2**64, 2**63
 DUPLICATE = r'{"x":[{"k":1,"\u006b":2}]}'
 
 
+def duplicate_query(**fields):
+    return encoded(fields)[:-1] + ',"params":' + DUPLICATE + '}'
+
+
 def expect(actual, expected):
     if encoded(actual) != encoded(expected):
         raise ValueError(f"expected {expected!r}, got {str(actual)[:200]}")
@@ -68,15 +72,31 @@ def runner(binary):
     if result["status"] != "pass":
         raise ValueError(result.get("reason") or result["status"])
 
+    # Send the raw frame between begin and commit without passing it through a dict.
+    lines = [encoded(dict(id=1, op="open", path=":memory:")), encoded(dict(id=2, op="begin")),
+             duplicate_query(id=3, op="execute", query=RETURN),
+             encoded(dict(id=4, op="execute", query=RETURN, params={"x": 7})),
+             encoded(dict(id=5, op="commit"))]
+    raw = invoke(binary, data="\n".join(lines) + "\n")
+    opened, begun, bad, good, committed = map(json.loads, raw.splitlines())
+    expect([(r["id"], r["ok"], r["inTransaction"]) for r in (opened, begun, good, committed)],
+           [(1, True, False), (2, True, True), (4, True, True), (5, True, False)])
+    expect([bad["id"], bad["ok"], bad["stage"], "unique fields" in bad["error"]],
+           [None, False, "protocol", True])
+    expect(good["rows"], [[7]])
+
 
 def disk(binary, root):
     path = root / "disk.pavo"
     invoke(binary, "--create", path, "--script", "--atomic", data=f"{DDL};{INSERT};")
-    requests = [dict(op="query", query="MATCH (v:V {id:$x}) RETURN v.id AS id",
-                     params={"x": x}) for x in (LOW, WIDE, 1)]
-    raw = invoke(binary, "--disk-session", path,
-                 data="".join(encoded(r) + "\n" for r in requests + [dict(op="next")]))
-    first, second, batch, end = map(json.loads, raw.splitlines())
+    query = "MATCH (v:V {id:$x}) RETURN v.id AS id"
+    lines = [duplicate_query(op="query", query=query)]
+    lines.extend(encoded(dict(op="query", query=query, params={"x": x})) for x in (LOW, WIDE, 1))
+    lines.append(encoded(dict(op="next")))
+    raw = invoke(binary, "--disk-session", path, data="\n".join(lines) + "\n")
+    bad, first, second, batch, end = map(json.loads, raw.splitlines())
+    expect([bad["type"], bad["code"], "unique fields" in bad["message"]],
+           ["error", "protocol", True])
     expect([(r["type"], r["code"]) for r in (first, second)],
            [("error", "protocol"), ("error", "bind")])
     expect(batch, dict(type="batch", columns=["id"], rows=[[1]]))
@@ -88,6 +108,28 @@ def knowledge(binary, root):
     result = json.loads(invoke(binary, data=encoded(request), status=1))
     expect([result["ok"], result["stage"], "JSON integer" in result["message"]],
            [False, "request", True])
+
+    path = root / "ledger.pavo"
+    create = encoded(dict(op="create", path=str(path), stream="wire"))
+    head = json.loads(invoke(binary, data=create))["result"]
+    expect(head["seq"], 0)
+    before = path.read_bytes()
+    fact = dict(subject="<urn:s>", predicate="<urn:p>", object="<urn:o>")
+    claim = dict(id="claim", fact=fact, locator="line-1", qualifiers={"k": "first"})
+    origin = dict(dataset="test", system="local", document="doc")
+    revision = dict(origin=origin, revision=1, body=dict(assertions=[claim]))
+    batch = dict(id="batch", recordedAt=1, revisions=[revision])
+    valid = encoded(dict(op="append", path=str(path), batch=batch))
+    expect(valid.count('"k":"first"'), 1)
+    duplicate = valid.replace('"k":"first"', r'"k":"first","\u006b":"second"')
+    bad = json.loads(invoke(binary, data=duplicate, status=1))
+    expect([bad["ok"], bad["stage"], "duplicate JSON field" in bad["message"]],
+           [False, "request", True])
+    expect(path.read_bytes() == before, True)
+    current = json.loads(invoke(binary, data=encoded(dict(op="head", path=str(path)))))
+    expect(current["result"]["head"], head)
+    receipt = json.loads(invoke(binary, data=valid))["result"]
+    expect([receipt["written"], receipt["checkpoint"]["seq"]], [True, 1])
 
 
 def native(directory):
@@ -156,7 +198,7 @@ def http(binary, root):
                    [stage, 1 if stage == "bind" else None])
             expect(post(addr, [dict(query=READ)])["results"][0]["rows"], [])
         body = ('{"readOnly":false,"statements":[' + encoded(dict(query=INSERT))
-                + ',{"query":' + encoded(RETURN) + ',"params":' + DUPLICATE + '}]}')
+                + ',' + duplicate_query(query=RETURN) + ']}')
         error = post_raw(addr, body, 400)
         expect([error["stage"], error.get("statementIndex")], ["protocol", None])
         expect(post(addr, [dict(query=READ)])["results"][0]["rows"], [])

@@ -101,10 +101,42 @@ pub struct Assertion {
     pub id: String,
     pub fact: Fact,
     pub locator: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "qualifiers")]
     pub qualifiers: BTreeMap<String, String>,
     #[serde(default)]
     pub valid: Interval,
+}
+
+// A normal BTreeMap would silently replace evidence before the batch is recorded.
+fn qualifiers<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    use serde::de::{Error as _, MapAccess, Visitor};
+    use std::collections::btree_map::Entry;
+
+    struct Qualifiers;
+    impl<'de> Visitor<'de> for Qualifiers {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique qualifier names to strings")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let Entry::Vacant(slot) = fields.entry(key) else {
+                    return Err(A::Error::custom("duplicate JSON field"));
+                };
+                slot.insert(map.next_value::<String>()?);
+            }
+            Ok(fields)
+        }
+    }
+    de.deserialize_map(Qualifiers)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -226,4 +258,30 @@ pub struct Evidence {
     pub batch: String,
     pub recorded_at: i64,
     pub assertion: Assertion,
+}
+
+#[cfg(test)]
+#[test]
+fn qualifiers_require_unique_decoded_names_per_assertion() {
+    let source = r#"{"assertions":[{
+        "id":"a","fact":{"subject":"<urn:s>","predicate":"<urn:p>","object":"<urn:o>"},
+        "locator":"1","qualifiers":{FIELDS}
+    }]}"#;
+    let decode = |fields: &str| serde_json::from_str::<Document>(&source.replace("FIELDS", fields));
+    for fields in [r#""甲":"x","甲":"x""#, r#""甲":"x","\u7532":"y""#] {
+        let message = decode(fields).unwrap_err().to_string();
+        assert!(message.contains("duplicate JSON field"));
+        assert!(!message.contains('甲'));
+    }
+    assert!(decode(r#""k":1"#).is_err());
+    let doc = decode(r#""甲":"值","k":"乙""#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&doc.assertions[0].qualifiers).unwrap(),
+        r#"{"k":"乙","甲":"值"}"#
+    );
+    let omitted = source.replace(r#","qualifiers":{FIELDS}"#, "");
+    assert_eq!(
+        decode("").unwrap(),
+        serde_json::from_str::<Document>(&omitted).unwrap()
+    );
 }
