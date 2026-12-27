@@ -1,0 +1,273 @@
+"""Use in-memory pipes and a synthetic clock, without installing an address-space limit."""
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+from itertools import count
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from bench import Failure
+from disk_session import requests, signature, transcript
+import session_latency as latency
+from workload import state
+
+
+def encode(frame):
+    return (json.dumps(frame, separators=(",", ":")) + "\n").encode()
+
+
+def replies(plan, cached):
+    for kind, (_, batches, terminal) in plan:
+        for batch in batches:
+            yield encode(batch)
+        if kind == "info":
+            terminal = dict(terminal, openMs=1, logicalBytes=256)
+            if cached:
+                final = terminal["revision"] == 100
+                terminal["statementCache"] = dict(
+                    entries=2 if final else 0, bytes=3200 if final else 0,
+                    hits=1301 if final else 0, misses=2 if final else 0,
+                    evictions=0, skipped=0, maxEntries=16, maxBytes=2**20)
+        yield encode(terminal)
+
+
+class Latency(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = signature("small", "uniform")
+        cls.plan = list(requests(cls.spec))
+        cls.sent = [encode(frame) for frame in transcript(cls.plan)]
+        cls.frames = list(replies(cls.plan, True))
+
+    def test_waits_for_every_reply_and_times_each_complete_operation(self):
+        labels = [kind for kind, _ in self.plan]
+        self.assertEqual(len(labels), 1407)
+        self.assertEqual(labels.count("write"), 100)
+        for cached in (False, True):
+            frames = b"".join(self.frames if cached else replies(self.plan, False))
+            sent = io.BytesIO()
+            outgoing = iter(self.sent)
+            clock = flushed = 0
+
+            class Peer(io.BytesIO):
+                def readline(peer, *args):
+                    nonlocal clock, flushed
+                    raw = super().readline(*args)
+                    if raw:
+                        # No future request or next/cancel may already be queued.
+                        flushed += len(next(outgoing))
+                        self.assertEqual(sent.tell(), flushed)
+                        clock += 13
+                    return raw
+
+            report = dict(statementCache=cached)
+            with self.subTest(cached=cached), io.BufferedWriter(sent) as sink, \
+                    patch.object(latency.time, "perf_counter_ns", lambda: clock):
+                latency.exchange(sink, Peer(frames), self.plan, report)
+                self.assertEqual(sent.getvalue(), b"".join(self.sent))
+                self.assertEqual(report["inputSha256"], hashlib.sha256(sent.getvalue()).hexdigest())
+            self.assertEqual(report["outputSha256"], hashlib.sha256(frames).hexdigest())
+            self.assertEqual(report["verified"], Counter(labels))
+            self.assertEqual(report["remaining"], 0)
+            self.assertEqual(report["labels"], labels)
+            self.assertEqual(report["initial"]["revision"], 0)
+            self.assertEqual(report["final"]["revision"], 100)
+            if cached:
+                self.assertEqual(report["final"]["statementCache"]["hits"], 1301)
+            elapsed = [13 * (1 + len(batches)) for _, (_, batches, _) in self.plan]
+            self.assertEqual(report["responseNs"], elapsed)
+            self.assertEqual(report["latencyNs"]["write"]["total"], 1300)
+            self.assertEqual(report["latencyNs"]["twoHop"]["p95"], 65)
+            self.assertEqual(report["latencyNs"]["cancel"]["total"], 26)
+
+    def test_shorter_pin_preserves_writes_and_checks_every_released_value(self):
+        self.assertEqual(latency.build_plan(self.spec, 100), self.plan)
+        for n in (0, 1, 32, 99, 100):
+            plan = latency.build_plan(self.spec, n)
+            self.assertEqual([op for op in plan if op[0] == "write"],
+                             [op for op in self.plan if op[0] == "write"])
+            report = dict(statementCache=True)
+            with self.subTest(n=n), patch.object(latency.time, "perf_counter_ns", count().__next__):
+                latency.exchange(io.BytesIO(), io.BytesIO(b"".join(replies(plan, True))),
+                                 plan, report)
+                self.assertEqual(report["verified"]["old"], n)
+                self.assertEqual(report["verified"]["released"], 100 - n)
+                self.assertEqual(report["verified"]["unpin"], 1)
+                self.assertEqual(report["verified"]["fresh"], 100)
+                self.assertEqual(report["verified"]["point"], 1000)
+                pinned = False
+                writes = 0
+                for op, (request, batches, terminal) in plan:
+                    if op == "pin":
+                        pinned = True
+                    elif op == "unpin":
+                        self.assertEqual(writes, n)
+                        self.assertEqual(terminal["revision"], n)
+                        pinned = False
+                    elif op == "write":
+                        writes += 1
+                        self.assertEqual(pinned, writes <= n)
+                    elif op in ("old", "released", "fresh"):
+                        self.assertEqual(request["params"], {"id": 1})
+                        self.assertIs(request["pinned"], op == "old")
+                        revision = 0 if op == "old" else writes
+                        self.assertEqual(terminal["revision"], revision)
+                        self.assertEqual(batches[0]["rows"], [[1, 1_000_001 + revision]])
+                self.assertFalse(pinned)
+        for invalid in (-1, 101, False, 1.5):
+            with self.assertRaises(Failure):
+                latency.build_plan(self.spec, invalid)
+
+    def test_oversized_frame_is_rejected_even_with_valid_json(self):
+        first = self.frames[0]
+        padded = b" " * (latency.FRAME + 1 - len(first)) + first
+        self.reject([padded, *self.frames[1:]])
+
+    def test_first_info_is_separate_and_writes_keep_all_100_samples(self):
+        labels = ["info"] + ["write"] * 100 + ["info"]
+        samples = [1000] + list(range(100, 0, -1)) + [2]
+        summary = latency.summarize(labels, samples)
+        self.assertEqual(summary["write"], dict(count=100, total=5050, p50=50,
+                                                p95=95, p99=99, max=100))
+        self.assertEqual(summary["firstInfo"]["max"], 1000)
+        self.assertEqual(summary["info"]["max"], 2)
+        self.assertEqual(samples[1], 100)
+        for bad in (samples[:-1], samples + [3], [True] + samples[1:], [0] + samples[1:]):
+            with self.assertRaises((Failure, ValueError)):
+                latency.summarize(labels, bad)
+
+    def reject(self, frames, cached=True):
+        stream = io.BytesIO(b"".join(frames))
+        with patch.object(latency.time, "perf_counter_ns", count().__next__), \
+                self.assertRaises((Failure, ValueError, OSError, EOFError)):
+            latency.exchange(io.BytesIO(), stream, self.plan, dict(statementCache=cached))
+
+    def test_protocol_errors_and_wrong_rows_do_not_become_successes(self):
+        frames = self.frames
+        # First point page, multi-page read, first set receipt and old snapshot.
+        for index, field, value in [(0, "audits", 2), (2, "rows", []),
+                                    (22, "type", "done"), (27, "changed", 1),
+                                    (27, "revision", 0), (28, "rows", [[1, 1_000_002]]),
+                                    (-5, "code", "cancelled"), (-1, "revision", 99)]:
+            trial = frames.copy()
+            trial[index] = encode(dict(json.loads(trial[index]), **{field: value}))
+            with self.subTest(index=index, field=field):
+                self.reject(trial)
+        self.reject(frames[:22] + frames[23:])
+        self.reject(frames[:-1])
+        self.reject(frames[:-1] + [frames[-1].rstrip(b"\n")])
+
+    def test_raw_duplicate_keys_and_nonfinite_values(self):
+        for field in (br'"rev\u0069sion":0,', br'"unused":1e999,', br'"unused":NaN,'):
+            # Pin only checks required fields. Even unused values must be valid.
+            self.reject([self.frames[0], b"{" + field + self.frames[1][1:], *self.frames[2:]])
+        first = self.frames[0].replace(b'"hits":', br'"\u0068its":0,"hits":')
+        self.assertNotEqual(first, self.frames[0])
+        self.reject([first, *self.frames[1:]])
+
+    def test_statement_cache_is_checked_at_both_ends(self):
+        self.reject(self.frames, cached=False)
+        self.reject(replies(self.plan, False))
+        for index, field, value in [(0, "entries", 1), (0, "bytes", 1),
+                                     (-1, "hits", 1300), (-1, "misses", 1),
+                                     (-1, "bytes", 2**20 + 1), (-1, "evictions", False)]:
+            trial = self.frames.copy()
+            info = json.loads(trial[index])
+            info["statementCache"][field] = value
+            trial[index] = encode(info)
+            with self.subTest(index=index, field=field):
+                self.reject(trial)
+
+    def test_file_length_is_sampled_after_each_receipt_outside_the_timer(self):
+        clock = 0
+        report = dict(statementCache=True)
+
+        class Database:
+            def stat(db):
+                nonlocal clock
+                clock += 1_000_000
+                n = len(report["responseNs"])
+                self.assertTrue(n == 1 or report["labels"][n - 1] == "write")
+                return SimpleNamespace(st_size=100 + report["labels"][:n].count("write"))
+
+        def tick():
+            nonlocal clock
+            clock += 1
+            return clock
+
+        with patch.object(latency.time, "perf_counter_ns", tick):
+            latency.exchange(io.BytesIO(), io.BytesIO(b"".join(self.frames)), self.plan, report,
+                             database=Database())
+        self.assertEqual(report["fileBytes"], list(range(100, 201)))
+        self.assertEqual(report["responseNs"], [1] * 1407)
+
+    def test_exchange_error_reaps_the_child(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(latency.subprocess, "Popen") as start, \
+                patch.object(latency.threading, "Timer"), \
+                patch.object(latency, "exchange", side_effect=Failure("fail", "short reply")):
+            proc = start.return_value.__enter__.return_value
+            proc.returncode = None
+            with self.assertRaisesRegex(Failure, "short reply"):
+                latency.measure(["worker"], tmp, self.plan, {}, 10)
+            proc.kill.assert_called_once()
+            proc.wait.assert_called_once()
+
+    def test_post_run_identity_is_checked_independently(self):
+        for field in ("sourceUnchanged", "markerUnchanged", "cliUnchanged"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                db, cli = root / "graph.pavo", root / "worker"
+                db.write_bytes(b"initial")
+                cli.write_bytes(b"worker")
+                marker = root / "workload-input.json"
+                marker.write_bytes(encode(state(db, self.spec)))
+                target = {"sourceUnchanged": db, "markerUnchanged": marker, "cliUnchanged": cli}[field]
+                report = {}
+                args = SimpleNamespace(scale="small", distribution="uniform", cli=cli,
+                                       workspace=root, statement_cache=False, pin_writes=100, timeout=10)
+                with patch.object(latency, "install", return_value="mock"), \
+                        patch.object(latency, "measure", side_effect=lambda *a: target.write_bytes(b"new")), \
+                        self.assertRaises(Failure):
+                    latency.run(args, report)
+                self.assertIs(report[field], False)
+
+    def test_timeout_preserves_source_and_failure_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, out = root / "graph.pavo", root / "result.json"
+            db.write_bytes(b"test fixture")
+            marker = root / "workload-input.json"
+            marker.write_bytes(encode(state(db, self.spec)))
+            argv = ["--cli", __file__, "--revision", "a" * 40, "--workspace", tmp,
+                    "--scale", "small", "--distribution", "uniform", "--report", str(out),
+                    "--statement-cache", "--timeout", "10"]
+
+            def interrupted(command, cwd, plan, report, timeout):
+                private = Path(command[command.index("--disk-session") + 1])
+                self.assertIn("--statement-cache", command)
+                self.assertFalse(private.samefile(db))
+                self.assertEqual(private.read_bytes(), db.read_bytes())
+                private.write_bytes(b"partial")
+                raise subprocess.TimeoutExpired(command, timeout)
+
+            with patch.object(latency, "install", return_value="mock") as install, \
+                    patch.object(latency, "measure", side_effect=interrupted) as run, \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(latency.main(argv), 1)
+                install.assert_called_once_with(128 * 2**20)
+                self.assertEqual(db.read_bytes(), b"test fixture")
+                raw = out.read_bytes()
+                record = json.loads(raw)
+                self.assertEqual(record["status"], "FAIL")
+                self.assertIn("TimeoutExpired", record["error"])
+                for field in ("sourceUnchanged", "markerUnchanged", "cliUnchanged"):
+                    self.assertIs(record[field], True)
+                self.assertEqual(latency.main(argv), 1)
+                self.assertEqual(out.read_bytes(), raw)
+                run.assert_called_once()

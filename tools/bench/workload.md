@@ -173,6 +173,24 @@ python3 tools/bench/verify_sessions.py session-pairs --swap
 
 报告仅含输出摘要，离线时无法重放逐帧检查，也不能只凭报告证明程序对应的源码。另行保全可信构建、原始夹具和完整记录。
 
+### 2、测量每次回执与快照持有时间
+
+[交互测量](session_latency.py)适合定位单次慢写。使用与上节相同的已核对夹具和 128 MiB 进程限制，逐条等待答复，收到批次后才发送下一页确认或取消。每场从新的独立副本开始。需要为副本及其扩容留出空间。下例比较跨全部写入持有旧版和首次写入前就释放两种情况。报告必须使用新路径。
+
+```bash
+python3 -m unittest discover -s tools/bench -p test_session_latency.py
+python3 tools/bench/session_latency.py --workspace large-long-tail --scale large --distribution long-tail \
+  --cli "$NEW_CLI" --revision "$NEW_REV" --report pinned.json
+python3 tools/bench/session_latency.py --workspace large-long-tail --scale large --distribution long-tail \
+  --cli "$NEW_CLI" --revision "$NEW_REV" --pin-writes 0 --report released.json
+```
+
+`--pin-writes N` 取 0 至 100。默认 100 完整保留 P1 请求顺序。0 在固定版本 0 后立即释放。1 至 99 在第 N 次写入的旧版点查完成后释放。剩下的旧读位置改为相同键的当前值检查，标为 `released`。每场仍有 1,407 项操作，含 100 次双键更新、取消、步数耗尽、恢复读取和末尾状态核对。显式加 `--statement-cache` 时还要求起始计数为空，结束时 2 个条目、1,301 次命中、2 次未命中且无淘汰或跳过。
+
+`labels` 和 `responseNs` 逐项对应。从准备好本次请求字节后、写入管道前开始，到读到终帧整行为止。计入调度、管道、中间批次解码和确认，不计入终帧解码与结果校验。首个 `info` 可能包含启动和开库等待，在 `latencyNs` 单列为 `firstInfo`。分组分位按升序向上取整的秩统计。100 笔写入的 p99 是第 99 个值，应另看最大值和对应序号。默认 900 秒超时覆盖整个 CLI 会话，不能据此给出单笔提交的上界。
+
+`fileBytes` 在首条状态和每次成功写入回执后读取，`closedFileBytes` 在进程退出后读取。均为文件逻辑长度，不能据此推断实际分配、刷盘量或空闲空间。回执耗时无法直接拆出存储层成本，也不能与一次性喂入整份请求的整场耗时互换。程序、驱动、请求、输出、夹具和标记均保留摘要。报告不含原始帧，重放需保留对应输入和程序。
+
 ## 九、按需查询的统计开销
 
 [对照驱动](profile_sessions.py)每次启动独立的 [Rust 进程](../../crates/pavodb/examples/profile_sessions.rs)。输入为前述已验证、已建索引的工作目录。关闭所有写者。开始和结束都对照源文件、生成规则、标记和程序摘要。Windows 的示例路径末尾增加 `.exe`，也可用 `--worker` 指定已构建的文件。

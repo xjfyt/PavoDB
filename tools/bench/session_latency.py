@@ -1,0 +1,258 @@
+"""Measure P1 request-to-terminal latency over pipes on a checked private K0 copy."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from bench import Failure, fingerprint, require
+import disk_session
+from limit_worker import install
+from result_json import read_object
+from workload import SUFFIX, TARGET, revision, state
+import workload_process as meter
+from workload_report import SIZES, exact, signature
+
+
+# This fixed transcript has small, bounded batches (up to 25 rows).
+FRAME = 64 * 1024
+TOTAL = 2 * 1024**2
+
+
+def build_plan(spec, pin_writes):
+    """Hold revision zero for N commits. Preserve every write and point lookup."""
+    require(type(pin_writes) is int and 0 <= pin_writes <= 100, "invalid pin duration")
+    original = list(disk_session.requests(spec))
+    if pin_writes == 100:
+        return original
+    op, (request, batches, terminal) = original[-2]
+    require(op == "unpin", "missing P1 release")
+    release = (op, (request, batches, dict(terminal, revision=pin_writes)))
+    result = []
+    writes = 0
+    for i, (kind, item) in enumerate(original):
+        if kind == "unpin":
+            continue
+        if kind == "write":
+            writes += 1
+        if kind == "old" and writes > pin_writes:
+            # Once released, read the current value twice for the same key.
+            next_kind, item = original[i + 1]
+            require(next_kind == "fresh", "missing current point")
+            kind = "released"
+        result.append((kind, item))
+        if (kind == "pin" and pin_writes == 0) or (kind == "old" and writes == pin_writes):
+            result.append(release)
+    return result
+
+
+def summarize(kinds, durations):
+    require(len(kinds) == len(durations) > 0, "missing latency samples")
+    groups = defaultdict(list)
+    for i, (kind, ns) in enumerate(zip(kinds, durations)):
+        require(type(ns) is int and ns > 0, "invalid response time")
+        groups["firstInfo" if i == 0 and kind == "info" else kind].append(ns)
+    stats = {}
+    for kind, values in groups.items():
+        values.sort()
+        n = len(values)
+        stats[kind] = dict(count=n, total=sum(values), max=values[-1])
+        for rank in (50, 95, 99):
+            stats[kind][f"p{rank}"] = values[(rank * n + 99) // 100 - 1]
+    return stats
+
+
+def verify_final(report, final):
+    # The original replay expects all info fields except revision to be stable.
+    # For a cached session the terminal counters must also reflect every lookup.
+    expected = dict(report["initial"], revision=100)
+    if report["statementCache"]:
+        empty = dict(entries=0, bytes=0, hits=0, misses=0, skipped=0, evictions=0,
+                     maxEntries=16, maxBytes=2**20)
+        exact(expected.get("statementCache"), empty, "initial cache")
+        stats = final.get("statementCache")
+        size = stats.get("bytes") if isinstance(stats, dict) else None
+        require(type(size) is int and 0 < size <= empty["maxBytes"], "invalid cache size")
+        expected["statementCache"] = dict(empty, entries=2, bytes=size, hits=1301, misses=2)
+    else:
+        require("statementCache" not in expected, "unexpected cache")
+    exact(final, expected, "final info")
+    report["final"] = final
+    report["verified"]["info"] += 1
+    report["remaining"] -= 1
+
+
+def exchange(stdin, stdout, plan, report, *, database=None):
+    labels = [kind for kind, _ in plan]
+    require(len(labels) == 1407 and labels.count("write") == 100, "unexpected P1 workload")
+    report.update(labels=labels, responseNs=[], planned=Counter(labels), verified=Counter(),
+                  remaining=len(plan))
+    sent, raw = bytearray(), bytearray()
+    for i, item in enumerate(plan):
+        kind, (_, batches, terminal) = item
+        frames = [(json.dumps(r, separators=(",", ":")) + "\n").encode()
+                  for r in disk_session.transcript([item])]
+        sent.extend(b"".join(frames))
+        require(len(sent) <= TOTAL, "input exceeds P1 limit")
+        start = time.perf_counter_ns()
+        for j, request in enumerate(frames):
+            stdin.write(request)
+            stdin.flush()
+            line = stdout.readline(FRAME + 1)
+            if j == len(batches):
+                # Include batch processing, ACKs, pipe transfer and scheduling,
+                # but stop before decoding the terminal or checking its values.
+                elapsed = time.perf_counter_ns() - start
+            require(len(line) <= FRAME and line.endswith(b"\n"), f"missing or large frame {i}")
+            require(len(raw) + len(line) <= TOTAL, "output exceeds P1 limit")
+            raw.extend(line)
+            frame = read_object(line)
+            expected = "batch" if j < len(batches) else terminal["type"]
+            require(frame.get("type") == expected, f"unexpected frame {i} ({kind})")
+        report["responseNs"].append(elapsed)
+        # Sample *after* the receipt. This is the logical file length, not
+        # allocated storage or a count of physical disk writes.
+        if database is not None and (i == 0 or kind == "write"):
+            size = database.stat().st_size
+            require(size > 0, "missing database length")
+            report.setdefault("fileBytes", []).append(size)
+    report["inputSha256"] = hashlib.sha256(sent).hexdigest()
+    try:
+        disk_session.validate(plan[:-1], raw[:-len(line)], report)
+        verify_final(report, frame)
+    finally:
+        report["outputSha256"] = hashlib.sha256(raw).hexdigest()
+    exact(report["verified"], report["planned"], "operation counts")
+    exact(report["remaining"], 0, "remaining operations")
+    report["latencyNs"] = summarize(labels, report["responseNs"])
+
+
+def measure(command, cwd, plan, report, timeout):
+    start = time.perf_counter_ns()
+    deadline = time.monotonic() + timeout
+    # A worker producing diagnostics must not fill a pipe while we await stdout.
+    with tempfile.TemporaryFile(dir=cwd) as errors, \
+            subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=errors) as proc:
+        expired = threading.Event()
+
+        def interrupt():
+            expired.set()
+            proc.kill()
+
+        try:
+            timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt)
+            timer.start()
+            try:
+                database = Path(cwd) / "clone.pavo"
+                exchange(proc.stdin, proc.stdout, plan, report, database=database)
+                proc.stdin.close()
+                require(not proc.stdout.read(1), "trailing response")
+            finally:
+                timer.cancel()
+                timer.join()
+                if expired.is_set():
+                    raise subprocess.TimeoutExpired(command, timeout)
+            # No polling or background reaping before Linux wait4.
+            if sys.platform.startswith("linux"):
+                metrics = meter.linux_metrics(proc, deadline)
+            else:
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+                metrics = dict(meter.windows_metrics(proc), **meter.windows_cpu(proc))
+            elapsed = time.perf_counter_ns() - start
+            report["process"] = dict(metrics, exit=proc.returncode, elapsedNs=elapsed)
+            exact(proc.returncode, 0, "worker exit")
+            require(errors.seek(0, 2) == 0, "unexpected diagnostics")
+            exact(len(report["fileBytes"]), 101, "write length samples")
+            report["closedFileBytes"] = database.stat().st_size
+            require(0 < metrics["peakRssBytes"] <= 128 * 2**20, "invalid peak RSS")
+            require(sum(report["responseNs"]) <= elapsed, "impossible response times")
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+                proc.wait()
+            raise
+
+
+def run(args, report):
+    spec = signature(args.scale, args.distribution)
+    cli = args.cli.resolve(strict=True)
+    root = args.workspace.resolve(strict=True)
+    source = root / "graph.pavo"
+    marker = root / ("workload-rebuilt.json" if args.scale == "large" else "workload-input.json")
+    before = state(source, spec)
+    require(marker.is_file() and not marker.is_symlink() and marker.stat().st_size <= FRAME,
+            "invalid fixture marker")
+    exact(read_object(marker.read_bytes()), before, "fixture")
+    report.update(fixture=before, cliSha256=fingerprint(cli), markerSha256=fingerprint(marker),
+                  limitBytes=128 * 2**20, statementCache=args.statement_cache,
+                  pinWrites=args.pin_writes)
+    report["limitContext"] = install(report["limitBytes"])
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix="latency-") as tmp:
+            db = Path(tmp) / "clone.pavo"
+            shutil.copyfile(source, db)
+            exact(state(db, spec), before, "private copy")
+            cmd = [cli, "--disk-session", db, "--write", "--max-graph-bytes", "4294967296"]
+            if args.statement_cache:
+                cmd.append("--statement-cache")
+            measure(cmd, tmp, build_plan(spec, args.pin_writes), report, args.timeout)
+    finally:
+        report["sourceUnchanged"] = state(source, spec) == before
+        report["markerUnchanged"] = fingerprint(marker) == report["markerSha256"]
+        report["cliUnchanged"] = fingerprint(cli) == report["cliSha256"]
+        require(report["sourceUnchanged"] and report["markerUnchanged"] and report["cliUnchanged"],
+                "fixture, marker or CLI changed")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", type=Path, default=TARGET / ("pavo" + SUFFIX))
+    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--scale", choices=SIZES, required=True)
+    parser.add_argument("--distribution", choices=("uniform", "long-tail"), required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--revision", help="full source commit, defaults to HEAD")
+    parser.add_argument("--statement-cache", action="store_true")
+    parser.add_argument("--pin-writes", type=int, default=100, metavar="N",
+                        help="release snapshot after N writes (0..100, default 100)")
+    parser.add_argument("--timeout", type=int, default=900, help="whole CLI session in seconds")
+    args = parser.parse_args(argv)
+    if not 0 <= args.pin_writes <= 100:
+        parser.error("--pin-writes must be 0..100")
+    commit = args.revision or revision()
+    if not re.fullmatch("[a-f0-9]{40}", commit or "") or not 1 <= args.timeout <= 86400:
+        parser.error("expected a full source revision and timeout of 1..86400 seconds")
+    report = dict(status="FAIL", revision=commit, utc=datetime.now(timezone.utc).isoformat(),
+                  os=platform.system(), arch=platform.machine(), timeoutSeconds=args.timeout,
+                  clock=vars(time.get_clock_info("perf_counter")),
+                  driverSha256=fingerprint(Path(__file__)),
+                  planSha256=fingerprint(Path(disk_session.__file__)),
+                  meterSha256=fingerprint(Path(meter.__file__)))
+    try:
+        with args.report.open("x", encoding="utf-8") as output:
+            try:
+                run(args, report)
+                report["status"] = "PASS"
+            except (Failure, OSError, ValueError, TypeError, RuntimeError, KeyError, OverflowError,
+                    subprocess.SubprocessError) as error:
+                report["error"] = f"{type(error).__name__}: {error}"
+            json.dump(report, output, allow_nan=False)
+    except OSError as error:
+        print(f"FAIL {error}", file=sys.stderr)
+        return 1
+    print(report["status"], report.get("error", ""))
+    return int(report["status"] != "PASS")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
