@@ -496,6 +496,28 @@ def _audit(info: dict, opening: dict) -> None:
         raise ValueError("disk opening audit changed")
 
 
+def _statement_cache(info: dict, previous: dict) -> None:
+    stats = info.get("statementCache")
+    limits = ("maxEntries", "maxBytes")
+    totals = ("hits", "misses", "evictions", "skipped")
+    fields = ("entries", "bytes", *limits, *totals)
+    if (not isinstance(stats, dict)
+            or not all(_count(stats.get(k)) and stats[k] < 2**53 for k in fields)
+            or not stats["maxEntries"] or not stats["maxBytes"]
+            or stats["entries"] > stats["maxEntries"] or stats["bytes"] > stats["maxBytes"]
+            or bool(stats["entries"]) != bool(stats["bytes"])
+            or stats["entries"] + stats["evictions"] + stats["skipped"] > stats["misses"]):
+        raise ValueError("inconsistent statement cache")
+    # Opening a new child always starts with info, before the first read.
+    if not previous:
+        if any(stats[k] for k in totals):
+            raise ValueError("statement cache was not empty at open")
+    elif (any(stats[k] != previous[k] for k in limits)
+          or any(stats[k] < previous[k] for k in totals)):
+        raise ValueError("statement cache limits changed or counters decreased")
+    previous.update((k, stats[k]) for k in (*limits, *totals))
+
+
 def _check_operator(step: dict, first: bool) -> None:
     counters = ("calls", "actualReads", "nodeRecords", "edgeRecords")
     access = ("Empty", "NodeScan", "PrimaryKeySeek", "PrimaryKeyScan",
@@ -561,7 +583,7 @@ class _Trace:
 
 
 def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
-                trace: Optional[_Trace] = None, opening: Options = None) -> dict:
+                trace: Optional[_Trace] = None, opening: Options = None, cache: Options = None) -> dict:
     if not raw.endswith(b"\n") or len(raw) > _DISK_RESPONSE_LINE:
         raise ValueError("invalid disk frame")
     frame = _load_frame(raw)
@@ -580,6 +602,8 @@ def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
         raise ValueError("unexpected disk profile")
     if "openAudit" in frame and (opening is None or kind != "done"):
         raise ValueError("unexpected disk audit")
+    if "statementCache" in frame and (cache is None or kind != "done"):
+        raise ValueError("unexpected statement cache")
     if op == "cancel" and (kind != "error" or frame.get("code") != "cancelled"):
         raise ValueError("invalid cancellation reply")
     storage_write = op == "set" and kind == "error" and frame.get("code") == "storage"
@@ -607,6 +631,8 @@ def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
             trace.finish(frame)
         if opening is not None:
             _audit(frame, opening)
+        if cache is not None:
+            _statement_cache(frame, cache)
         return frame
     if kind == "batch" and op in ("query", "explain", "profile", "next"):
         columns, rows = frame.get("columns"), frame.get("rows")
@@ -625,7 +651,7 @@ class DiskSession(_Child):
 
     def __init__(self, path: PathLike, *, cli: PathLike, write: bool = False,
                  max_graph_bytes: Optional[int] = None, timeout: float = 120,
-                 profile_open: bool = False):
+                 profile_open: bool = False, statement_cache: bool = False):
         db = Path(path).absolute()
         if db.is_symlink() or not db.is_file():
             raise ValueError("expected an existing regular database file")
@@ -639,6 +665,11 @@ class DiskSession(_Child):
         self._opening: Options = {} if profile_open else None
         if profile_open:
             args.append("--profile-open")
+        if type(statement_cache) is not bool:
+            raise ValueError("invalid statement_cache")
+        self._cache: Options = {} if statement_cache else None
+        if statement_cache:
+            args.append("--statement-cache")
         if max_graph_bytes is not None:
             if type(max_graph_bytes) is not int or not 1 <= max_graph_bytes <= 2**32:
                 raise ValueError("invalid graph capacity")
@@ -678,7 +709,8 @@ class DiskSession(_Child):
         updates = fields.get("updates")
         count = len(updates) if isinstance(updates, (list, tuple)) else 0
         opening = self._opening if op == "info" else None
-        return self._exchange(op, line, lambda raw: _disk_frame(raw, op, revision, count, trace, opening))
+        cache = self._cache if op == "info" else None
+        return self._exchange(op, line, lambda raw: _disk_frame(raw, op, revision, count, trace, opening, cache))
 
     def _done(self, op, **fields):
         self._available()

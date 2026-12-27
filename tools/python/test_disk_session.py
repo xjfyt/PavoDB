@@ -131,17 +131,19 @@ class RunnerCommitErrors(unittest.TestCase):
 
 
 class DiskPeer(unittest.TestCase):
-    def peer(self, reply, *, profile_open=False):
+    def peer(self, reply, *, profile_open=False, statement_cache=False):
         spawn = subprocess.Popen
 
         def start(args, **kwargs):
             self.assertEqual(args[1], "--disk-session")
             self.assertIs("--profile-open" in args, profile_open)
+            self.assertEqual(args.count("--statement-cache"), int(statement_cache))
             return spawn([sys.executable, "-I", "-S", "-u", "-c", PEER, json.dumps(reply)], **kwargs)
 
         # Only the SDK's ordinary file preflight touches this local test file.
         with patch("pavodb.subprocess.Popen", start):
-            db = DiskSession(__file__, cli=sys.executable, write=True, timeout=5, profile_open=profile_open)
+            db = DiskSession(__file__, cli=sys.executable, write=True, timeout=5,
+                             profile_open=profile_open, statement_cache=statement_cache)
         self.addCleanup(db.close)
         return db
 
@@ -377,6 +379,42 @@ class DiskProfiles(DiskPeer):
                 db.info()
 
 
+class StatementCache(DiskPeer):
+    empty = dict(entries=0, bytes=0, maxEntries=2, maxBytes=128,
+                 hits=0, misses=0, evictions=0, skipped=0)
+
+    def test_opt_in_requires_a_fresh_cache(self):
+        with patch("pavodb.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(ValueError, "statement_cache"):
+                DiskSession(__file__, cli=sys.executable, statement_cache=1)
+            launch.assert_not_called()
+        info = dict(DONE, statementCache=self.empty)
+        for enabled, frame in [(False, info), (True, DONE),
+                               (True, dict(DONE, statementCache=dict(self.empty, misses=1)))]:
+            with self.subTest(frame=frame), self.assertRaises(PavoError) as error:
+                self.peer([("info", frame)], statement_cache=enabled)
+            self.assertEqual(error.exception.stage, "transport")
+
+    def test_cache_counters_are_bounded_and_independent_of_returned_frames(self):
+        first = ("info", dict(DONE, statementCache=self.empty))
+        stats = dict(self.empty, entries=1, bytes=63, misses=1)
+        warm = ("info", dict(DONE, statementCache=stats))
+        for edits in [dict(entries=3, misses=3), dict(bytes=129), dict(bytes=0), dict(hits=True),
+                      dict(misses=2**53), dict(skipped=1), dict(evictions=-1), dict(maxBytes=129),
+                      dict(entries=0, bytes=0, misses=0)]:
+            last = ("info", dict(DONE, statementCache=dict(stats, **edits)))
+            script = [first, ("query", BATCH), ("next", DONE), warm, warm, last]
+            with self.subTest(edits=edits), self.peer(script, statement_cache=True) as db:
+                db.query("q")
+                db.info()["statementCache"]["misses"] += 1
+                self.assertEqual(db.info()["statementCache"], stats)
+                with self.assertRaises(PavoError) as error:
+                    db.info()
+                self.assertEqual(error.exception.stage, "transport")
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    db.info()
+
+
 class DiskWriteErrors(DiskPeer):
     def test_unknown_or_legacy_storage_error_closes_cleanly(self):
         for reply in (dict(STORAGE, commitUnknown=True), STORAGE):
@@ -406,6 +444,7 @@ class DiskWriteErrors(DiskPeer):
                       {"raw": '{"type":"error","code":"storage","message":"failed",'
                               r'"commitUnknown":true,"commit\u0055nknown":false}'},
                       dict(STORAGE, changed=0, commitUnknown=False),
+                      dict(DONE, changed=0, encodedBytes=0, statementCache=StatementCache.empty),
                       dict(DONE, revision=1, changed=1, encodedBytes=32, code="storage"),
                       {"type": "done", "revision": 1},
                       {"type": "done", "revision": 1, "changed": True, "encodedBytes": 32},

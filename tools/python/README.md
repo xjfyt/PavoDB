@@ -2,7 +2,7 @@
 
 > **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[磁盘分页与提交故障用例](test_disk_session.py)和[超时测试](test_watchdog.py)
 > **维护提示** — 修改进程协议、事务、错误或过程参数时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、启动与接入
 
@@ -87,6 +87,8 @@ with DiskSession("graph.pavo", cli="target/release/pavo") as db:
 
 `DiskSession.set` 失败时检查 `PavoError.commit_unknown`。为真表示写入可能已落盘，客户端已关闭会话。请重开文件，按主键核对整批实际值，再决定是否重试。提交阶段出错、提交后刷新快照失败、超时或应答丢失都按此处理。旧版 [CLI](../../docs/11-hosts/03-disk-session.md) 的 `set` 存储错误缺少 `commitUnknown` 时也按结果不明处理。明确标记为 `false` 的提交前存储错误及参数或权限拒绝允许继续使用会话。
 
+对重复读取，可用 `statement_cache=True` 启用[按需语句缓存](../../docs/11-hosts/03-disk-session.md)，默认关闭。CLI 在本次会话内按完整语句文本复用语法树。文本和字面量可能保留到淘汰或关闭，请将敏感值放入参数。每次按实际参数与快照重新绑定，查询、计划和执行统计共用缓存，结果仍逐次生成。开启后，`db.info()["statementCache"]` 提供条目数、计费字节、两项上限及累计命中、未命中、淘汰、跳过次数。响应缺少必要统计、容量越界或计数回退时报告 `transport` 并关闭会话。
+
 ### 1、在同一次读取中收集统计
 
 使用配套的 [CLI](../../docs/11-hosts/03-disk-session.md)。`profile_open=True` 在 `info()` 中保留首次完整审计的 `openAudit`。`profile()` 只执行一次，返回 `ProfiledResult`，除列和行外还带快照修订和执行统计。默认只计数。`timing=True` 增加首行、末行、总耗时及消费耗时，单位为纳秒。消费时间包含在总耗时内。空集的首末行时间为 `None`。
@@ -94,9 +96,12 @@ with DiskSession("graph.pavo", cli="target/release/pavo") as db:
 ```python
 from pavodb import DiskSession
 
-with DiskSession("graph.pavo", cli="target/release/pavo", profile_open=True) as db:
+with DiskSession("graph.pavo", cli="target/release/pavo", profile_open=True, statement_cache=True) as db:
     print(db.info()["openAudit"])
-    result = db.profile("MATCH (v:V {id:$id}) RETURN v.id", {"id": 1}, timing=True)
+    point = "MATCH (v:V {id:$id}) RETURN v.id"
+    db.query(point, {"id": 2})
+    result = db.profile(point, {"id": 1}, timing=True)
+    print(db.info()["statementCache"]["hits"])
     print(result.revision, result.rows, result.profile["operators"])
     with db.pages("MATCH (v:V) RETURN v.id", page_size=1, on_profile=print) as pages:
         for i, page in enumerate(pages):
@@ -108,7 +113,7 @@ with DiskSession("graph.pavo", cli="target/release/pavo", profile_open=True) as 
 
 ### 2、跨客户端对照与快照
 
-[客户端对照](check_disk_clients.py)使用合成目录和 Node 24，逐项核对查询、计划、参数、分页、第二页取消、执行统计、写后读与错误恢复。另取两份副本，分别在 Python 和 TypeScript 中让真实命令行先处理双行写请求，再向客户端解码器交付空帧。一次请求的第二个键不存在，另一次两行均可更新。两端都须将状态记作未知并停用原连接，重开分别读到全部旧值与全部新值。写进程在尚未读取回执时被中断的结果另见[恢复演练](../../docs/05-maintenance/02-recovery.md)。
+[客户端对照](check_disk_clients.py)使用合成目录和 Node 24，逐项核对查询、计划、参数、分页、第二页取消、执行统计、语法树复用、写后读与错误恢复。另取两份副本，分别在 Python 和 TypeScript 中让真实命令行先处理双行写请求，再向客户端解码器交付空帧。一次请求的第二个键不存在，另一次两行均可更新。两端都须将状态记作未知并停用原连接，重开分别读到全部旧值与全部新值。写进程在尚未读取回执时被中断的结果另见[恢复演练](../../docs/05-maintenance/02-recovery.md)。
 
 下列[查看器](inspect_disk.py)把查询文本、结果和可折叠执行计划保存在本地 HTML，默认截取前 100 行。文件包含真实数据，保留在可信目录中。Windows 给程序名加 `.exe`。
 

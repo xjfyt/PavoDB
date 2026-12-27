@@ -7,6 +7,8 @@ export interface DiskOptions {
   path: string;
   write?: boolean;
   profileOpen?: boolean;
+  /** Retain bounded, unbound syntax including query literals in this child. */
+  statementCache?: boolean;
   maxGraphBytes?: number;
   timeoutMs?: number;
 }
@@ -34,6 +36,10 @@ export type DiskProfile = {
   timing: null | { firstRowNs: Count | null; lastRowNs: Count | null; consumerNs: Count; elapsedNs: Count };
 };
 export type ProfiledResult = Result & { revision: number; profile: DiskProfile };
+export type StatementCacheStats = {
+  entries: number; bytes: number; maxEntries: number; maxBytes: number;
+  hits: number; misses: number; evictions: number; skipped: number;
+};
 export type OpenAudit = {
   nodes: Count; edges: Count; primaryKeys: Count; propertyKeys: Count; outgoingKeys: Count; incomingKeys: Count;
   endpointChecks: Count; endpointHits: Count;
@@ -88,6 +94,27 @@ function checkAudit(info: Params, opening: Partial<OpenAudit>) {
   }
 }
 
+function checkStatementCache(info: Params, previous: Partial<StatementCacheStats>) {
+  const stats = info.statementCache as StatementCacheStats;
+  const limits = ["maxEntries", "maxBytes"] as const;
+  const totals = ["hits", "misses", "evictions", "skipped"] as const;
+  const fields = ["entries", "bytes", ...limits, ...totals] as const;
+  if (!stats || !fields.every(k => Number.isSafeInteger(stats[k]) && stats[k] >= 0) ||
+      !stats.maxEntries || !stats.maxBytes ||
+      stats.entries > stats.maxEntries || stats.bytes > stats.maxBytes ||
+      Boolean(stats.entries) !== Boolean(stats.bytes) ||
+      stats.entries + stats.evictions + stats.skipped > stats.misses) {
+    throw new Error("inconsistent statement cache");
+  }
+  // A fresh child receives info before its first read. Keep our own copy.
+  if (previous.maxEntries === undefined) {
+    if (totals.some(k => stats[k])) throw new Error("statement cache was not empty at open");
+  } else if (limits.some(k => stats[k] !== previous[k]) || totals.some(k => stats[k] < previous[k]!)) {
+    throw new Error("statement cache limits changed or counters decreased");
+  }
+  for (const key of [...limits, ...totals]) previous[key] = stats[key];
+}
+
 const access = new Set(["Empty", "NodeScan", "PrimaryKeySeek", "PrimaryKeyScan", "PropertySeek",
   "AdjacencySeek", "EdgeScan"]);
 function validOperator(step: Operator, index: number) {
@@ -130,7 +157,7 @@ function finish(frame: Params, trace: Trace) {
 }
 
 function decode(bytes: Buffer, op: string, revision: number | null, updates: number,
-                trace?: Trace, opening?: Partial<OpenAudit>): Done | Batch {
+                trace?: Trace, opening?: Partial<OpenAudit>, cache?: Partial<StatementCacheStats>): Done | Batch {
   if (bytes.length > responseLine) throw new Error("disk response exceeds 16 MiB");
   const data = parseFrame(bytes);
   // A mixed response cannot confirm a write or deliver a profile callback.
@@ -144,6 +171,9 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
   }
   if (data?.profile !== undefined && (!trace || data.type === "batch")) throw new Error("unexpected profile");
   if (data?.openAudit !== undefined && (!opening || data.type !== "done")) throw new Error("unexpected audit");
+  if (data?.statementCache !== undefined && (!cache || data.type !== "done")) {
+    throw new Error("unexpected statement cache");
+  }
   if (op === "cancel" && (data?.type !== "error" || data.code !== "cancelled")) {
     throw new Error("invalid cancellation reply");
   }
@@ -175,6 +205,7 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
     }
     if (trace) finish(data, trace);
     if (opening) checkAudit(data, opening);
+    if (cache) checkStatementCache(data, cache);
     return data;
   }
   if (!["query", "explain", "profile", "next"].includes(op) || data?.type !== "batch" ||
@@ -195,6 +226,7 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
 export class DiskSession {
   #wire: Wire;
   #opening?: Partial<OpenAudit>;
+  #cache?: Partial<StatementCacheStats>;
   #busy = false;
   #closing = false;
   #revision = 0;
@@ -212,6 +244,9 @@ export class DiskSession {
     const profileOpen = options.profileOpen;
     if (profileOpen !== undefined && typeof profileOpen !== "boolean") throw new TypeError("invalid profileOpen");
     if (profileOpen) args.push("--profile-open");
+    const cache = options.statementCache;
+    if (cache !== undefined && typeof cache !== "boolean") throw new TypeError("invalid statementCache");
+    if (cache) args.push("--statement-cache");
     if (options.maxGraphBytes !== undefined) {
       const limit = options.maxGraphBytes;
       if (!Number.isInteger(limit) || limit < 1 || limit > 2 ** 32) throw new RangeError("invalid capacity");
@@ -219,6 +254,7 @@ export class DiskSession {
     }
     const session = new DiskSession(new Wire(resolve(options.cli), timeout, args));
     if (profileOpen) session.#opening = {};
+    if (cache) session.#cache = {};
     try {
       await session.info();
       return session;
@@ -240,7 +276,8 @@ export class DiskSession {
     const revision = snapshot ? this.#pinnedRevision : this.#revision;
     const count = Array.isArray(fields.updates) ? fields.updates.length : 0;
     const opening = op === "info" ? this.#opening : undefined;
-    return this.#wire.exchange(op, line, bytes => decode(bytes, op, revision, count, trace, opening));
+    const cache = op === "info" ? this.#cache : undefined;
+    return this.#wire.exchange(op, line, bytes => decode(bytes, op, revision, count, trace, opening, cache));
   }
 
   async #done(op: string, fields: Params = {}): Promise<Done> {
@@ -262,7 +299,9 @@ export class DiskSession {
     } finally { this.#busy = false; }
   }
 
-  info(): Promise<Done & { openAudit?: OpenAudit }> { return this.#done("info"); }
+  info(): Promise<Done & { openAudit?: OpenAudit; statementCache?: StatementCacheStats }> {
+    return this.#done("info");
+  }
   pin() { return this.#done("pin"); }
   unpin() { return this.#done("unpin"); }
   set(label: string, field: string, updates: { key: number | bigint | string; value: number | bigint }[]) {

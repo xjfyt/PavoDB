@@ -2,7 +2,7 @@
 
 > **对应代码** — [会话与事务](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts) · [磁盘会话](disk.ts) · [分页与提交故障测试](disk.test.ts)
 > **维护提示** — 变更运行器版本、文件打开、整数、事务、分页或子进程语义时同步更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、运行示例
 
@@ -90,7 +90,9 @@ try {
 } finally { await db.close(); }
 ```
 
-默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、第二页取消后再查、预算耗尽、执行计划、读键计数、快照和持久化重开。对照脚本另提供一份可丢弃的文件，由独立 Node 测试进程在解码前丢弃实际写回复。两行写入分别覆盖末键无效与整批提交，两种情况均须报告 `commitUnknown`，停用旧会话，再从重开结果判断实际状态。只在该进程串行测试期间临时替换一次回复处理，客户端库本身没有故障开关。
+默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、第二页取消后再查、预算耗尽、执行计划、读键计数、语法树复用、快照和持久化重开。对照脚本另提供一份可丢弃的文件，由独立 Node 测试进程在解码前丢弃实际写回复。两行写入分别覆盖末键无效与整批提交，两种情况均须报告 `commitUnknown`，停用旧会话，再从重开结果判断实际状态。只在该进程串行测试期间临时替换一次回复处理，客户端库本身没有故障开关。
+
+对重复读取，可用 `statementCache: true` 启用[按需语句缓存](../../docs/11-hosts/03-disk-session.md)，默认关闭。CLI 在本次会话内按完整语句文本复用语法树。文本和字面量可能保留到淘汰或关闭，请将敏感值放入参数。每次按实际参数与快照重新绑定，查询、计划和执行统计共用缓存，结果仍逐次生成。开启后，`(await db.info()).statementCache` 提供条目数、计费字节、两项上限及累计命中、未命中、淘汰、跳过次数。字段类型见 [StatementCacheStats](disk.ts)。响应缺少必要统计、容量越界或计数回退时报告 `transport` 并关闭会话。
 
 ### 1、在同一次读取中收集统计
 
@@ -100,10 +102,15 @@ try {
 import { DiskSession } from "./pavodb.ts";
 import { ProfileError } from "./disk.ts";
 
-const db = await DiskSession.open({cli: "target/release/pavo", path: "graph.pavo", profileOpen: true});
+const db = await DiskSession.open({
+  cli: "target/release/pavo", path: "graph.pavo", profileOpen: true, statementCache: true,
+});
 try {
   console.log((await db.info()).openAudit);
-  const result = await db.profile("MATCH (v:V {id:$id}) RETURN v.id", {id: 1}, {timing: true});
+  const point = "MATCH (v:V {id:$id}) RETURN v.id";
+  await db.query(point, {id: 2});
+  const result = await db.profile(point, {id: 1}, {timing: true});
+  console.log((await db.info()).statementCache?.hits);
   console.log(result.revision, result.rows, result.profile.operators);
   let count = 0;
   for await (const page of db.pages("MATCH (v:V) RETURN v.id", {}, {pageSize: 1, onProfile: console.log})) {

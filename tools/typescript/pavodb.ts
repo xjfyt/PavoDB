@@ -201,4 +201,4 @@ export class Session implements Transaction {
   [Symbol.asyncDispose](): Promise<void> { return this.close(); }
 }
 
-export { DiskSession, type DiskOptions, type ReadOptions } from "./disk.ts";
+export { DiskSession, type DiskOptions, type ReadOptions, type StatementCacheStats } from "./disk.ts";

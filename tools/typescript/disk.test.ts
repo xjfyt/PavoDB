@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DiskSession, Session } from "./pavodb.ts";
+import { DiskSession, Session, type DiskOptions } from "./pavodb.ts";
 
 // Use real pipes and a scripted peer, without a test mode in the CLI or SDK.
 const peerSource = `
@@ -73,10 +73,11 @@ async function openPeer<T extends Session | DiskSession>(
   }
 }
 
-function peer(t: TestContext, reply: object | null, profileOpen = false) {
+function peer(t: TestContext, reply: object | null,
+              options: Pick<DiskOptions, "profileOpen" | "statementCache"> = {}) {
   // The path is used only for the SDK's ordinary file preflight.
   return openPeer(t, peerSource, reply, () => DiskSession.open({
-    cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000, profileOpen,
+    cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000, ...options,
   }));
 }
 
@@ -339,15 +340,45 @@ test("opening audit counts and durations must agree", async t => {
   const info = { ...done, nodes: 1, edges: 1, audits: 1, propertyIndexes: [], openAudit: audit };
   for (const edits of [{ incomingKeys: 0 }, { wideEdges: 1 }, { endpointHits: 2 },
     { finishNs: 4 }, { openNs: 5 }, { propertyKeys: true }]) {
-    await assert.rejects(peer(t, [["info", { ...info, openAudit: { ...audit, ...edits } }]], true),
+    await assert.rejects(peer(t, [["info", { ...info, openAudit: { ...audit, ...edits } }]], { profileOpen: true }),
       { stage: "transport" });
   }
   const changed = { ...info, openAudit: { ...audit, openNs: 9 } };
-  const { db } = await peer(t, [["info", info], ["info", info], ["info", info], ["info", changed]], true);
+  const { db } = await peer(t, [["info", info], ["info", info], ["info", info], ["info", changed]], { profileOpen: true });
   (await db.info()).openAudit!.openNs = 9;
   assert.deepEqual((await db.info()).openAudit, audit);
   await assert.rejects(db.info(), { stage: "transport" });
   await assert.rejects(db.info(), /closed/);
+});
+
+const emptyCache = { entries: 0, bytes: 0, maxEntries: 2, maxBytes: 128,
+  hits: 0, misses: 0, evictions: 0, skipped: 0 };
+const cached = { statementCache: true };
+
+test("statement caching requires opt-in and a fresh cache", async t => {
+  await assert.rejects(peer(t, [], { statementCache: 1 as unknown as boolean }), /invalid statementCache/);
+  const info = { ...done, statementCache: emptyCache };
+  await assert.rejects(peer(t, [["info", info]]), { stage: "transport" });
+  for (const frame of [done, { ...done, statementCache: { ...emptyCache, misses: 1 } }]) {
+    await assert.rejects(peer(t, [["info", frame]], cached), { stage: "transport" });
+  }
+});
+
+test("statement cache counters are bounded and independent of returned frames", async t => {
+  const first = ["info", { ...done, statementCache: emptyCache }];
+  const stats = { ...emptyCache, entries: 1, bytes: 63, misses: 1 };
+  const warm = ["info", { ...done, statementCache: stats }];
+  for (const edits of [{ entries: 3, misses: 3 }, { bytes: 129 }, { bytes: 0 }, { hits: true },
+    { misses: 2 ** 53 }, { skipped: 1 }, { evictions: -1 }, { maxBytes: 129 },
+    { entries: 0, bytes: 0, misses: 0 }]) {
+    const last = ["info", { ...done, statementCache: { ...stats, ...edits } }];
+    const { db } = await peer(t, [first, ["query", batch], ["next", done], warm, warm, last], cached);
+    await db.query("q");
+    (await db.info()).statementCache!.misses++;
+    assert.deepEqual((await db.info()).statementCache, stats);
+    await assert.rejects(db.info(), { stage: "transport" });
+    await assert.rejects(db.info(), /closed/);
+  }
 });
 
 test("lost or malformed write replies leave the commit uncertain", async t => {
@@ -356,6 +387,7 @@ test("lost or malformed write replies leave the commit uncertain", async t => {
     { raw: '{"type":"error","code":"storage","message":"failed",' +
       String.raw`"commitUnknown":true,"commit\u0055nknown":false}` },
     { ...storage, changed: 0, commitUnknown: false },
+    { ...done, changed: 0, encodedBytes: 0, statementCache: emptyCache },
     { ...done, revision: 1, changed: 1, encodedBytes: 32, code: "storage" },
     { type: "done", revision: 1 },
     { type: "done", revision: 1, changed: true, encodedBytes: 32 },

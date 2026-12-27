@@ -102,8 +102,10 @@ try {
   const plan = await read.query(point, {id: 1}, {explain: true});
   const measured = await profilesFor(read);
   await read.close();
-  const writer = await DiskSession.open({ cli, path, write: true });
+  const writer = await DiskSession.open({ cli, path, write: true, profileOpen: true, statementCache: true });
   try {
+    const warm = await writer.query(point, {id: 2});
+    const cachedPlan = await writer.query(point, {id: 1}, {explain: true});
     await writer.pin();
     const {revision, changed} = await writer.set("V", "score", updates);
     const before = await writer.query(point, {id: 1}, {pinned: true});
@@ -111,9 +113,9 @@ try {
     const profiles = {...measured, before: await writer.profile(point, {id: 1}, {pinned: true}),
       now: await writer.profile(point, {id: 1})};
     await writer.unpin();
-    const {audits} = await writer.info();
+    const {audits, statementCache: cache} = await writer.info();
     console.log(JSON.stringify({scan, denied, missing, pages, first, after, budget,
-      recovered, plan, revision, changed, before, now, audits, profiles, lost},
+      recovered, plan, revision, changed, before, now, audits, profiles, warm, cachedPlan, cache, lost},
       (_, v) => typeof v === "bigint" ? {i64: String(v)} : v));
   } finally { await writer.close(); }
 } finally { await read.close(); }

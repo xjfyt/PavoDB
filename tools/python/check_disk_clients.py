@@ -69,15 +69,20 @@ def catalog(cli, path):
                       budget=rejected(read.query, ALL, steps=1),
                       recovered=vars(read.query(POINT, {"id": 2})),
                       plan=vars(read.query(POINT, {"id": 1}, explain=True)), profiles=profiles(read))
-    with DiskSession(path, cli=cli, write=True) as writer:
+    with DiskSession(path, cli=cli, write=True, profile_open=True, statement_cache=True) as writer:
+        # One syntax tree reused across operations, parameter values and revisions.
+        result["warm"] = vars(writer.query(POINT, {"id": 2}))
+        result["cachedPlan"] = vars(writer.query(POINT, {"id": 1}, explain=True))
         writer.pin()
         receipt = writer.set("V", "score", updates)
         result.update(revision=receipt["revision"], changed=receipt["changed"],
                       before=vars(writer.query(POINT, {"id": 1}, pinned=True)),
-                      now=vars(writer.query(POINT, {"id": 1})), audits=writer.info()["audits"])
+                      now=vars(writer.query(POINT, {"id": 1})))
         result["profiles"].update(before=vars(writer.profile(POINT, {"id": 1}, pinned=True)),
                                   now=vars(writer.profile(POINT, {"id": 1})))
         writer.unpin()
+        info = writer.info()
+        result.update(audits=info["audits"], cache=info["statementCache"])
     return result
 
 
@@ -137,6 +142,10 @@ def check(cli):
                 and py["revision"] == py["changed"] == py["audits"] == 1
                 and (py["denied"], py["missing"], py["budget"]) == ("transaction", "bind", "budget")):
             raise RuntimeError(py)
+        cache = py["cache"]
+        if (py["warm"] != py["recovered"] or py["cachedPlan"] != py["plan"]
+                or [cache[k] for k in ("entries", "misses", "hits", "evictions", "skipped")] != [1, 1, 5, 0, 0]):
+            raise RuntimeError("statement cache did not preserve the per-request bindings")
         changed = [rows[0], [2, "B", 41, False], [3, "C", 31, None]]
         expected = [
             dict(stage="transport", unknown=True, actual="error", code="bind", changed=None, rows=rows),
