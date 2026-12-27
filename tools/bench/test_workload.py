@@ -1,5 +1,7 @@
 """Guard workload parameters, timing recomputation and process failure accounting."""
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import io
 import json
 from pathlib import Path
 import sys
@@ -85,6 +87,43 @@ class Reports(unittest.TestCase):
                 report = workload.exercise(args, root, lambda _: None)
                 self.assertIn("digest", report["stages"]["read"]["error"])
                 self.assertEqual(execute.call_count, 1)
+
+    def test_invalid_seed_output_cannot_publish_a_fixture(self):
+        seed = dict(stage="legacy-seed", input=signature("small", "uniform"),
+                    hasIndexes=False, logicalBytes=1)
+        payload = json.dumps(seed).encode()
+        for field in (rb'"s\u0074age":"other"', rb'"bad":"\ud800"', b'"bad":NaN'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "db"
+                report = Path(tmp) / "result.json"
+                args = ["--stage", "seed", "--workspace", str(root), "--seed-worker", __file__,
+                        "--report", str(report), "--revision", "fixture"]
+
+                def worker(command, cwd, *, timeout):
+                    (cwd / "graph.pavo").write_bytes(b"fixture")
+                    return {"exit": 0}, b"{" + field + b"," + payload[1:], ""
+
+                with patch.object(workload, "execute", worker), redirect_stdout(io.StringIO()), \
+                        redirect_stderr(io.StringIO()):
+                    self.assertEqual(workload.main(args), 1)
+                data = json.loads(report.read_bytes())
+                item = data["stages"]["seed"]
+                self.assertEqual((data["status"], item["status"]), ("failed", "failed"))
+                self.assertEqual(item["process"]["exit"], 0)
+                self.assertNotIn("worker", item)
+                self.assertFalse((root / "workload-input.json").exists())
+
+    def test_duplicate_marker_stops_replay_before_execution(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(workload, "execute") as execute:
+            root = Path(tmp)
+            db = root / "graph.pavo"
+            db.write_bytes(b"fixture")
+            spec = signature("small", "uniform")
+            valid = json.dumps(workload.state(db, spec)).encode()
+            (root / "workload-input.json").write_bytes(b'{"sha256":"other",' + valid[1:])
+            with self.assertRaises(ValueError):
+                workload.run_stage(None, "read", {}, root, spec)
+            execute.assert_not_called()
 
     def test_existing_workspace_is_not_replaced(self):
         with tempfile.TemporaryDirectory() as root:

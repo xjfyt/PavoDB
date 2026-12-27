@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 
+from result_json import read_object
 from workload_process import execute
 
 SIZES = (128, 1280)
@@ -211,7 +212,7 @@ def summarize(m, suppliers=None, profile=None):
     version = m.get("version")
     if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("unknown report version")
-    if profile is not None and profile != (version == 3):
+    if profile is not None and (type(profile) is not bool or profile != (version == 3)):
         raise ValueError("measurement mode does not match request")
     if version < 3 and any(k in m for k in ("querySeed", "querySha256", "widths")):
         raise ValueError("unexpected profile fields")
@@ -307,7 +308,7 @@ def main():
                 raise ValueError("invalid profile process timing or memory counters")
             if hashlib.sha256(binary.read_bytes()).hexdigest() != report["sha256"]:
                 raise ValueError("worker changed during measurement")
-            report["measurement"] = json.loads(data)
+            report["measurement"] = read_object(data)
             report["summary"] = summarize(report["measurement"], size, args.profile)
             report["status"] = "pass"
             print(report["summary"], "writeBytes", stats["writeBytes"])

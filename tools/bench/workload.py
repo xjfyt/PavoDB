@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from bench import Failure, fingerprint, require
+from result_json import read_object
 from workload_process import execute
 from workload_report import SIZES, empty_counts, exact, signature, validate
 
@@ -58,7 +59,7 @@ def run_stage(args, name, item, root, expected):
         existing = rebuilt if rebuilt.exists() else marker
         require(existing.is_file() and not existing.is_symlink(), "missing workload marker")
         before = state(path, expected)
-        exact(json.loads(existing.read_bytes()), before, "workspace input or digest")
+        exact(read_object(existing.read_bytes()), before, "workspace input or digest")
         item["fileBefore"] = before
         if name == "rebuild":
             require(not rebuilt.exists(), "this fixture was already rebuilt")
@@ -74,7 +75,7 @@ def run_stage(args, name, item, root, expected):
         item["diagnostic"] = error
     if not output:
         raise Failure("fail", f"{name} produced no report, exit {metrics['exit']}")
-    payload = json.loads(output)
+    payload = read_object(output)
     item["worker"] = payload
     after = state(path, expected)
     item["fileAfter"] = after

@@ -10,6 +10,7 @@ import tempfile
 from bench import Failure, fingerprint, require
 from disk_session import paths
 from limit_worker import install
+from result_json import read_object
 from workload import TARGET, SUFFIX, revision, state
 from workload_process import execute
 from workload_report import SIZES, check_counts, exact, signature
@@ -28,7 +29,7 @@ def fixture(args, report, mib):
     before = state(source, spec)
     marker = root / ("workload-rebuilt.json" if args.scale == "large" else "workload-input.json")
     require(not marker.is_symlink(), "linked workload marker")
-    exact(json.loads(marker.read_bytes()), before, "fixture marker")
+    exact(read_object(marker.read_bytes()), before, "fixture marker")
     worker = args.worker.resolve(strict=True)
     report.update(fixture=before, workerSha256=fingerprint(worker), limitBytes=mib * 2**20)
     report["limitContext"] = install(report["limitBytes"])
@@ -38,7 +39,7 @@ def fixture(args, report, mib):
     finally:
         report["after"] = state(source, spec)
         exact(report["after"], before, "immutable fixture after run")
-        exact(json.loads(marker.read_bytes()), before, "fixture marker after run")
+        exact(read_object(marker.read_bytes()), before, "fixture marker after run")
         exact(fingerprint(worker), report["workerSha256"], "worker after run")
 
 
@@ -50,7 +51,7 @@ def measured(item, command, tmp):
     require(natural(metrics["peakRssBytes"], "peak RSS") > 0, "missing peak RSS")
     for key in ("readBytes", "writeBytes"):
         natural(metrics[key], key)
-    item["payload"] = json.loads(raw)
+    item["payload"] = read_object(raw)
     return item["payload"]
 
 

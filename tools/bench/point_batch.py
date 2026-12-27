@@ -2,13 +2,14 @@
 import argparse
 from datetime import datetime, timezone
 import json
-import math
 from pathlib import Path
 import platform
+import sys
 import tempfile
 
 from bench import Failure, fingerprint, require
 from limit_worker import install
+from result_json import read_object
 from workload import TARGET, SUFFIX, revision, state
 from workload_process import execute
 from workload_report import exact, signature
@@ -20,8 +21,8 @@ def validate(result, fixture):
     for key in ("rejectedTailAt", "reopenedRows"):
         exact(result[key], 4096, key)
     for key in ("openAndAuditMs", "reopenAndAuditMs"):
-        require(type(result[key]) in (float, int) and math.isfinite(result[key])
-                and result[key] > 0, key)
+        elapsed = result[key]
+        require(type(elapsed) in (float, int) and 0 < elapsed <= sys.float_info.max, key)
     require(isinstance(result["rounds"], list) and len(result["rounds"]) == 4, "expected ABBA")
     for r, width in zip(result["rounds"], (1, 64, 64, 1)):
         exact(r["rows"], 1024, "rows")
@@ -39,7 +40,7 @@ def run(args, report):
     marker = folder / ("workload-rebuilt.json" if args.scale == "large" else "workload-input.json")
     spec = signature(args.scale, args.distribution)
     before = state(source, spec)
-    exact(json.loads(marker.read_bytes()), before, "fixture")
+    exact(read_object(marker.read_bytes()), before, "fixture")
     report.update(input=before, workerSha256=fingerprint(worker), limitBytes=128 * 2**20)
     report["limitContext"] = install(report["limitBytes"])
     with tempfile.TemporaryDirectory(dir=folder, prefix="batch-") as tmp:
@@ -48,7 +49,7 @@ def run(args, report):
         exact(state(source, spec), before, "source changed")
         exact(fingerprint(worker), report["workerSha256"], "worker changed")
         exact(metrics["exit"], 0, "worker exit")
-        report["result"] = json.loads(raw)
+        report["result"] = read_object(raw)
         validate(report["result"], spec)
 
 

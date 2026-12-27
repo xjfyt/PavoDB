@@ -142,6 +142,30 @@ class SupplierReport(unittest.TestCase):
                 self.assertEqual(report["status"], status)
                 self.assertEqual("summary" in report, status == "pass")
 
+    def test_invalid_worker_json_keeps_only_process_evidence(self):
+        raw = json.dumps(self.report, separators=(",", ":")).encode()
+        duplicate = raw.replace(b'"seq":2,', rb'"seq":999,"\u0073eq":2,', 1)
+        self.assertEqual(json.loads(duplicate), self.report)
+        stats = dict(exit=0, writeBytes=123, ioSource="test")
+        for invalid in (duplicate, b'{"extra":1e999,' + raw[1:], b'{"extra":NaN,' + raw[1:],
+                        rb'{"extra":"\ud800",' + raw[1:]):
+            with self.subTest(data=invalid[:100]), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.json"
+                argv = ["refresh_index", "--worker", __file__, "--report", str(path),
+                        "--revision", "a" * 40]
+                with patch("sys.argv", argv), patch("sys.stdout", StringIO()), \
+                        patch("refresh_index.subprocess.check_output", return_value="a" * 40), \
+                        patch("refresh_index.platform.platform", return_value="test"), \
+                        patch("refresh_index.execute", return_value=(stats, invalid, "")):
+                    self.assertEqual(main(), 1)
+                report = json.loads(path.read_bytes())
+                json.dumps(report, allow_nan=False)
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["process"], stats)
+                self.assertTrue(report["error"])
+                self.assertNotIn("measurement", report)
+                self.assertNotIn("summary", report)
+
     def test_driver_rejects_other_sizes_before_running(self):
         argv = ["refresh_index", "--worker", __file__, "--report", "unused", "--suppliers", "256"]
         with patch("sys.argv", argv), patch("sys.stderr", StringIO()), patch("refresh_index.execute") as run:
@@ -200,6 +224,10 @@ class SupplierReport(unittest.TestCase):
                 summarize(m, size, False)
             with self.assertRaises(ValueError):
                 summarize(self.profile(size), size, True)
+            with self.assertRaises(ValueError):
+                summarize(m, size, 1)
+            with self.assertRaises(ValueError):
+                summarize(self.profile(size), size, 0)
 
     def test_v3_keeps_zero_ticks_but_requires_timed_refresh_windows(self):
         m = self.shared_queries(128)

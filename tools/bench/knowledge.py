@@ -9,41 +9,56 @@ import shutil
 import subprocess
 import tempfile
 
+from result_json import read_object
 from workload_process import execute
+
+
+def _counts(record, **expected):
+    # Python compares booleans and integral floats equal to integer counters.
+    return isinstance(record, dict) and all(
+        type(record.get(k)) is int and record[k] == v for k, v in expected.items())
 
 
 def validate(measurement, size, count):
     m = measurement
-    if count < 1 or m["seed"] != 42 or m["warmup"] != 5:
+    if count < 1 or not _counts(m, seed=42, warmup=5):
         raise ValueError("invalid sample plan")
-    if (m["version"], m["sourceDocuments"], m["queries"], m["dimension"], m["distance"],
-            m["ef"], m["k"], m["failures"]) != (1, size, count, 16, "cosine", 64, 10, 0):
+    if (not _counts(m, version=1, sourceDocuments=size, queries=count, dimension=16,
+                    ef=64, k=10, failures=0) or m["distance"] != "cosine"):
         raise ValueError("unexpected measurement shape")
-    if m["denominator"] != count * 10 or m["scoreMismatches"]:
+    if not _counts(m, denominator=count * 10, scoreMismatches=0):
         raise ValueError("incomplete sample or score disagreement")
-    if (len(m["perQueryOverlap"]) != count or sum(m["perQueryOverlap"]) != m["matches"]
-            or any(type(x) is not int or x < 0 or x > 10 for x in m["perQueryOverlap"])
+    overlaps = m["perQueryOverlap"]
+    if (not isinstance(overlaps, list) or len(overlaps) != count
+            or any(type(x) is not int or x < 0 or x > 10 for x in overlaps)
+            or not _counts(m, matches=sum(overlaps)) or type(m["recall"]) not in (float, int)
             or m["recall"] != m["matches"] / m["denominator"]):
         raise ValueError("invalid recall denominator")
     for op in ("exactNs", "indexedNs"):
-        values = sorted(m[op]["raw"])
-        if len(values) != count or any(type(x) is not int or x < 0 for x in values) or m[op]["max"] != values[-1]:
+        raw = m[op]["raw"]
+        if (not isinstance(raw, list) or len(raw) != count
+                or any(type(x) is not int or x < 0 for x in raw)):
+            raise ValueError("incomplete samples")
+        values = sorted(raw)
+        if not _counts(m[op], max=values[-1]):
             raise ValueError("incomplete samples")
         for p in (50, 95, 99):
-            if m[op][f"p{p}"] != values[(count * p + 99) // 100 - 1]:
+            if not _counts(m[op], **{f"p{p}": values[(count * p + 99) // 100 - 1]}):
                 raise ValueError("percentile mismatch")
     for label, seq in (("initial", 1), ("final", 2)):
         info = m[label]
-        if (info["checkpoint"]["seq"] != seq or info["dimension"] != 16
-                or info["documents"] != size - (size + 7) // 8 - 2 * (seq - 1)
-                or any(info[k] != seq for k in ("lexical", "vector", "reasoning", "communities"))):
+        documents = size - (size + 7) // 8 - 2 * (seq - 1)
+        if (not _counts(info, dimension=16, documents=documents, lexical=seq,
+                        vector=seq, reasoning=seq, communities=seq)
+                or not _counts(info["checkpoint"], seq=seq)):
             raise ValueError("coverage does not match committed change")
-    if not m["cacheBytes"] or not m["observedStaleWindowNs"] >= m["refreshNs"]:
+    if (any(type(m[k]) is not int for k in ("cacheBytes", "observedStaleWindowNs", "refreshNs"))
+            or m["cacheBytes"] <= 0 or not 0 <= m["refreshNs"] <= m["observedStaleWindowNs"]):
         raise ValueError("missing index or stale-window measurement")
 
 
 def measure_writes(binary, root, docs, payload, rows):
-    if not isinstance(payload, int) or payload < 1:
+    if type(payload) is not int or payload < 1:
         raise ValueError("missing encoded payload length")
     before = root / "before.pavo"
     digest = hashlib.sha256(before.read_bytes()).digest()
@@ -54,7 +69,7 @@ def measure_writes(binary, root, docs, payload, rows):
             raise ValueError("inconsistent starting snapshots")
         stats, output, diagnostic = execute([binary, path, docs, mode], root, timeout=300)
         rows.append(dict(stats, operation=mode, bytesAfter=path.stat().st_size))
-        if stats["exit"] != 0 or output:
+        if not _counts(stats, exit=0) or output:
             raise ValueError("update control failed: " + diagnostic[:160])
     sources = {r["ioSource"] for r in rows}
     if len(sources) != 1:
@@ -89,9 +104,9 @@ def main():
                                       temp, timeout=1800)
         report["process"] = metrics
         try:
-            if metrics["exit"] != 0:
+            if not _counts(metrics, exit=0):
                 raise ValueError("worker failed: " + diag[:240])
-            result = json.loads(data)
+            result = read_object(data)
             validate(result, args.documents, args.queries)
             report["measurement"] = result
             report["controls"] = []
