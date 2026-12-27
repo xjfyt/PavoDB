@@ -209,6 +209,14 @@ impl PointWriter {
         })
     }
 
+    /// Release the current snapshot and report any error closing the database.
+    /// Drop all borrowed snapshots first. A close error may require recovery
+    /// on the next writable open. It does not undo a confirmed update.
+    pub fn close(self) -> Result<()> {
+        drop(self.current);
+        self.db.close().map_err(storage)
+    }
+
     /// Pin the last published version. Reads never wait for a disk flush.
     pub fn snapshot(&self) -> Result<PointSnapshot<'_>> {
         let version = self

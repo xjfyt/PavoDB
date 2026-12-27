@@ -58,7 +58,8 @@ fn update(path: &Path) -> Result<()> {
     let current = writer.snapshot()?;
     assert_eq!(pinned.get_by_primary_key("V", &key, &Budget::default())?.unwrap()["score"], 1000007);
     assert_eq!(current.get_by_primary_key("V", &key, &Budget::default())?.unwrap()["score"], 1000008);
-    Ok(())
+    drop((pinned, current));
+    writer.close()
 }
 ```
 
@@ -86,4 +87,6 @@ let stats = writer.set_i64_batch("V", "score", &changes, &Budget::default())?;
 
 每次发布时重开当前版本的所有 redb 表，核对元数据、记录数、可选索引定义和统计，以及目录每个键对应的原始字节。只有已验证的不可变目录对象在快照间共享。持有旧快照仍会固定旧读事务。
 
-该路径不构造常驻实体图。仍需为打开时的全量审计、目录、16 MiB 页缓存、当前记录、快照和 redb 事务留出资源。累计计费预算、图逻辑字节和进程内存限额各自独立。可运行 `cargo test --locked -p pavodb-storage point_write` 复核预检拒写后的原件、锁和预算、正常提交、旧写者、损坏索引、提交前回滚、进程中断和丢确认恢复。
+最后一次操作成功后，先释放借用写者的快照和游标，再用 `PointWriter::close(self)` 关闭写者。它会释放内部的当前快照，等待 redb 完成关闭，并将关闭错误报告为 `storage`。直接丢弃写者也会尝试关闭，但无法报告关闭错误。关闭失败时，下次只读打开可能因需要恢复而被拒绝。已确认的写入仍须保留，切勿因关闭失败自动重放。如果写入本身报错，请保留原错误，重开核对整批值。
+
+该路径不构造常驻实体图。仍需为打开时的全量审计、目录、16 MiB 页缓存、当前记录、快照和 redb 事务留出资源。累计计费预算、图逻辑字节和进程内存限额各自独立。可运行 `cargo test --locked -p pavodb-storage point_write` 复核预检拒写后的原件、锁和预算、正常提交、显式关闭与关闭错误、旧写者、损坏索引、提交前回滚、进程中断和丢确认恢复。

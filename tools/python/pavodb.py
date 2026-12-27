@@ -687,18 +687,48 @@ class DiskSession(_Child):
         try:
             self.info()
         except BaseException:
-            self.close()
+            self._dispose()
             raise
 
     def __enter__(self) -> DiskSession:
         self._available()
         return self
 
-    def __exit__(self, *args) -> None:
-        self.close()
+    def __exit__(self, kind, value, trace) -> None:
+        if kind is None:
+            self.close()
+        else:
+            # A caller error does not undo acknowledged writes. Give the
+            # writer the same chance to finish without hiding that error.
+            with suppress(BaseException):
+                self.close()
 
     def close(self) -> None:
-        self._dispose()
+        """Finish an idle disk session by EOF, allowing one full request timeout."""
+        self._check_owner()
+        proc = self._proc
+        if proc is None:
+            return
+        if self._busy:
+            self._dispose()
+            return
+        # Refuse new requests and make close idempotent even during the wait.
+        self._proc = None
+        try:
+            self._watchdog.arm(proc, self._timeout)
+            try:
+                proc.stdin.close()
+                code = proc.wait()
+            finally:
+                expired = self._watchdog.disarm()
+            if expired:
+                raise PavoError("timeout", "disk session close timed out.")
+            if code:
+                raise PavoError("transport", f"disk session exited with code {code}.")
+        except OSError as error:
+            raise PavoError("transport", "disk session close failed.") from error
+        finally:
+            self._dispose()
 
     def _available(self):
         self._check_owner()
@@ -764,7 +794,7 @@ class DiskSession(_Child):
                     # Never reuse a session with an uncertain release. Preserve
                     # the body error, or the release error on normal return.
                     with suppress(BaseException):
-                        self.close()
+                        self._dispose()
                     if completed:
                         raise
 
@@ -802,7 +832,7 @@ class DiskSession(_Child):
             while frame["type"] == "batch":
                 rows = frame["rows"]
                 if (last or frame["columns"] != columns or (not explain and len(rows) > page_size)):
-                    self.close()
+                    self._dispose()
                     raise PavoError("transport", "inconsistent disk batches")
                 last = explain or not rows
                 try:
@@ -847,7 +877,7 @@ class DiskSession(_Child):
 
         result = self.query(query, params, on_profile=capture, **options)
         if measurement is None:
-            self.close()
+            self._dispose()
             raise PavoError("transport", "missing profile completion")
         revision, report = measurement
         return ProfiledResult(result.columns, result.rows, revision, report)

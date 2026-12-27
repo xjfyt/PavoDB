@@ -11,8 +11,9 @@ import { DiskSession, Session, type DiskOptions } from "./pavodb.ts";
 
 // Use real pipes and a scripted peer, without a test mode in the CLI or SDK.
 const peerSource = `
-const script = JSON.parse(process.argv[1]);
+const {script, eof} = JSON.parse(process.argv[1]);
 const lines = require("node:readline").createInterface({input: process.stdin});
+if (eof) lines.once("close", () => setTimeout(() => process.exit(eof.code ?? 0), eof.delay ?? 0));
 lines.on("line", line => {
   const {op} = JSON.parse(line);
   if (op === "info" && script?.[0]?.[0] !== "info") return console.log('{"type":"done","revision":0}');
@@ -22,6 +23,8 @@ lines.on("line", line => {
     if (op !== expected) process.exit(1);
     reply = frame;
   } else if (op !== "set") process.exit(1);
+  if (reply === "wait") return;
+  if (reply === "fail") process.exit(7);
   if (reply === null) process.exit(0);
   const {exitAfter, repeat, padTo, raw, ...frame} = reply;
   if (repeat) frame.rows = Array(repeat).fill(frame.rows[0]);
@@ -77,12 +80,85 @@ async function openPeer<T extends Session | DiskSession>(
 }
 
 function peer(t: TestContext, reply: object | null,
-              options: Pick<DiskOptions, "profileOpen" | "statementCache"> = {}) {
+              options: Pick<DiskOptions, "profileOpen" | "statementCache" | "timeoutMs"> = {},
+              eof?: { delay?: number; code?: number }) {
   // The path is used only for the SDK's ordinary file preflight.
-  return openPeer(t, peerSource, reply, () => DiskSession.open({
+  return openPeer(t, peerSource, {script: reply, eof}, () => DiskSession.open({
     cli: process.execPath, path: fileURLToPath(import.meta.url), write: true, timeoutMs: 5000, ...options,
   }));
 }
+
+test("disk close shares a slow EOF shutdown after a confirmed write", async t => {
+  const receipt = { ...done, revision: 1, changed: 1, encodedBytes: 2 };
+  const { db, proc } = await peer(t, receipt, {}, { delay: 2200 });
+  await db.set("V", "score", updates);
+  const closing = db.close();
+  assert.equal(db.close(), closing);
+  const closed = { stage: "transport", commitUnknown: false, message: /closed/ };
+  await assert.rejects(db.info(), closed);
+  await assert.rejects(db.query("q"), closed);
+  await assert.rejects(db.set("V", "score", updates), closed);
+  await closing;
+  assert.equal(proc.exitCode, 0);
+  assert.equal(proc.killed, false);
+  await db.close();
+});
+
+test("disk close times out and reaps the peer without invalidating a write receipt", async t => {
+  const receipt = { ...done, revision: 1, changed: 1, encodedBytes: 2 };
+  const { db, proc } = await peer(t, receipt, { timeoutMs: 1500 }, { delay: 1900 });
+  await db.set("V", "score", updates);
+  const closing = db.close();
+  assert.equal(db.close(), closing);
+  await assert.rejects(closing, { stage: "timeout", commitUnknown: false });
+  assert.ok(proc.killed && (proc.exitCode !== null || proc.signalCode !== null));
+  await db.close();
+});
+
+test("disk close reports a failed EOF exit or an already lost idle child once", async t => {
+  const failed = { stage: "transport", commitUnknown: false };
+  const { db, proc } = await peer(t, [], {}, { code: 7 });
+  await assert.rejects(db.close(), failed);
+  assert.equal(proc.exitCode, 7);
+  await db.close();
+  const idle = await peer(t, []);
+  const exited = once(idle.proc, "close", { signal: AbortSignal.timeout(5000) });
+  idle.proc.kill("SIGKILL");
+  await exited;
+  await assert.rejects(idle.db.close(), failed);
+  await idle.db.close();
+});
+
+test("busy disk close aborts an outstanding write and a suspended page", async t => {
+  const { db, proc } = await peer(t, [["set", "wait"]]);
+  const pending = assert.rejects(db.set("V", "score", updates), { stage: "transport", commitUnknown: true });
+  const closing = db.close();
+  await assert.rejects(db.info(), { stage: "transport", commitUnknown: false });
+  await closing;
+  await pending;
+  assert.ok(proc.killed);
+  await db.close();
+  const read = await peer(t, [["query", batch]]);
+  const pages = read.db.pages("q");
+  await pages.next();
+  await read.db.close();
+  await pages.return(undefined);
+  assert.ok(read.proc.killed);
+});
+
+test("disk cleanup preserves opening and uncertain write errors on failed exit", async t => {
+  const eof = { code: 7 };
+  await assert.rejects(peer(t, [["info", budget]], {}, eof), { stage: "budget", commitUnknown: false });
+  const { db, proc } = await peer(t, { ...storage, commitUnknown: true }, {}, eof);
+  await assert.rejects(db.set("V", "score", updates), { stage: "storage", commitUnknown: true });
+  assert.equal(proc.exitCode, 7);
+  await db.close();
+  // An exchange that already reported the lost child must not fail again in finally.
+  const lost = await peer(t, [["query", "fail"]]);
+  await assert.rejects(lost.db.query("q"), { stage: "transport", commitUnknown: false });
+  assert.equal(lost.proc.exitCode, 7);
+  await lost.db.close();
+});
 
 test("storage errors and lost commit replies are uncertain only for a writer", async t => {
   for (const readOnly of [true, false]) {

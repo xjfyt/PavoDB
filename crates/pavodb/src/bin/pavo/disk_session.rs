@@ -185,6 +185,11 @@ impl<'a> Owner<'a> {
     }
 }
 
+enum SessionEnd {
+    Eof,
+    CommitUnknown,
+}
+
 struct Session<'a> {
     owner: Owner<'a>,
     // Redb holds superseded pages until unpin. Keep at most one old view.
@@ -348,12 +353,12 @@ impl Session<'_> {
         Ok(json!({"type":"done","revision":revision}))
     }
 
-    fn serve(mut self, mut io: Channel<impl BufRead, impl Write>) -> Result<()> {
+    fn serve(mut self, mut io: Channel<impl BufRead, impl Write>) -> Result<SessionEnd> {
         loop {
             let mut writing = false;
             let mut profile = None;
             let reply = match io.receive() {
-                Ok(None) => break,
+                Ok(None) => return Ok(SessionEnd::Eof),
                 Ok(Some(request)) => {
                     writing = request.get("op").and_then(Value::as_str) == Some("set");
                     self.request(request, &mut io, &mut profile)
@@ -371,11 +376,10 @@ impl Session<'_> {
                     (writing && e.stage == "storage").then(|| self.owner.current().is_err());
                 io.send_error(e, unknown, profile.as_ref())?;
                 if unknown == Some(true) {
-                    break;
+                    return Ok(SessionEnd::CommitUnknown);
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -407,17 +411,21 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
     let options = options.unwrap_or_default();
     let budget = Budget::new(usize::MAX, usize::MAX);
     let start = Instant::now();
-    let (reader, writer);
     let mut audit = None;
-    let owner = if write {
-        writer = if profile_open {
+    let writer = if write {
+        Some(if profile_open {
             let (writer, report) = PointWriter::open_profiled(path, options, &budget)?;
             audit = Some(report);
             writer
         } else {
             PointWriter::open_with_options(path, options, &budget)?
-        };
-        Owner::Write(&writer)
+        })
+    } else {
+        None
+    };
+    let reader;
+    let owner = if let Some(writer) = &writer {
+        Owner::Write(writer)
     } else {
         reader = RecordReader::open_with_options(path, options)?;
         if profile_open {
@@ -428,7 +436,7 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
         Owner::Read(&reader)
     };
     let elapsed = start.elapsed();
-    Session {
+    let end = Session {
         owner,
         pinned: None,
         revision: 0,
@@ -441,6 +449,11 @@ pub(super) fn run(args: &[String]) -> super::Result<()> {
         input: io::stdin().lock(),
         output: BufWriter::new(io::stdout().lock()),
     })?;
+    // serve has dropped any pinned snapshot. Report shutdown errors via
+    // process status, never as a second frame for an acknowledged request.
+    if let (SessionEnd::Eof, Some(writer)) = (end, writer) {
+        writer.close()?;
+    }
     Ok(())
 }
 

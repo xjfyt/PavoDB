@@ -126,6 +126,30 @@ fn audited_pin_survives_batch_and_reopen() {
 }
 
 #[test]
+fn writer_eof_releases_a_pinned_snapshot_without_an_extra_frame() {
+    let dir = Temp::new();
+    let db = fixture(&dir);
+    let replies = run(&db, true, &frames(&[json!({"op":"pin"}), write()]));
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0], json!({"type":"done","revision":0}));
+    assert_eq!(replies[1]["type"], "done");
+    assert_eq!(replies[1]["changed"], 2);
+    assert_eq!(replies[1]["revision"], 1);
+
+    let read = run(
+        &db,
+        false,
+        &frames(&[
+            json!({"op":"query","query":"MATCH (n:V) RETURN n.id, n.score"}),
+            json!({"op":"next"}),
+        ]),
+    );
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0]["rows"], json!([[1, 11], [2, 22], [3, i64::MAX]]));
+    assert_eq!(read[1], json!({"type":"done","revision":0}));
+}
+
+#[test]
 fn rejected_first_batch_does_not_populate_the_cache_for_any_operation() {
     let dir = Temp::new();
     let db = fixture(&dir);

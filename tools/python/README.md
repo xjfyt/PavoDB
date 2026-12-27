@@ -69,7 +69,9 @@ python3 tools/python/compare_networkx.py --runner target/debug/pavo-runner
 
 在仓库根目录的 Bash 中，先按[独立命令行示例](../../docs/11-hosts/00-overview.md)用 `target/debug/pavo` 在临时目录创建含三行 `V` 的图。留在同一个终端，执行 `export PAVO_DEMO="$dir/demo.pavo"`。保留第一节的 `PYTHONPATH`。使用解压包时将导入路径改为包内的 `clients/python`，程序改为 `bin/pavo`，数据库仍需先创建。
 
-已有索引的 v2 文件可通过同版本 `pavo` 打开。默认只读，`write=True` 仅启用受限批写。会话和正在迭代的分页只能由打开它的线程使用。每次请求默认超时 120 秒，包括首次审计。超时或断连后关闭子进程，写操作先重开核对结果再决定是否重放。
+已有索引的 v2 文件可通过同版本 `pavo` 打开。默认只读，`write=True` 仅启用受限批写。会话和正在迭代的分页只能由打开它的线程使用。每次请求默认超时 120 秒，包括首次审计。请求超时或断连后关闭子进程，写操作先重开核对结果再决定是否重放。
+
+请先结束分页，再退出 `with` 或调用 `close()`。空闲的 `DiskSession` 会关闭子进程的标准输入，另给完整的 `timeout` 秒等待它退出。超时会终止并回收子进程，报告 `timeout`。非零退出码报告 `transport`。这些关闭错误不改变已收到的写回执，`commit_unknown` 为 `False`。如果 `with` 块内已有异常，仍尝试正常关闭并保留原异常。重复关闭不会重试或再次报错。分页期间直接关闭或让垃圾回收代为清理时只做短暂等待。
 
 ```python
 import os

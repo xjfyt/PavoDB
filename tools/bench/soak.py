@@ -143,6 +143,7 @@ def lose_receipt(cli, path, expected, scores, cycle):
         if cycle["sequence"] % 2 == 0:
             time.sleep(0.005)
         interrupt(proc)
+        db._dispose()  # interrupt already checked the intentionally abnormal exit.
 
 
 def exercise(cli, path, count, expected, stats, cycle):
@@ -192,6 +193,7 @@ def exercise(cli, path, count, expected, stats, cycle):
                 or json.dumps(pending["rows"]) != json.dumps([[1, "甲🦚", expected, True]])):
             raise RuntimeError("missing pending batch")
         interrupt(db._proc)
+        db._dispose()  # No idle EOF handshake after a simulated disconnect.
     stats["disconnects"] += 1
     recover()
     if stats["lostReceipt"]:

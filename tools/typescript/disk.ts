@@ -10,6 +10,7 @@ export interface DiskOptions {
   /** Retain bounded, unbound syntax including query literals in this child. */
   statementCache?: boolean;
   maxGraphBytes?: number;
+  /** Per request and separately for idle shutdown after EOF. Defaults to 120 seconds. */
   timeoutMs?: number;
 }
 export interface ReadOptions {
@@ -231,7 +232,7 @@ export class DiskSession {
   #opening?: Partial<OpenAudit>;
   #cache?: Partial<StatementCacheStats>;
   #busy = false;
-  #closing = false;
+  #closing?: Promise<void>;
   #revision = 0;
   #pinnedRevision: number | null = null;
   #scoped = false;
@@ -263,15 +264,26 @@ export class DiskSession {
       await session.info();
       return session;
     } catch (e) {
-      await session.close();
+      await session.#stop("cleanup").catch(() => {});
       throw e;
     }
   }
 
-  async close() {
-    this.#closing = true;
-    if (this.#busy) return this.#wire.abort();
-    return this.#wire.close(true);
+  close(): Promise<void> {
+    return this.#stop(this.#busy ? "abort" : "eof");
+  }
+
+  #stop(mode: "abort" | "eof" | "cleanup"): Promise<void> {
+    if (this.#closing) return this.#closing;
+    const stopped = mode === "abort" ? this.#wire.abort() : this.#wire.close(mode);
+    // Concurrent callers share the outcome. Later cleanup is a no-op, even
+    // when a previous close already reported a timeout or abnormal exit.
+    return this.#closing = stopped.finally(() => { this.#closing = Promise.resolve(); });
+  }
+
+  #checkIdle() {
+    if (this.#closing || this.#wire.closed) throw new PavoError("transport", "session closed");
+    if (this.#busy) throw new PavoError("transaction", "session in use");
   }
 
   #send(op: string, fields: Params = {}, snapshot = false, trace?: Trace) {
@@ -286,7 +298,7 @@ export class DiskSession {
   }
 
   async #done(op: string, fields: Params = {}): Promise<Done> {
-    if (this.#busy) throw new PavoError("transaction", "session in use");
+    this.#checkIdle();
     this.#busy = true;
     try {
       const frame = await this.#send(op, fields);
@@ -299,7 +311,7 @@ export class DiskSession {
       if (op === "unpin") this.#pinnedRevision = null;
       return frame;
     } catch (error) {
-      if (error instanceof PavoError && error.commitUnknown) await this.#wire.close(true);
+      if (error instanceof PavoError && error.commitUnknown) await this.#stop("cleanup").catch(() => {});
       throw error;
     } finally { this.#busy = false; }
   }
@@ -323,7 +335,7 @@ export class DiskSession {
       await this.#done("unpin");
     } catch (error) {
       // Failed release leaves the snapshot state uncertain. Do not reuse the session.
-      await this.close().catch(() => {});
+      await this.#stop(this.#busy ? "abort" : "cleanup").catch(() => {});
       throw error;
     }
   }
@@ -356,7 +368,7 @@ export class DiskSession {
   }
 
   async *pages(query: string, params: Params = {}, options: ReadOptions = {}): AsyncGenerator<Result> {
-    if (this.#busy) throw new PavoError("transaction", "session in use");
+    this.#checkIdle();
     const pageSize = options.pageSize ?? 256;
     const pinned = options.pinned ?? false;
     const explain = options.explain ?? false;

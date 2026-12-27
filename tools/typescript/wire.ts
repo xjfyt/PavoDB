@@ -115,6 +115,7 @@ export class Wire {
   #receive?: (chunk: Buffer) => void;
   #exited: Promise<void>;
   #closed = false;
+  #aborted = false;
 
   constructor(runner: string, timeout: number, args: string[] = []) {
     this.#timeout = timeout;
@@ -126,33 +127,53 @@ export class Wire {
     }));
     const broken = (error: Error) => {
       this.#reject?.(error);
-      this.abort();
+      this.#terminate();
     };
     proc.on("error", broken);
     proc.stdin.on("error", broken);
     proc.stdout.on("error", broken);
     proc.stdout.on("data", (chunk: Buffer) => {
       if (this.#receive) this.#receive(chunk);
-      else this.abort();
+      else this.#terminate();
     });
   }
 
   get closed(): boolean { return this.#closed; }
 
+  #terminate() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#proc.kill("SIGKILL");
+  }
+
   abort(): Promise<void> {
-    if (!this.#closed) {
-      this.#closed = true;
-      this.#proc.kill("SIGKILL");
-    }
+    // A failed exchange already reports the error, even if the child exited first.
+    this.#aborted = true;
+    this.#terminate();
     return this.#exited;
   }
 
-  async close(eof = false): Promise<void> {
-    if (this.closed) return this.#exited;
-    if (!eof) await this.rpc("close");
-    this.#proc.stdin.end();
-    const timer = setTimeout(() => this.abort(), 2000);
-    try { await this.#exited; } finally { clearTimeout(timer); }
+  async close(mode: "rpc" | "eof" | "cleanup" = "rpc"): Promise<void> {
+    if (this.#aborted) return this.#exited;
+    // Disk sessions acknowledge shutdown only by exiting after EOF. The ordinary
+    // runner acknowledges its close RPC first. Fault cleanup stays bounded too.
+    const graceful = mode === "eof";
+    if (this.closed) {
+      await this.#exited;
+    } else {
+      if (mode === "rpc") await this.rpc("close");
+      this.#proc.stdin.end();
+      let expired = false;
+      const timer = setTimeout(() => {
+        expired = true;
+        this.abort();
+      }, graceful ? this.#timeout : 2000);
+      try { await this.#exited; } finally { clearTimeout(timer); }
+      if (graceful && expired) throw new PavoError("timeout", "disk session close timed out");
+    }
+    if (graceful && this.#proc.exitCode !== 0) {
+      throw new PavoError("transport", "disk session exited abnormally during close");
+    }
   }
 
   async rpc(op: string, fields: Record<string, unknown> = {}, inTransaction = false): Promise<Page> {

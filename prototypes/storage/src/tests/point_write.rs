@@ -553,7 +553,7 @@ fn point_process_exit_before_or_after_durable_commit_recovers_whole_record() -> 
         let recovered = PointWriter::open(&f.0, &recovery_budget)?;
         assert_eq!(score(&*recovered.snapshot()?, "b")?, expected);
         assert_eq!(score(&*recovered.snapshot()?, "根")?, first);
-        drop(recovered);
+        recovered.close()?;
         let (clean_budget, clean_cost) = Budget::default().metered();
         drop(PointWriter::open(&f.0, &clean_budget)?);
         assert_eq!(recovery_cost.used(), clean_cost.used());
@@ -781,9 +781,31 @@ fn atomic_batches_keep_old_versions_and_count_only_actual_changes() -> Result<()
     assert_eq!(score(&now, "b")?, 22);
     writer.snapshot()?.verify_indexes(&b)?;
     drop((old, now));
-    drop(writer);
+    writer.close()?;
     reopen(&file.0, -9)?;
     assert_eq!(score(&RecordReader::open(&file.0)?, "根")?, 11);
+    Ok(())
+}
+
+#[test]
+fn close_reports_a_deferred_shutdown_after_a_confirmed_batch() -> Result<()> {
+    let f = fixture()?;
+    let budget = Budget::default();
+    let writer = PointWriter::open(&f.0, &budget)?;
+    let changes = [(json!("根"), 11), (json!("b"), 21)];
+    let stats = writer.set_i64_batch("V", "score", &changes, &budget)?;
+    assert_eq!(stats.changed_records, 2);
+
+    // Only the test can hold a backend transaction across close. This forces
+    // redb to defer shutdown without relying on disk speed or free space.
+    let pending = writer.db.begin_write().map_err(storage)?;
+    assert_eq!(
+        writer.close().unwrap_err(),
+        storage(redb::DatabaseError::TransactionInProgress)
+    );
+    pending.abort().map_err(storage)?;
+    reopen(&f.0, 21)?;
+    assert_eq!(score(&RecordReader::open(&f.0)?, "根")?, 11);
     Ok(())
 }
 
