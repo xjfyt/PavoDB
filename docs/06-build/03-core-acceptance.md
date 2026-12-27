@@ -48,12 +48,13 @@ M01 至 M05 遇到原版启动时关闭，且 H17 也失败时，先按[加载�
 
 ### 1、让两项检查使用同一组程序
 
-切换 Cargo 特性或重新构建后，目录中的文件可能已被替换。需要将核心结果关联到某份[平台检查](../../scripts/check-platform.py)时，保留原报告，先验收再切换配置。也可把报告对应的程序复制到独立的 `debug` 或 `release` 目录，按实际构建配置命名。Windows 上还须同时复制配套的 `pavodb_ffi.dll.lib` 供 C 测试链接，平台报告未单列此导入库。DLL 存在但缺少配套导入库时，H16 与 H17 在调用编译器前即返回 `blocked` 并列出缺少的文件名。
+核心清单中的具名 Rust 测试会切换 Cargo 特性，可能覆盖构建目录中的 `pavo`。在[完整平台检查](../../scripts/check-platform.py)通过时保留独立副本，可在其他测试结束后继续核对同一套程序。Windows 上还需配套的 `pavodb_ffi.dll.lib` 供 C 测试链接。DLL 存在但缺少导入库时，H16 与 H17 在调用编译器前即返回 `blocked` 并列出缺少的文件名。
 
-核心清单还会执行 `cargo test`。若要逐字节保留整套产物，须将用于验收的程序副本与 Cargo 的构建目录分开。例如，将程序复制到 `artifacts/candidate/release`，仅在 `--bin-dir` 指向该目录。若此前为 `--smoke-only` 把 `CARGO_TARGET_DIR` 指向了 `artifacts/candidate`，运行核心清单前改回独立构建目录。以下示例中的 `platform.json` 指向平台检查打印的文件，`core.json` 须为未占用的新路径。
+下例的第一条命令只执行一次。若已按[打包步骤](01-local-checks.md)保留候选，直接从第二条开始。让 `CARGO_TARGET_DIR` 始终与候选目录分开，给核心报告使用未占用的新路径。
 
 ```bash
-python tools/acceptance/run_core.py --bin-dir target/release --platform-report platform.json --report core.json
+python scripts/check-platform.py --release --preserve-binaries artifacts/candidate
+python tools/acceptance/run_core.py --bin-dir artifacts/candidate/release --platform-report artifacts/candidate/platform.json --report artifacts/core.json
 ```
 
 `--platform-report` 只接受同一系统、架构、提交、锁文件与构建配置的本地可信报告。要求平台报告为格式 1，工作区干净且自动检查通过。完整检查应有固定的 16 步，使用现有产物的 `--smoke-only` 应有固定的 8 步。每个步骤须恰好出现一次且通过。当前验收须能取得 Git 提交和修订，不能带已跟踪文件改动。分别比对 `pavo-runner`、`pavodb-server` 和 C 动态库的文件名和 SHA-256。省略此选项时，仍按原方式独立执行。

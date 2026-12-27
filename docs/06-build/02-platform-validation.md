@@ -24,6 +24,12 @@
 
 准备 [Rust 固定工具链](../../rust-toolchain.toml)、rustfmt、Clippy、Git 和 Python 3.9+。脚本用 Python 标准库，不安装测试包或上传报告。依赖已缓存时可追加 `--offline`。不要设置交叉编译目标或全局强制目标。设置了 `CARGO_TARGET_DIR` 时脚本从该目录读取产物，否则使用仓库的 `target`。
 
+给完整检查追加 `--preserve-binaries DIR`，可保留后续[核心验收](03-core-acceptance.md)与[预览打包](01-local-checks.md)使用的候选。选择不存在且位于 Cargo 目标目录之外的路径。该选项与 `--smoke-only` 互斥。两个构建配置须各用一个新目录。
+
+- 全部 16 项成功后，脚本将程序复制到独立目录，核对 CLI、运行器、服务与动态库的报告摘要，最后才提供 `DIR/debug` 或 `DIR/release`。
+- `DIR/platform.json` 保存原报告。另需一同交接 `DIR/companions.json`，其中记录知识程序和 Windows 导入库的副本摘要。它们没有单独通过平台检查，标记为 `platformChecked: false`。
+- 如果文件被换掉、缺少配套文件或目标目录已被占用，命令返回非零。即使原始平台报告为 `PASS`，也不能据此认定副本保存成功。
+
 ### 1、Windows
 
 使用与 Python 和 Rust 目标同架构的 **Visual Studio 开发者 PowerShell**，确认已启用 C++ 桌面工具与 C11 编译支持。保持真实控制台连接，HTTP 用例会向自己的服务进程组发出退出信号，不能以无控制台的后台任务代替。若本机仅有 Python 可执行文件，将 `py -3` 替换为 `python`。

@@ -1,8 +1,9 @@
 """Self-contained contract tests for the platform checker, no host build."""
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -121,6 +122,125 @@ class PlatformChecks(unittest.TestCase):
         self.assertEqual(result["automated"], "INCOMPLETE")
         self.assertTrue(all(not row["commands"] for row in result["checks"]))
         self.assertTrue(all(s == "NOT_RUN" for s in result["manual"].values()))
+
+
+class PreservedBinaries(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.target = self.root / "build"
+        self.output = self.root / "候选"
+        for patch in (mock.patch.dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_BUILD_TARGET=""),
+                      mock.patch.object(checker, "ROOT", self.root)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def build(self, system="Windows", profile="release"):
+        self.source = self.target / profile
+        self.source.mkdir(parents=True)
+        files = checker.binaries(self.source, system)
+        extras = (["pavo-knowledge.exe", "pavodb_ffi.dll.lib"] if system == "Windows"
+                  else ["pavo-knowledge"])
+        for path in [*files.values(), *(self.source / name for name in extras)]:
+            path.write_bytes(path.name.encode())
+        self.report = dict(format=1, profile=profile, smokeOnly=False, automated="PASS",
+                           checks=[{"id": name, "status": "PASS"} for name in sorted(checker.FULL_CHECKS)],
+                           artifacts={k: dict(name=p.name, sha256=checker.digest(p))
+                                      for k, p in files.items()})
+        return extras
+
+    def run_cli(self, *options):
+        argv = ["check-platform.py", "--preserve-binaries", str(self.output), *options]
+        self.err = io.StringIO()
+        with mock.patch.object(checker.sys, "argv", argv), mock.patch.object(os, "chdir"), \
+                mock.patch.object(checker, "run", return_value=self.report), \
+                redirect_stdout(io.StringIO()), redirect_stderr(self.err):
+            return checker.main()
+
+    def test_profile_is_independent_and_companions_are_separate(self):
+        for system, profile in [("Windows", "release"), ("Linux", "debug")]:
+            with self.subTest(system=system), mock.patch.object(checker, "SYSTEM", system):
+                self.output = self.root / system
+                extras = self.build(system, profile)
+                self.assertEqual(self.run_cli(*(["--release"] if profile == "release" else [])), 0)
+                original, = (self.root / "artifacts/platform").glob(system + "-*.json")
+                self.assertEqual((self.output / "platform.json").read_bytes(), original.read_bytes())
+                self.assertEqual(json.loads(original.read_bytes()), self.report)
+                self.assertEqual(json.loads((self.output / "companions.json").read_bytes()), {
+                    "platformChecked": False,
+                    "sha256": {name: checker.digest(self.source / name) for name in extras}})
+                for src in self.source.iterdir():
+                    dst = self.output / profile / src.name
+                    self.assertEqual(dst.read_bytes(), src.read_bytes())
+                    self.assertFalse(dst.samefile(src))
+
+    def test_only_a_full_pass_can_publish(self):
+        self.build()
+        for status, code in [("FAIL", 1), ("INCOMPLETE", 2)]:
+            self.report["automated"] = status
+            self.assertEqual(self.run_cli(), code)
+            self.assertFalse(self.output.exists())
+        with self.assertRaises(SystemExit):
+            self.run_cli("--smoke-only")
+        self.report["automated"] = "PASS"
+        self.report["checks"].pop()
+        self.assertEqual(self.run_cli("--release"), 1)
+        self.assertFalse(self.output.exists())
+
+    def test_existing_or_build_directory_refused_before_checks(self):
+        self.build()
+        for self.output in [self.root, self.source, self.target / "other", self.source / "nested"]:
+            with self.assertRaises(SystemExit):
+                self.run_cli()
+        self.assertFalse((self.root / "artifacts").exists())
+
+    @mock.patch.object(checker, "SYSTEM", "Windows")
+    def test_directory_claimed_during_copy_is_never_replaced(self):
+        self.build()
+        copy = checker.shutil.copy2
+
+        def claim(src, saved):
+            if src.name == "pavo.exe":
+                self.output.mkdir()
+                (self.output / "mine").write_bytes(b"keep")
+            return copy(src, saved)
+
+        with mock.patch.object(checker.shutil, "copy2", side_effect=claim):
+            self.assertEqual(self.run_cli("--release"), 1)
+        self.assertEqual(list(self.output.iterdir()), [self.output / "mine"])
+        self.assertEqual((self.output / "mine").read_bytes(), b"keep")
+
+    @mock.patch.object(checker, "SYSTEM", "Windows")
+    def test_failed_publish_only_removes_its_own_reports(self):
+        self.build()
+        foreign = self.output / "unrelated"
+
+        def fail(dst):
+            foreign.write_bytes(b"keep")
+            raise OSError("cannot publish")
+
+        with mock.patch.object(Path, "rename", side_effect=fail):
+            self.assertEqual(self.run_cli("--release"), 1)
+        self.assertEqual(list(self.output.iterdir()), [foreign])
+        self.assertEqual(foreign.read_bytes(), b"keep")
+
+    @mock.patch.object(checker, "SYSTEM", "Windows")
+    def test_changed_artifact_missing_companion_or_publish_error_leaves_no_candidate(self):
+        self.build()
+        with mock.patch.object(Path, "rename", side_effect=OSError("rename failed")):
+            self.assertEqual(self.run_cli("--release"), 1)
+            self.assertIn("rename failed", self.err.getvalue())
+            self.assertFalse(self.output.exists())
+        (self.source / "pavo.exe").write_bytes(b"replaced")
+        self.assertEqual(self.run_cli("--release"), 1)
+        self.assertIn("digest mismatch", self.err.getvalue())
+        self.assertFalse(self.output.exists())
+        (self.source / "pavo.exe").write_bytes(b"pavo.exe")
+        (self.source / "pavodb_ffi.dll.lib").unlink()
+        self.assertEqual(self.run_cli("--release"), 1)
+        self.assertIn("pavodb_ffi.dll.lib", self.err.getvalue())
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":

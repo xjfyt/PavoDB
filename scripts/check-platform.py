@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SYSTEM = platform.system()
 PYTHON = sys.executable
 MANUAL = ["filesystem", "capacity", "process-memory", "foreign-host", "power-loss"]
+FULL_CHECKS = {"docs", "platform-tests", "ffi-tests", "format", "lint", "workspace", "minimal",
+               "build", "cli-paths", "c-abi", "exports", "http", "python", "viewer", "jsonl",
+               "commit-crash"}
 
 
 def digest(file):
@@ -35,6 +38,75 @@ def binaries(directory, system):
     return {**{name: directory / (name + suffix)
                for name in ("pavo", "pavo-runner", "pavodb-server")},
             "ffi": directory / lib}
+
+
+def cargo_target():
+    return Path(os.environ.get("CARGO_TARGET_DIR") or "target").resolve()
+
+
+def preservation_path(path):
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f"preservation directory already exists: {path}")
+    path = path.resolve()
+    target = cargo_target()
+    if path.is_relative_to(target) or target.is_relative_to(path):
+        raise ValueError("preservation directory must be separate from CARGO_TARGET_DIR")
+    return path
+
+
+def preserve_binaries(path, report, report_text):
+    checks = report["checks"]
+    if (report["smokeOnly"] or report["automated"] != "PASS" or outcome(checks) != "PASS"
+            or report["profile"] not in ("debug", "release") or len(checks) != len(FULL_CHECKS)
+            or {row["id"] for row in checks} != FULL_CHECKS):
+        raise ValueError("expected a complete passing platform check")
+    path = preservation_path(path)
+    source = cargo_target() / report["profile"]
+    if source.resolve() != source:
+        raise ValueError("expected a direct profile directory in CARGO_TARGET_DIR")
+    tested = {}
+    for key, src in binaries(source, SYSTEM).items():
+        artifact = report["artifacts"].get(key, {})
+        if artifact.get("name") != src.name:
+            raise ValueError(f"missing or unexpected platform artifact: {key}")
+        tested[src.name] = artifact.get("sha256")
+    extras = (["pavo-knowledge.exe", "pavodb_ffi.dll.lib"] if SYSTEM == "Windows"
+              else ["pavo-knowledge"])
+    companions = {}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".pavo-staging-") as temp:
+        stage = Path(temp)
+        for name in [*tested, *extras]:
+            src = source / name
+            if src.is_symlink() or not src.is_file():
+                raise ValueError(f"expected a regular file: {src}")
+            expected = tested.get(name)
+            if name in extras:
+                expected = companions[name] = digest(src)
+            saved = stage / name
+            shutil.copy2(src, saved)
+            if digest(saved) != expected:
+                raise ValueError(f"preserved file digest mismatch: {name}")
+
+        # Reserve exclusively even if another process claimed the name during the checks.
+        # Expose the complete profile directory last, after both reports are in place.
+        manifest = json.dumps({"platformChecked": False, "sha256": companions}, indent=2) + "\n"
+        path.mkdir(mode=0o700)
+        created = []
+        try:
+            for name, data in (("companions.json", manifest), ("platform.json", report_text)):
+                dest = path / name
+                with dest.open("x", encoding="utf-8") as out:
+                    created.append(dest)
+                    out.write(data)
+            stage.rename(path / report["profile"])
+        except BaseException:
+            # Never recursively delete files another process may have added.
+            for dest in created:
+                dest.unlink(missing_ok=True)
+            if not any(path.iterdir()):
+                path.rmdir()
+            raise
 
 
 def clean(value, replacements):
@@ -205,7 +277,7 @@ def probe_summary(name, output):
 
 def run(args, work):
     profile = "release" if args.release else "debug"
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or "target").resolve()
+    target = cargo_target()
     directory = target / profile
     files = binaries(directory, SYSTEM)
     env = environment()
@@ -321,20 +393,39 @@ def main():
     parser.add_argument("--release", action="store_true", help="select the release profile")
     parser.add_argument("--offline", action="store_true", help="use cached Cargo dependencies")
     parser.add_argument("--smoke-only", action="store_true", help="use existing native artifacts")
+    parser.add_argument("--preserve-binaries", metavar="DIR", type=Path,
+                        help="after a full pass, save binaries and reports in a new directory")
     args = parser.parse_args()
     if SYSTEM not in ("Windows", "Darwin", "Linux"):
         parser.error("expected Windows, macOS or Linux")
     if not args.smoke_only and os.environ.get("CARGO_BUILD_TARGET"):
         parser.error("unset CARGO_BUILD_TARGET for native builds")
+    preserve = args.preserve_binaries
+    if preserve is not None:
+        if args.smoke_only:
+            parser.error("--preserve-binaries requires a full check")
+        preserve = preserve.absolute()
     os.chdir(ROOT)
+    if preserve is not None:
+        try:
+            preserve = preservation_path(preserve)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     destination = ROOT / "artifacts/platform"
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pavo-check-") as temp:
         report = run(args, Path(temp).resolve())
+    report_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     with tempfile.NamedTemporaryFile("w", dir=destination, prefix=f"{SYSTEM}-{platform.machine()}-",
                                      suffix=".json", encoding="utf-8", delete=False) as out:
-        json.dump(report, out, ensure_ascii=False, indent=2)
-        out.write("\n")
+        out.write(report_text)
+    if preserve is not None and report["automated"] == "PASS":
+        try:
+            preserve_binaries(preserve, report, report_text)
+        except (OSError, ValueError) as error:
+            print(f"Cannot preserve binaries: {error} (report: {out.name})", file=sys.stderr)
+            return 1
+        print("Preserved", preserve / report["profile"])
     print(report["automated"], Path(out.name).relative_to(ROOT))
     return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[report["automated"]]
 
