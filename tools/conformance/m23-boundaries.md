@@ -49,3 +49,26 @@ python3 tools/conformance/m23_boundaries.py --checkout "$M23" --runner "$runner"
 当前主分支已修复无时区日期在年份上限处的求差。请分别用修复前后的程序生成各自的原始报告，然后匹配同一程序运行本页复核。完整支持范围见[时间求差](../../prototypes/execution/TEMPORAL.md)，另有 [4,096 次双向复验](civil_differences.py)覆盖年初、闰日、月末与负期间。
 
 `observed` 另存 6 次求差的返回值或错误，不要求某个端点必须拒绝。在 `f7fc471` 的 Windows 时态运行器上可构造 `9999-12-31`。以该日为两个端点，`duration.between` 和 `duration.inMonths` 都在执行期拒绝，改为前一天则均为 `PT0S`。从 `9999-12-30T22:00:00` 起算，`duration.inSeconds` 以同秒最后一纳秒为终点得到 `PT0.999999999S`，改成下一秒则拒绝。该观察只描述这个版本的行为，与跨九位年份的原始两项差异分别记录。
+
+## 五、前缀谓词与布尔运算的边界
+
+[独立对照](prefix_boundaries.py)只生成自编查询。它无需 M23 检出目录，不改变 3,897 个位置和 34 处差异。使用装有 Kuzu 0.11.1 与 Ladybug 0.21.2 的 Python，两个参照和同版 PavoDB 运行器各在独立进程、空白内存库上执行。运行器可以使用默认特性。
+
+```bash
+python3 -m unittest discover -s tools/conformance -p test_prefix_boundaries.py
+python3 tools/conformance/prefix_boundaries.py --runner "$runner" --report "$work/prefix.json"
+```
+
+脚本固定 70 条输入，记录运行器、探针和参照驱动的 SHA-256。运行前后核对运行器摘要，并检查参照包和引擎报告的版本。成功行按列名、行数、值和 JSON 类型比较，拒绝行按发生阶段比较。报告的 `changed` 列出相对已测行为变化的序号，从 1 开始。退出 0 表示全部观察符合预期，1 表示有变化，2 表示未能完成检查。拒绝转为返回值也需要复查。
+
+| 对照 | 条数 | 与两个参照返回相同的值 | PavoDB 绑定拒绝 | PavoDB 执行拒绝 |
+|---|---:|---:|---:|---:|
+| 前缀在外层参与 `AND`、`OR`，含显式括住谓词 | 36 | 36 | 0 | 0 |
+| 右侧括住 `null AND …` 或 `null OR …` | 6 | 0 | 6 | 0 |
+| 左右换位，直接使用字面量 | 14 | 6 | 8 | 0 |
+| 左右换位，使用 `UNWIND` 得到的值 | 14 | 8 | 0 | 6 |
+| 合计 | 70 | 50 | 14 | 6 |
+
+例如 `RETURN 'bay' STARTS WITH null OR true AS k` 与显式括住前缀谓词都返回真。将右侧改为 `(null OR true)` 后，PavoDB 在绑定阶段拒绝布尔参数，两个参照均返回假。再看 `RETURN 17 STARTS WITH '17' AS k`，两个参照都返回真，PavoDB 在绑定时拒绝。改成 `UNWIND [17] AS v RETURN v STARTS WITH '17' AS k` 后，PavoDB 在执行时拒绝。用 `UNWIND [true]` 和另一侧的空值组合，三方均返回空值。
+
+因此，原有差异不能单凭无括号查询解释为解析顺序不同。需要分别记录可静态判断的参数类型、运行期参数和空值传播。对照不修改 PavoDB 的类型规则。
