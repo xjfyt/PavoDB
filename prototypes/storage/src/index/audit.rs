@@ -373,9 +373,9 @@ impl<'a> Audit<'a> {
     }
 }
 
-// Each batch is ordered by endpoint and then by edge ID. Seek once per
-// run, stop at its last expected key and point-check singletons. Neither
-// sparse IDs nor a run split across batches require a successor key.
+// A sorted batch can occupy a contiguous range even across endpoints.
+// Try one forward scan. On the first gap, revert to one seek per run
+// and point-check singletons for the rest of this direction and batch.
 fn check_sorted(
     table: &ReadOnlyTable<(u64, u64), ()>,
     name: &str,
@@ -383,10 +383,13 @@ fn check_sorted(
     keys: impl Iterator<Item = (u64, u64)>,
 ) -> Result<()> {
     let mut cursor = None;
+    let mut contiguous = true;
     let mut keys = keys.peekable();
     while let Some(expected) = keys.next() {
         budget.check()?;
-        let more = keys.peek().is_some_and(|next| next.0 == expected.0);
+        let more = keys
+            .peek()
+            .is_some_and(|next| contiguous || next.0 == expected.0);
         if more && cursor.is_none() {
             cursor = Some(
                 table
@@ -398,8 +401,9 @@ fn check_sorted(
         if let Some(scan) = &mut cursor {
             let actual = scan.next().map_err(storage)?.map(|(k, _)| k.value());
             if actual != Some(expected) {
-                // A stray key could precede a real one. Check the exact
-                // key to preserve the missing-ID diagnostic and reseek.
+                // Another batch or a stray key can precede a valid key.
+                // Recheck this exact ID and avoid repeated speculative scans.
+                contiguous = false;
                 cursor = None;
                 budget.check()?;
             }

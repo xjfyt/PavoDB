@@ -77,12 +77,29 @@ fn sparse_switches_preserve_exact_limits_and_charges() -> Result<()> {
     Ok(())
 }
 
+fn assert_missing(f: &Fixture, shape: Shape, column: &str, id: u64, rows: usize) -> Result<()> {
+    let r = RecordReader::open(&f.0)?;
+    let check = |n| r.verify_batched(&Budget::default(), n).unwrap_err();
+    let expected = check(0);
+    assert_eq!(expected.stage, "storage");
+    assert_eq!(
+        expected.message,
+        format!("adjacency index {column} disagrees with edge {id}")
+    );
+    assert_eq!(check(rows), expected, "{shape:?}, missing edge {id}");
+    Ok(())
+}
+
 #[test]
 fn an_extra_key_in_the_first_gap_cannot_hide_a_later_missing_edge() -> Result<()> {
     // Preserve both table lengths. A cursor encountering the stray key must
     // still check the next real one, including when a later batch goes wide.
     let split = BASE / 4;
     for (shape, missing) in [
+        // The first two keys change endpoints. The true omission is
+        // either one key after that transition or at the end of the tail.
+        (Shape::Singleton, [2, BASE + 4]),
+        (Shape::WideSingleton, [2, BASE + 4]),
         (Shape::Rare, [1, 129]),
         (Shape::Spaced, [2 * (BASE / 8), BASE + 4]),
         (Shape::Offset, [split - 1, split]),
@@ -101,21 +118,38 @@ fn an_extra_key_in_the_first_gap_cannot_hide_a_later_missing_edge() -> Result<()
                 let old = (actual, id);
                 let new = (stray, first + 1);
                 substitute_key(&f, table, old, new)?;
-                {
-                    let r = RecordReader::open(&f.0)?;
-                    let check = |rows| r.verify_batched(&Budget::default(), rows).unwrap_err();
-                    let expected = check(0);
-                    assert_eq!(expected.stage, "storage");
-                    assert_eq!(
-                        expected.message,
-                        format!("adjacency index {column} disagrees with edge {id}")
-                    );
-                    assert_eq!(check(ROWS), expected, "{shape:?}, missing edge {i}");
-                }
+                assert_missing(&f, shape, column, id, ROWS)?;
                 substitute_key(&f, table, new, old)?;
             }
         }
         RecordReader::open(&f.0)?.verify_batched(&Budget::default(), ROWS)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_batch_can_interleave_at_an_endpoint_transition() -> Result<()> {
+    // Eight wide or 24 packed entries per batch. Each endpoint occurs
+    // once here, but edge 32 sorts between edges 0 and 1 in both tables.
+    let rows = 8;
+    for shape in [Shape::Spaced, Shape::WideSpaced] {
+        let spec = Spec { shape, base: BASE };
+        let (first, from, to) = spec.edge(0);
+        let (id, src, dst) = spec.edge(1);
+        let (later, a, b) = spec.edge(BASE / 8);
+        assert_eq!((a, b), (from, to));
+        assert!(first < id && id < later && from < src && to < dst);
+
+        let f = Fixture::new();
+        spec.create(&f.0)?;
+        for (table, column, node) in [("ix1_out", "_src", src), ("ix1_in", "_dst", dst)] {
+            RecordReader::open(&f.0)?.verify_batched(&Budget::default(), rows)?;
+            // Keep the same endpoint and table length but substitute the
+            // wrong edge ID at the very key that requires an exact recheck.
+            substitute_key(&f, table, (node, id), (node, first))?;
+            assert_missing(&f, shape, column, id, rows)?;
+            substitute_key(&f, table, (node, first), (node, id))?;
+        }
     }
     Ok(())
 }
