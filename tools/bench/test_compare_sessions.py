@@ -67,6 +67,21 @@ class AlternatingSessions(unittest.TestCase):
             with self.assertRaises(Failure):
                 list(schedule(n))
 
+    def test_duplicate_key_in_a_raw_report_stops_the_live_comparison(self):
+        dumps = json.dumps
+
+        def encode(value, **kwargs):
+            raw = dumps(value, **kwargs)
+            if isinstance(value, dict) and "cliSha256" in value:
+                return r'{"st\u0061tus":"FAIL",' + raw[1:]
+            return raw
+
+        with patch("json.dumps", side_effect=encode), self.assertRaisesRegex(Failure, "duplicate"):
+            self.drive()
+        self.assertEqual(self.order, ["a"])
+        self.assertTrue((self.args.out / "01-baseline.json").is_file())
+        self.assertFalse((self.args.out / "summary.json").exists())
+
     def test_each_platform_requires_its_own_cpu_source(self):
         self.drive(system="Windows", cpu="GetProcessTimes")
         for i, (system, source) in enumerate([
@@ -83,6 +98,7 @@ class AlternatingSessions(unittest.TestCase):
             lambda x: x.update(cliSha256="0" * 64), lambda x: x.update(verified={}),
             lambda x: x.update(inputSha256="5" * 64),
             lambda x: x["fixture"].update(sha256="6" * 64),
+            lambda x: x.update(initial=list(x["initial"].items())),
             lambda x: x["initial"].update(audits=2),
             lambda x: x["initial"].update(openMs=True),
             lambda x: x["initial"].update(openMs=float("nan")),
@@ -98,6 +114,7 @@ class AlternatingSessions(unittest.TestCase):
             lambda x: x["process"]["streamFileBytes"].update(stdin=True),
             lambda x: x["process"].update(ioSource="different"),
             lambda x: x["process"].update(seconds=-2),
+            lambda x: x["process"].update(seconds=2**64),
             lambda x: x["process"].update(seconds=float("inf")),
             lambda x: x["process"].update(peakRssBytes=-1),
             lambda x: x["process"].update(peakRssBytes=False),

@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 import json
-import math
 from pathlib import Path
 import re
 import statistics
@@ -11,6 +10,7 @@ import sys
 
 from bench import Failure, fingerprint, require
 from disk_session import requests
+from result_json import read_object
 from workload_report import SIZES, exact, signature
 
 DRIVER = Path(__file__).with_name("disk_session.py")
@@ -37,10 +37,11 @@ def measure(report, build, driver, spec, counts):
     exact(report["limitBytes"], 128 * 2**20, "process limit")
     proc = report["process"]
     exact(proc["exit"], 0, "process exit")
+    require(isinstance(report["initial"], dict), "invalid initial frame")
     info = dict(report["initial"])
     exact(info["audits"], 1, "audit count")
     elapsed = info.pop("openMs")
-    require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0,
+    require(type(elapsed) in (int, float) and 0 < elapsed < 2**64,
             "invalid open time")
     # Compare the entire initial frame except for the measured time. Different
     # limits or index state would no longer represent the same workload.
@@ -48,7 +49,7 @@ def measure(report, build, driver, spec, counts):
                                       "limitBytes", "driverSha256", "verified")}
     context.update(initial=info, rssSource=proc["rssSource"], ioSource=proc.get("ioSource"))
     seconds = proc["seconds"]
-    require(type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0,
+    require(type(seconds) in (int, float) and 0 < seconds < 2**64,
             "invalid process duration")
     peak = proc["peakRssBytes"]
     require(type(peak) is int and peak > 0, "invalid peak RSS")
@@ -116,7 +117,10 @@ def compare(args):
                         "--scale", args.scale, "--distribution", args.distribution,
                         "--cli", getattr(args, side), "--report", path,
                         "--revision", build["revision"]], check=True, stdin=subprocess.DEVNULL)
-        report = json.loads(path.read_bytes())
+        try:
+            report = read_object(path.read_bytes())
+        except ValueError as exc:
+            raise Failure("fail", f"{path.name}: {exc}") from exc
         exact(report.get("meterSha256"), meter, "process meter")
         context, sample = measure(report, build, driver, spec, counts)
         if common is None:

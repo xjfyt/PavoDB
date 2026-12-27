@@ -2,7 +2,7 @@
 
 > **对应代码** — [驱动](workload.py) · [报告复核](workload_report.py) · [进程计数](workload_process.py) · [生成规则](workload_graph.rs) · [进程内测量](../../crates/pavodb/examples/workload.rs) · [旧版夹具](../../prototypes/storage/examples/workload_seed.rs)
 > **维护提示** — 修改生成规则、测量分母、查询形状或计费时同步更新版本、语义核对和命令
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、在本机复验
 
@@ -157,6 +157,19 @@ python3 tools/bench/compare_sessions.py --workspace large-long-tail --scale larg
 汇总给出每个版本打开毫秒数的中位数、两者之比 `openRatio`（候选除以基线）、最大内存峰值，以及所有进程都有读取计数时的读取量中位数。逐轮保留总秒数，系统支持时另列存储层读取量。开库计时由 CLI 报告，进程计数覆盖全程。不能把全程字节量当作开库独占的物理读取量，也不能从这一对照推断其他规模或卷的冷启动时间。
 
 [会话对照](compare_sessions.py)在汇总前检查进程计量脚本的摘要、平台的 CPU 计量来源、用户态与系统态秒数、流文件的长度合计。`medianCpuSeconds` 是各次用户态与系统态时间之和的中位数。`maxStreamFileBytes` 为流文件合计逻辑长度的最大值，另保留逐次明细。
+
+[离线复核](verify_sessions.py)直接读回 `summary.json` 和每一场的原始报告。支持从 `279816c` 起含 CPU 计数、流文件长度及计量脚本摘要的 v1 报告。早期同名 v1 缺少这些字段，不能按这套方法复核。使用与当时字节一致的 `disk_session.py` 和 `workload_process.py`。报告目录中只放这一轮的 JSON，不要改名或合并多轮。
+
+```bash
+python3 -m unittest discover -s tools/bench -p test_verify_sessions.py
+python3 tools/bench/verify_sessions.py session-pairs
+# 若原来先跑的是新版，以原候选为基线，交换两侧后重算
+python3 tools/bench/verify_sessions.py session-pairs --swap
+```
+
+复核程序按预定次序读取各场，重新生成输入、操作数和首帧预期字段，核对报告的版本、程序摘要、夹具、预算、计量来源与汇总。要求无标准错误输出。开库单位为毫秒，整场和 CPU 单位为秒。每列的 `medianRatio` 为两侧各取中位数后相除，`pairedRatio` 为逐对计算候选除以基线后取中位数。比值小于 1 表示候选更快。最慢比值并列时保留最早的轮次。基线中有零时，成对比值和最大比值的轮次留空，仍计入总对数。单独的中位数比只在分母为零时留空。
+
+报告仅含输出摘要，离线时无法重放逐帧检查，也不能只凭报告证明程序对应的源码。另行保全可信构建、原始夹具和完整记录。
 
 ## 九、按需查询的统计开销
 
