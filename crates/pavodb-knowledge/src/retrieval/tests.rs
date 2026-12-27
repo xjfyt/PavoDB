@@ -77,3 +77,64 @@ _:a <urn:p> _:b _:g .
     assert_eq!(out.rows, vec![vec![Value::String(expected)]]);
     Ok(())
 }
+
+#[test]
+fn community_partition_respects_graphs_edge_multiplicity_and_exact_budget() -> Result<()> {
+    // The same self-loops stay separate in h. Three distinct links join the pair in g.
+    let data = br#"<urn:a> <urn:p> <urn:a> <urn:g> .
+<urn:b> <urn:p> <urn:b> <urn:g> .
+<urn:a> <urn:p> <urn:b> <urn:g> .
+<urn:a> <urn:q> <urn:b> <urn:g> .
+<urn:a> <urn:r> <urn:b> <urn:g> .
+<urn:a> <urn:p> <urn:a> <urn:h> .
+<urn:b> <urn:p> <urn:b> <urn:h> .
+<urn:a> <urn:p> <urn:b> <urn:h> .
+<urn:a> <urn:p> "shared"@en .
+<urn:b> <urn:p> "shared"@en ."#;
+    let setup = Budget::default();
+    let doc = Document::parse_rdf(Format::NQuads, data, None, &setup)?;
+    let origin = Origin {
+        dataset: "d".into(),
+        system: "s".into(),
+        document: "pairs".into(),
+    };
+    let mut batch = Batch::new("links", 1);
+    batch.revisions.push(Revision {
+        origin: origin.clone(),
+        revision: 1,
+        body: Some(doc),
+    });
+    batch.access.push(Access {
+        origin,
+        revision: 1,
+        audience: Audience::Public,
+    });
+    let mut owner = Knowledge::memory("communities")?;
+    owner.append(batch, &setup)?;
+    let view = View {
+        principal: "guest".into(),
+        valid_at: 1,
+        known_at: 1,
+    };
+    let inference = owner.infer(&view, &RuleSet::rdfs(), &setup)?;
+    let partition = |b: &Budget| communities::partition(&inference, b);
+    let (metered, usage) = Budget::default().metered();
+    let group = |graph: Option<&str>, members: &[&str]| Community {
+        graph: graph.map(str::to_owned),
+        members: members.iter().map(|&s| s.to_owned()).collect(),
+    };
+    let expected = [
+        group(None, &["<urn:a>"]),
+        group(None, &["<urn:b>"]),
+        group(Some("<urn:g>"), &["<urn:a>", "<urn:b>"]),
+        group(Some("<urn:h>"), &["<urn:a>"]),
+        group(Some("<urn:h>"), &["<urn:b>"]),
+    ];
+    assert_eq!(partition(&metered)?, expected);
+    let (steps, bytes) = usage.used();
+    assert_eq!(partition(&Budget::new(steps, bytes))?, expected);
+    for b in [Budget::new(steps - 1, bytes), Budget::new(steps, bytes - 1)] {
+        assert_eq!(partition(&b).unwrap_err().stage, "budget");
+    }
+    Ok(())
+}

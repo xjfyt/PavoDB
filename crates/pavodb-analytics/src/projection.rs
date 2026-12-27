@@ -8,6 +8,11 @@ pub struct ArcEdge {
     pub weight: f64,
 }
 
+// Shared with algorithms that accept already numbered, unfiltered inputs.
+pub(super) const NODE_BYTES: usize =
+    2 * size_of::<Vec<ArcEdge>>() + size_of::<u64>() + size_of::<&Value>();
+pub(super) const ARC_BYTES: usize = 2 * size_of::<ArcEdge>();
+
 #[derive(Debug)]
 pub struct Projection<'a> {
     pub graph: &'a Graph,
@@ -104,9 +109,7 @@ impl<'a> Projection<'a> {
         for (&id, v) in &graph.nodes {
             budget.tick(1)?;
             if include(v, &node_labels, instant)? {
-                budget.charge(
-                    2 * size_of::<Vec<ArcEdge>>() + size_of::<u64>() + size_of::<&Value>(),
-                )?;
+                budget.charge(NODE_BYTES)?;
                 ids.push(id);
                 nodes.push(v);
             }
@@ -139,7 +142,7 @@ impl<'a> Projection<'a> {
                     })?
             };
             let mut pair = |from: usize, to: usize| -> Result<()> {
-                budget.charge(2 * size_of::<ArcEdge>())?;
+                budget.charge(ARC_BYTES)?;
                 if !adjacency {
                     return Ok(());
                 }

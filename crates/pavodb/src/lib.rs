@@ -17,6 +17,9 @@ pub use index::{IndexBuildTiming, SearchIndex};
 mod bulk;
 mod import;
 mod json_input;
+#[cfg(feature = "analytics")]
+#[doc(hidden)]
+pub use bulk::louvain_by_key;
 pub use bulk::{BulkEdge, BulkIds, BulkNode};
 pub use import::{
     DiskImport, ImportBatch, ImportBatchPreview, ImportMode, ImportRejection, ImportReport,

@@ -2,12 +2,26 @@
 use super::*;
 
 type Matrix = Vec<BTreeMap<usize, f64>>;
+const DEFAULT_ROUNDS: usize = 50;
+const LOUVAIN_COLUMNS: &[&str] = &[
+    "nodeId",
+    "communityId",
+    "size",
+    "modularity",
+    "levels",
+    "iterations",
+    "converged",
+];
 
 fn add(matrix: &mut Matrix, i: usize, j: usize, w: f64, budget: &Budget) -> Result<()> {
-    let value = matrix[i].entry(j).or_default();
-    if *value == 0.0 {
-        budget.charge(96)?;
-    }
+    use std::collections::btree_map::Entry;
+    let value = match matrix[i].entry(j) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            budget.charge(96)?;
+            entry.insert(0.0)
+        }
+    };
     *value += w;
     if !value.is_finite() {
         return Err(invalid("sum of community weights overflowed"));
@@ -17,20 +31,22 @@ fn add(matrix: &mut Matrix, i: usize, j: usize, w: f64, budget: &Budget) -> Resu
 
 // Each physical relationship contributes two symmetric entries, even a loop.
 // On an undirected projection each non-loop already has a reverse arc.
-fn matrix(g: &Projection<'_>, budget: &Budget) -> Result<Matrix> {
-    let mut result = vec![BTreeMap::new(); g.ids.len()];
+fn matrix(
+    n: usize,
+    directed: bool,
+    edges: impl Iterator<Item = (usize, usize, f64)>,
+    budget: &Budget,
+) -> Result<Matrix> {
+    let mut result = vec![BTreeMap::new(); n];
     let mut total = 0.0;
-    for (i, edges) in g.adj.iter().enumerate() {
-        for edge in edges {
-            budget.tick(1)?;
-            let j = edge.to;
-            if edge.weight == 0.0 || (!g.directed && i > j) {
-                continue;
-            }
-            add(&mut result, i, j, edge.weight, budget)?;
-            add(&mut result, j, i, edge.weight, budget)?;
-            total += 2.0 * edge.weight;
+    for (i, j, weight) in edges {
+        budget.tick(1)?;
+        if weight == 0.0 || (!directed && i > j) {
+            continue;
         }
+        add(&mut result, i, j, weight, budget)?;
+        add(&mut result, j, i, weight, budget)?;
+        total += 2.0 * weight;
     }
     if !total.is_finite() {
         return Err(invalid("sum of community weights overflowed"));
@@ -48,17 +64,69 @@ fn matrix(g: &Projection<'_>, budget: &Budget) -> Result<Matrix> {
     Ok(result)
 }
 
+/// Run default Louvain on nodes `0..n` and directed, unit-weight edges.
+/// Loops and parallel edges each contribute once. Returns the minimum zero-based
+/// member index of each node's community in input node order, and convergence.
+/// Charges the same projection and seven-column output as `algo.louvain({})`.
+pub fn louvain_unweighted(
+    n: usize,
+    edges: &[(usize, usize)],
+    budget: &Budget,
+) -> Result<(Vec<usize>, bool)> {
+    budget.check()?;
+    // Bill the unfiltered projection before allocating any matrix rows.
+    if n > isize::MAX as usize / projection::NODE_BYTES {
+        return Err(Error::new(
+            "budget",
+            "projection exceeds addressable memory",
+        ));
+    }
+    // Keep the first exhausted resource and the charge up to that point
+    // consistent with Projection::build, even if both limits are tight.
+    for _ in 0..n {
+        budget.tick(1)?;
+        budget.charge(projection::NODE_BYTES)?;
+    }
+    for &(i, j) in edges {
+        budget.tick(1)?;
+        if i >= n || j >= n {
+            return Err(invalid("edge endpoint outside 0..n"));
+        }
+        budget.charge(projection::ARC_BYTES)?;
+    }
+    charge_workspace(n, budget)?;
+    let arcs = edges.iter().map(|&(i, j)| (i, j, 1.0));
+    let graph = matrix(n, true, arcs, budget)?;
+    let mut result = louvain(graph, DEFAULT_ROUNDS, &Props::new(), budget)?;
+    charge_groups(n, LOUVAIN_COLUMNS, budget)?;
+    let mut minimum = vec![usize::MAX; n];
+    for (i, &class) in result.owner.iter().enumerate() {
+        budget.tick(1)?;
+        minimum[class] = minimum[class].min(i);
+    }
+    for class in &mut result.owner {
+        budget.tick(1)?;
+        *class = minimum[*class];
+    }
+    budget.check()?;
+    Ok((result.owner, result.converged))
+}
+
 pub(super) fn detect(
     name: &str,
     g: &Projection<'_>,
     opts: &Props,
     budget: &Budget,
 ) -> Result<Output> {
-    let rounds = limit(opts, "maxIterations", 50, 1000)?;
-    let mut graph = matrix(g, budget)?;
-    let n = graph.len();
-    let mut owner: Vec<_> = (0..n).collect();
+    let rounds = limit(opts, "maxIterations", DEFAULT_ROUNDS, 1000)?;
+    let edges = g
+        .adj
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| row.iter().map(move |edge| (i, edge.to, edge.weight)));
+    let graph = matrix(g.ids.len(), g.directed, edges, budget)?;
     if name == "algo.label_propagation" {
+        let mut owner: Vec<_> = (0..graph.len()).collect();
         let (iterations, stable) = propagate(&graph, &mut owner, rounds, budget)?;
         return groups(
             g,
@@ -69,6 +137,31 @@ pub(super) fn detect(
         );
     }
 
+    let result = louvain(graph, rounds, opts, budget)?;
+    groups(
+        g,
+        &result.owner,
+        LOUVAIN_COLUMNS,
+        &[
+            json!(result.quality),
+            json!(result.levels),
+            json!(result.iterations),
+            json!(result.converged),
+        ],
+        budget,
+    )
+}
+
+struct Louvain {
+    owner: Vec<usize>,
+    quality: f64,
+    levels: usize,
+    iterations: usize,
+    converged: bool,
+}
+
+fn louvain(mut graph: Matrix, rounds: usize, opts: &Props, budget: &Budget) -> Result<Louvain> {
+    let mut owner: Vec<_> = (0..graph.len()).collect();
     let max_levels = limit(opts, "maxLevels", 10, 64)?;
     let resolution = number(opts, "resolution", 1.0)?;
     if !resolution.is_finite() || resolution <= 0.0 || resolution > 1_000_000.0 {
@@ -94,26 +187,13 @@ pub(super) fn detect(
         }
         graph = contract(&graph, &class, count, budget)?;
     }
-    groups(
-        g,
-        &owner,
-        &[
-            "nodeId",
-            "communityId",
-            "size",
-            "modularity",
-            "levels",
-            "iterations",
-            "converged",
-        ],
-        &[
-            json!(quality),
-            json!(levels),
-            json!(iterations),
-            json!(converged),
-        ],
-        budget,
-    )
+    Ok(Louvain {
+        owner,
+        quality,
+        levels,
+        iterations,
+        converged,
+    })
 }
 
 // Exclude self votes. Current label wins exact ties. Otherwise the smallest

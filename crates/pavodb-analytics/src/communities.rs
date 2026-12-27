@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 mod partition;
+pub use partition::louvain_unweighted;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,11 @@ pub const NAMES: &[&str] = &[
     "algo.recommend_links",
 ];
 
+fn charge_workspace(n: usize, budget: &Budget) -> Result<()> {
+    budget.tick(n)?;
+    budget.charge(n.saturating_mul(96))
+}
+
 pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Result<Output> {
     let accepted: &[&str] = match name {
         "algo.label_propagation" => &["maxIterations"],
@@ -34,9 +40,7 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
     if !weighted && opts.contains_key("weight") {
         return Err(invalid("this procedure requires an unweighted projection"));
     }
-    let n = g.ids.len();
-    budget.tick(n)?;
-    budget.charge(n.saturating_mul(96))?;
+    charge_workspace(g.ids.len(), budget)?;
     if weighted {
         return partition::detect(name, g, opts, budget);
     }
@@ -58,6 +62,10 @@ pub fn run(name: &str, g: &Projection<'_>, opts: &Props, budget: &Budget) -> Res
     }
 }
 
+fn charge_groups(n: usize, cols: &[&str], budget: &Budget) -> Result<()> {
+    budget.charge(n.saturating_mul(32 + cols.len() * size_of::<Value>()))
+}
+
 // Report minimum original identity, never an internal index or a transient label.
 fn groups(
     g: &Projection<'_>,
@@ -67,7 +75,7 @@ fn groups(
     budget: &Budget,
 ) -> Result<Output> {
     let n = classes.len();
-    budget.charge(n.saturating_mul(32 + cols.len() * size_of::<Value>()))?;
+    charge_groups(n, cols, budget)?;
     let mut sizes = vec![0usize; n];
     let mut keys = vec![u64::MAX; n];
     for (&id, &class) in g.ids.iter().zip(classes) {

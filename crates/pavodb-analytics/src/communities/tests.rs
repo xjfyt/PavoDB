@@ -190,6 +190,89 @@ fn louvain_modularity_handles_loops_resolution_and_no_edges() -> Result<()> {
 }
 
 #[test]
+fn numbered_louvain_matches_graph_results_and_quota() -> Result<()> {
+    fn compare(n: usize, edges: &[(usize, usize)]) -> Result<()> {
+        // The fixture gives nodes 1-based physical IDs and non-unit edge properties.
+        // Default Louvain ignores those properties.
+        let links: Vec<_> = edges
+            .iter()
+            .map(|&(i, j)| (i as u64 + 1, j as u64 + 1, 9.0))
+            .collect();
+        let g = graph(n as u64, &links)?;
+        let (old, usage) = Budget::default().metered();
+        let rows = crate::call("algo.louvain", &g, &Props::new(), &old)?.rows;
+        let (steps, bytes) = usage.used();
+        let (exact, measured) = Budget::new(steps, bytes).metered();
+        let (labels, converged) = louvain_unweighted(n, edges, &exact)?;
+        assert_eq!(measured.used(), (steps, bytes));
+        assert_eq!(rows.len(), n);
+        assert_eq!(labels.len(), n);
+        assert_eq!(converged, rows.iter().all(|row| row[6] == true));
+        for (i, (row, label)) in rows.iter().zip(labels).enumerate() {
+            assert_eq!(row[0], i + 1);
+            assert_eq!(row[1], label + 1);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        for (work, size) in [
+            (1, bytes),
+            (steps, 0),
+            (1, 0),
+            (steps - 1, bytes),
+            (steps, bytes - 1),
+        ] {
+            let quota = || Budget::new(work, size);
+            let expected = crate::call("algo.louvain", &g, &Props::new(), &quota()).unwrap_err();
+            assert_eq!(expected.stage, "budget");
+            assert_eq!(
+                louvain_unweighted(n, edges, &quota()).unwrap_err(),
+                expected
+            );
+        }
+        Ok(())
+    }
+    compare(0, &[])?;
+    compare(3, &[])?;
+    compare(3, &[(1, 1), (0, 1), (0, 0), (0, 1), (0, 1)])?;
+    compare(8, &[(5, 3), (3, 4), (4, 5), (0, 2), (2, 1), (1, 0), (6, 6)])?;
+    let mut seed = 42_u32;
+    for n in [1, 2, 5, 11, 17, 31, 47, 64] {
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let edges: Vec<_> = (0..4 * n).map(|_| (next(), next())).collect();
+        compare(n, &edges)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn numbered_louvain_checks_inputs_before_materialization() {
+    for edge in [(0, 2), (2, 0), (usize::MAX, 1)] {
+        assert_eq!(
+            louvain_unweighted(2, &[edge], &Budget::default())
+                .unwrap_err()
+                .stage,
+            "bind"
+        );
+    }
+    assert_eq!(
+        louvain_unweighted(usize::MAX, &[], &Budget::new(usize::MAX, usize::MAX))
+            .unwrap_err()
+            .stage,
+        "budget"
+    );
+    let cancelled = Budget::default();
+    cancelled.cancel();
+    assert_eq!(
+        louvain_unweighted(0, &[], &cancelled).unwrap_err().stage,
+        "cancelled"
+    );
+}
+
+#[test]
 fn invalid_parameters_and_exhausted_budget_produce_no_partial_results() -> Result<()> {
     let g = graph(3, &[(1, 2, 1.), (2, 3, 1.)])?;
     for opts in [

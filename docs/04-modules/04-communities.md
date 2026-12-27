@@ -2,7 +2,7 @@
 
 > **对应代码** — [连通性与局部结构](../../crates/pavodb-analytics/src/communities.rs) · [加权社区划分](../../crates/pavodb-analytics/src/communities/partition.rs) · [回归用例](../../crates/pavodb-analytics/src/communities/tests.rs)
 > **维护提示** — 变更权重、方向、平局处理、迭代上限或列名时更新
-> **最后验证** — 2026-12-19（代码复核，运行结果以集中验证记录为准）
+> **最后验证** — 2026-12-27
 
 ## 一、按任务选择
 
@@ -27,6 +27,10 @@
 - 标签传播在同一轮内即时更新，最高票并列先保留原标签，否则取最小候选标签。Louvain 按节点尝试迁移到相邻社区或独立成组。每层收敛后将社区收缩为下一层节点，最终映射回原图。两种方法都不能保证全局最优。
 - `maxIterations` 默认 50，范围 1–1000，控制每层的扫描轮数。Louvain 的 `maxLevels` 默认 10，范围 1–64。`resolution` 默认 1，必须大于 0 且不超过 1000000，增大时提高大社区的惩罚。模块度按全图计算，零总权重时取 0。每行的轮数和收敛状态对应整个投影，达到上限仍未确认稳定会标记 `converged=false`。
 - 三角形、核分解和链接评分在无向简单图上执行。它们去除自环、合并平行边与反向边。节点度数为 d，参与三角形数为 t，局部聚类系数为 2t/(d(d−1))，度数小于 2 时取 0。选取 `core >= k` 的节点即可得到 k 核。
+
+[知识检索](12-knowledge-search.md)在每个图内按词项排序，用从 0 开始的编号直接构造权重矩阵。每条输入边的权重为 1，反向边、平行边和自环仍按上述规则累加。该内部入口与 `algo.louvain` 共用[矩阵归一化和多层迭代](../../crates/pavodb-analytics/src/communities/partition.rs)，只返回最小成员编号和收敛标记。它沿用完整投影与七列结果的预算。图上的通用过程和选项保持不变。
+
+[差分测试](../../crates/pavodb-analytics/src/communities/tests.rs)在相同编号下核对分组、收敛和限额。[主键投影测试](../../crates/pavodb/tests/louvain_keys.rs)另与临时建表及分批装载的结果、步数和字节对照。
 
 ## 三、链接评分与使用示例
 
