@@ -1,7 +1,6 @@
 //! Read a bound MATCH plan using owned records. The caller supplies a
 //! catalogue and fallible, budgeted readers from the same snapshot.
 use super::*;
-use std::borrow::Cow;
 
 fn unsupported() -> Error {
     Error::new(
@@ -33,21 +32,22 @@ pub enum StreamEvent {
 }
 
 struct Root<'a> {
-    label: String,
-    key: Cow<'a, Value>,
-    hops: Vec<Hop>,
+    label: &'a str,
+    key: &'a Value,
+    hops: Vec<Hop<'a>>,
 }
 
-struct Hop {
+struct Hop<'a> {
     direction: Direction,
-    label: Option<String>,
+    label: &'a Option<String>,
     edge_props: Props,
     // The terminal filter is applied once by the common projection plan.
-    intermediate: Option<(Option<String>, Props)>,
+    intermediate: Option<(&'a Option<String>, Props)>,
 }
 
 /// A pre-bound, validated stream plan shared by explanation and execution.
-/// Compiling normalizes the owned statement to its terminal node pattern.
+/// Compiling borrows the statement. A later call can bind the same syntax
+/// to different parameters and a different catalogue.
 pub struct StreamMatch<'a> {
     plan: Plan<'a>,
     target: &'a NodePattern,
@@ -62,27 +62,32 @@ pub struct StreamMatch<'a> {
 
 impl<'a> StreamMatch<'a> {
     pub fn compile(
-        stmt: &'a mut Statement,
+        stmt: &'a Statement,
         catalogue: &'a Graph,
         params: &'a Params,
         budget: &Budget,
     ) -> Result<Self> {
         budget.check()?;
-        let root = take_hops(stmt, catalogue, params, budget)?;
         let Statement::Query(clauses) = stmt else {
             return Err(unsupported());
         };
-        let plan = select(clauses, Source::Stream(params)).ok_or_else(unsupported)?;
-        let Clause::Match {
-            patterns, filter, ..
-        } = &clauses[0]
+        let [
+            Clause::Match {
+                patterns,
+                optional: false,
+                filter,
+            },
+            Clause::Return(_),
+        ] = clauses.as_slice()
         else {
             return Err(unsupported());
         };
-        let target = &patterns[0].start;
-        if !patterns[0].hops.is_empty() || matches!(&plan.scan, Scan::Edges(_)) {
+        let [pattern] = patterns.as_slice() else {
             return Err(unsupported());
-        }
+        };
+        let root = compile_root(pattern, catalogue, params, budget)?;
+        let target = pattern.hops.last().map_or(&pattern.start, |(_, end)| end);
+        let plan = select(clauses, Source::Stream(params, target)).ok_or_else(unsupported)?;
         if !plan.projection.order.is_empty() && plan.projection.limit.is_none() {
             return Err(Error::new("unsupported", "disk ORDER BY requires LIMIT"));
         }
@@ -119,7 +124,7 @@ impl<'a> StreamMatch<'a> {
 
     fn primary(&self) -> Option<(&str, &Value)> {
         if let Some(root) = &self.root {
-            return Some((&root.label, &root.key));
+            return Some((root.label, root.key));
         }
         let label = self.target.label.as_deref()?;
         let pk = self.graph.tables.get(label)?.primary_key.as_deref()?;
@@ -254,7 +259,7 @@ impl<'a> StreamMatch<'a> {
             .as_ref()
             .and_then(|r| r.hops.get(depth))
             .is_some_and(|h| {
-                compatible(edge, &h.label, &h.edge_props)
+                compatible(edge, h.label, &h.edge_props)
                     && h.intermediate
                         .as_ref()
                         .is_none_or(|(label, props)| compatible(node, label, props))
@@ -428,7 +433,7 @@ impl<'a> StreamMatch<'a> {
 /// primary key. Both readers must share the catalogue's snapshot. The latter
 /// supplies checked (edge, neighbor) pairs in ascending edge identity order.
 pub fn read_match_stream<I, J>(
-    mut stmt: Statement,
+    stmt: Statement,
     catalogue: &Graph,
     params: &Params,
     budget: &Budget,
@@ -439,7 +444,7 @@ where
     I: Iterator<Item = Result<Value>>,
     J: Iterator<Item = Result<(Value, Value)>>,
 {
-    let plan = StreamMatch::compile(&mut stmt, catalogue, params, budget)?;
+    let plan = StreamMatch::compile(&stmt, catalogue, params, budget)?;
     if let Some(root) = &plan.root {
         // The legacy callback accepts only the first (primary-key) root.
         let [step] = root.hops.as_slice() else {
@@ -447,59 +452,37 @@ where
         };
         return plan.project(budget, || {
             Ok(
-                neighbors(&root.label, &root.key, step.direction)?.filter_map(
-                    |entry| match entry {
-                        Ok((edge, node)) => plan.accepts_hop(0, &edge, &node).then_some(Ok(node)),
-                        Err(e) => Some(Err(e)),
-                    },
-                ),
+                neighbors(root.label, root.key, step.direction)?.filter_map(|entry| match entry {
+                    Ok((edge, node)) => plan.accepts_hop(0, &edge, &node).then_some(Ok(node)),
+                    Err(e) => Some(Err(e)),
+                }),
             )
         });
     }
     plan.project(budget, || nodes(plan.primary()))
 }
 
-// Normalize only the bound plan we own. Its remaining node recognizer rejects
-// predicates, sort keys and projections referring to removed variables.
-fn take_hops<'a>(
-    stmt: &mut Statement,
+// Validate the entire path before asking the node recognizer to compile
+// filters, projections and sort keys for just its terminal node.
+fn compile_root<'a>(
+    pattern: &'a Pattern,
     catalogue: &Graph,
     params: &'a Params,
     budget: &Budget,
 ) -> Result<Option<Root<'a>>> {
-    let Statement::Query(clauses) = stmt else {
-        return Ok(None);
-    };
-    let [
-        Clause::Match {
-            patterns,
-            optional: false,
-            ..
-        },
-        Clause::Return(_),
-    ] = clauses.as_mut_slice()
-    else {
-        return Ok(None);
-    };
-    let [pattern] = patterns.as_mut_slice() else {
-        return Ok(None);
-    };
     if pattern.hops.is_empty() {
         return Ok(None);
     }
     if pattern.var.is_some() || pattern.hops.len() > 2 {
         return Err(unsupported());
     }
-    let mut names = std::collections::BTreeSet::new();
-    names.extend(pattern.start.var.as_deref());
+    // At most three node and two relationship variables.
+    let mut names = [None; 5];
+    names[0] = pattern.start.var.as_deref();
+    let mut next = 1;
     for (rel, node) in &pattern.hops {
         if rel.range.is_some()
             || rel.direction == Direction::Both
-            || rel
-                .var
-                .iter()
-                .chain(&node.var)
-                .any(|name| !names.insert(name.as_str()))
             || rel
                 .props
                 .iter()
@@ -508,38 +491,47 @@ fn take_hops<'a>(
         {
             return Err(unsupported());
         }
+        for name in rel.var.iter().chain(&node.var) {
+            let name = Some(name.as_str());
+            if names[..next].contains(&name) {
+                return Err(unsupported());
+            }
+            names[next] = name;
+            next += 1;
+        }
     }
-    let mut chain = std::mem::take(&mut pattern.hops);
-    let (last, end) = chain.pop().ok_or_else(unsupported)?;
-    let root = std::mem::replace(&mut pattern.start, end);
-    let label = root.label.ok_or_else(unsupported)?;
-    let [(name, expr)] = <[_; 1]>::try_from(root.props).map_err(|_| unsupported())?;
+    let root = &pattern.start;
+    let label = root.label.as_deref().ok_or_else(unsupported)?;
+    let [(name, expr)] = root.props.as_slice() else {
+        return Err(unsupported());
+    };
     if catalogue
         .tables
-        .get(&label)
+        .get(label)
         .and_then(|s| s.primary_key.as_ref())
-        != Some(&name)
+        != Some(name)
     {
         return Err(unsupported());
     }
     let key = match expr {
-        Expr::Literal(v) => Cow::Owned(v),
-        Expr::Param(k) => Cow::Borrowed(params.get(&k).ok_or_else(unsupported)?),
+        Expr::Literal(v) => v,
+        Expr::Param(k) => params.get(k).ok_or_else(unsupported)?,
         _ => return Err(unsupported()),
     };
-    let mut hops = Vec::new();
-    let step = |rel: RelPattern, intermediate| -> Result<Hop> {
-        Ok(Hop {
+    let mut hops = Vec::with_capacity(pattern.hops.len());
+    for (index, (rel, node)) in pattern.hops.iter().enumerate() {
+        let intermediate = if index + 1 < pattern.hops.len() {
+            let props = expr::props_with_budget(&node.props, &Row::new(), params, budget)?;
+            Some((&node.label, props))
+        } else {
+            None
+        };
+        hops.push(Hop {
             direction: rel.direction,
-            label: rel.label,
+            label: &rel.label,
             edge_props: expr::props_with_budget(&rel.props, &Row::new(), params, budget)?,
             intermediate,
-        })
-    };
-    if let Some((first, middle)) = chain.pop() {
-        let props = expr::props_with_budget(&middle.props, &Row::new(), params, budget)?;
-        hops.push(step(first, Some((middle.label, props)))?);
+        });
     }
-    hops.push(step(last, None)?);
     Ok(Some(Root { label, key, hops }))
 }

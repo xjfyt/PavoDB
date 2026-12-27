@@ -70,6 +70,52 @@ fn rows(graph: &Graph, q: &str) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn stream_compilation_preserves_the_full_path_and_scopes_projection_to_its_end() -> Result<()> {
+    use pavodb_execution::{StreamAccess, StreamMatch};
+    let graph = cycles();
+    let prefix = "MATCH (a:V {id:$k})-[e:E {w:$w}]->(b:V {id:102})<-[f:E]-(c:V)";
+    let stmt = parse(&format!("{prefix} RETURN c.id"))?;
+    let original = stmt.clone();
+    let budget = Budget::default();
+    for k in [101, 103] {
+        let params = props(json!({"k":k,"w":k-100}));
+        let bound = plan(&stmt, &graph, &params)?;
+        let stream = StreamMatch::compile(&bound, &graph, &params, &budget)?;
+        assert!(
+            matches!(stream.access(std::iter::empty()),StreamAccess::Primary("V",key) if key == &json!(k))
+        );
+        assert_eq!(stream.direction(0), Some(Direction::Out));
+        assert_eq!(stream.direction(1), Some(Direction::In));
+        assert!(stream.accepts_hop(
+            0,
+            &json!({"_label":"E","w":k-100}),
+            &json!({"_label":"V","id":102})
+        ));
+        assert!(!stream.accepts_hop(
+            0,
+            &json!({"_label":"E","w":1}),
+            &json!({"_label":"V","id":101})
+        ));
+        assert_eq!(*bound, original);
+        assert_eq!(stmt, original);
+        for invalid in [
+            "RETURN a.id",
+            "RETURN b.id",
+            "RETURN e.w",
+            "RETURN count(f)",
+        ] {
+            let bad = parse(&format!("{prefix} {invalid}"))?;
+            let bound = plan(&bad, &graph, &params)?;
+            assert!(
+                matches!(StreamMatch::compile(&bound,&graph,&params,&budget), Err(e) if e.stage=="unsupported"),
+                "{invalid}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn dead_ends_and_rejected_targets_never_copy_wide_prefixes() {
     let mut g = graph(128);
     g.insert_node(

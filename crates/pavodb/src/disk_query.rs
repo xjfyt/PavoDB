@@ -5,7 +5,6 @@ use crate::{
 use pavodb_contracts::Direction;
 use pavodb_execution::{StreamAccess, StreamMatch};
 use pavodb_language::Parsed;
-use std::borrow::Cow;
 use std::path::Path;
 
 mod profile;
@@ -85,18 +84,15 @@ impl SnapshotQuery<'_> {
         if parsed.is_write() {
             return Err(Error::new("transaction", "read-only disk query"));
         }
-        let Parsed::Single(mut stmt) = parsed else {
+        let Parsed::Single(stmt) = parsed else {
             return Err(Error::new(
                 "unsupported",
                 "disk query does not support UNION",
             ));
         };
         let graph = self.0.catalogue();
-        if let Cow::Owned(expanded) = pavodb_binder::plan_with_budget(&stmt, graph, params, budget)?
-        {
-            stmt = expanded;
-        }
-        let plan = StreamMatch::compile(&mut stmt, graph, params, budget)?;
+        let bound = pavodb_binder::plan_with_budget(&stmt, graph, params, budget)?;
+        let plan = StreamMatch::compile(&bound, graph, params, budget)?;
         run(&plan, budget)
     }
 

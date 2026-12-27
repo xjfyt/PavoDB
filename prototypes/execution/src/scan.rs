@@ -36,7 +36,9 @@ enum Scan<'a> {
 }
 enum Source<'a> {
     Snapshot(&'a Graph, &'a Params),
-    Stream(&'a Params),
+    // Directed expansions have already been checked and will be consumed
+    // by the reader. Only the terminal node is in scope for this scan.
+    Stream(&'a Params, &'a NodePattern),
     Unknown,
 }
 fn select<'a>(clauses: &'a [Clause], source: Source<'a>) -> Option<Plan<'a>> {
@@ -54,16 +56,19 @@ fn select<'a>(clauses: &'a [Clause], source: Source<'a>) -> Option<Plan<'a>> {
     let [pat] = patterns.as_slice() else {
         return None;
     };
-    let start = &pat.start;
+    let (start, hops) = match source {
+        Source::Stream(_, target) => (target, &[][..]),
+        _ => (&pat.start, pat.hops.as_slice()),
+    };
     if pat.var.is_some()
-        || (!start.props.is_empty() && !matches!(source, Source::Stream(_)))
+        || (!start.props.is_empty() && !matches!(source, Source::Stream(..)))
         || p.distinct
         || p.filter.is_some()
     {
         return None;
     }
     let predicate = if let Some(filter) = filter {
-        if !pat.hops.is_empty() {
+        if !hops.is_empty() {
             return None;
         }
         // The in-memory planner delegates exact lookups to traversal.
@@ -74,7 +79,7 @@ fn select<'a>(clauses: &'a [Clause], source: Source<'a>) -> Option<Plan<'a>> {
             {
                 params
             }
-            Source::Stream(params) => params,
+            Source::Stream(params, _) => params,
             _ => return None,
         };
         Some(Predicate::compile(filter, start, params)?)
@@ -99,7 +104,7 @@ fn select<'a>(clauses: &'a [Clause], source: Source<'a>) -> Option<Plan<'a>> {
         let matches_var =
             |var: &Option<String>| matches!(arg,Expr::Var(v) if Some(v)==var.as_ref());
         let all = matches!(arg, Expr::Star) || matches_var(&start.var);
-        let scan = match pat.hops.as_slice() {
+        let scan = match hops {
             [] if all => Scan::Nodes(label),
             [] => {
                 let Expr::Property(v, key) = arg else {
@@ -125,7 +130,7 @@ fn select<'a>(clauses: &'a [Clause], source: Source<'a>) -> Option<Plan<'a>> {
         return plan(scan);
     }
     let var = start.var.as_ref()?;
-    if !pat.hops.is_empty()
+    if !hops.is_empty()
         || p.items.is_empty()
         || !p
             .items
