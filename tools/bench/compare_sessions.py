@@ -16,6 +16,9 @@ from workload_report import SIZES, exact, signature
 DRIVER = Path(__file__).with_name("disk_session.py")
 METER = Path(__file__).with_name("workload_process.py")
 SIDES = ("baseline", "candidate")
+# Windows 3.11 can use a 15.625 ms monotonic tick. Allow two ticks when
+# comparing the child clock with host process or wall-clock intervals.
+CLOCK_SLACK_SECONDS = 0.032
 
 
 def schedule(pairs):
@@ -51,6 +54,8 @@ def measure(report, build, driver, spec, counts):
     seconds = proc["seconds"]
     require(type(seconds) in (int, float) and 0 < seconds < 2**64,
             "invalid process duration")
+    require(elapsed / 1000 <= seconds + CLOCK_SLACK_SECONDS,
+            "open time exceeds process duration")
     peak = proc["peakRssBytes"]
     require(type(peak) is int and peak > 0, "invalid peak RSS")
     sample = dict(openMs=elapsed, seconds=seconds, peakRssBytes=peak)

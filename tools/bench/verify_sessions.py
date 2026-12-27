@@ -10,7 +10,7 @@ import re
 from statistics import median
 
 from bench import Failure, fingerprint, require
-from compare_sessions import DRIVER, METER, SIDES, measure, schedule, summarize
+from compare_sessions import CLOCK_SLACK_SECONDS, DRIVER, METER, SIDES, measure, schedule, summarize
 from disk_session import requests, transcript
 from result_json import read_object
 from workload_report import SIZES, exact, signature
@@ -54,7 +54,6 @@ def _plan(common):
 
 
 def _counters(report, length):
-    require(datetime.fromisoformat(report["utc"]).utcoffset() == timedelta(0), "invalid UTC")
     p = report["process"]
     exact(p["streamFileBytes"]["stdin"], length, "stdin length")
     exact(p["streamFileBytes"]["stderr"], 0, "diagnostic bytes")
@@ -114,6 +113,7 @@ def review(path, swap=False):
     names = {f"{i:02}-{s}.json" for i, s in order} | {"summary.json"}
     require({p.name for p in path.glob("*.json")} == names, "unexpected report set")
     grouped = {s: [] for s in SIDES}
+    previous = None
     for saved, (pair, side) in zip(runs, order):
         # Only use the canonical schedule to locate the raw reports.
         name = f"{pair:02}-{side}.json"
@@ -124,6 +124,16 @@ def review(path, swap=False):
         exact(actual, common, f"{name} context")
         exact(saved, dict(pair=pair, side=side, report=name, **sample), f"{name} measurement")
         _counters(raw, length)
+        # Each driver timestamps its report before launching the measured child.
+        # The next driver starts only after that child has been reaped.
+        started = datetime.fromisoformat(raw["utc"])
+        require(started.utcoffset() == timedelta(0), "invalid UTC")
+        if previous is not None:
+            last_start, duration = previous
+            gap = (started - last_start).total_seconds()
+            require(gap > 0 and gap + CLOCK_SLACK_SECONDS >= duration,
+                    f"out-of-order or overlapping runs: {name}")
+        previous = (started, sample["seconds"])
         grouped[side].append(sample)
     exact(summary["summary"], summarize(runs), "summary")
     # Swap only after verifying the original order. The reciprocal of a median

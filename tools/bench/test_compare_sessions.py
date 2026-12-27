@@ -82,6 +82,14 @@ class AlternatingSessions(unittest.TestCase):
         self.assertTrue((self.args.out / "01-baseline.json").is_file())
         self.assertFalse((self.args.out / "summary.json").exists())
 
+    def test_open_time_must_fit_in_the_process_measurement(self):
+        # Even two coarse ticks cannot explain a 12 second open in a 1 second run.
+        with self.assertRaisesRegex(Failure, "open time exceeds"):
+            self.drive(lambda r: r["initial"].update(openMs=12000))
+        self.assertEqual(self.order, ["a", "b"])
+        self.assertTrue((self.args.out / "01-candidate.json").is_file())
+        self.assertFalse((self.args.out / "summary.json").exists())
+
     def test_each_platform_requires_its_own_cpu_source(self):
         self.drive(system="Windows", cpu="GetProcessTimes")
         for i, (system, source) in enumerate([

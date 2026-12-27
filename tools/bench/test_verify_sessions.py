@@ -102,6 +102,27 @@ class ReviewSessions(unittest.TestCase):
         with self.assertRaises((Failure, ValueError, OSError, KeyError, TypeError)):
             review(root)
 
+    def test_start_times_must_follow_the_schedule_in_both_directions(self):
+        root = self.make(windows=True)
+        path = root / "01-candidate.json"
+        raw = json.loads(path.read_bytes())
+        for utc in ("2026-12-27T00:00:00+00:00", "2026-12-26T23:59:59+00:00",
+                    "2026-12-27T00:00:03+00:00", "2026-12-27T00:01:59+00:00",
+                    "2026-12-27T00:00:04"):
+            path.write_text(json.dumps(dict(raw, utc=utc)), encoding="utf-8")
+            for swap in (True, False):
+                with self.subTest(utc=utc, swap=swap), self.assertRaises(Failure):
+                    review(root, swap=swap)
+        # Coarse host clock. The previous child measured four seconds.
+        raw["utc"] = "2026-12-27T00:00:03.984375+00:00"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(review(root)["pairs"], 2)
+
+    def test_short_clock_discrepancy_is_tolerated(self):
+        root = self.make(windows=True, change=lambda r: r["initial"].update(
+            openMs=r["process"]["seconds"] * 1000 + 15.625))
+        self.assertEqual(review(root)["pairs"], 2)
+
     def test_missing_extra_and_duplicate_fields(self):
         root = self.make()
         path = root / "01-baseline.json"
