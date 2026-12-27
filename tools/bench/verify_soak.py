@@ -11,6 +11,7 @@ import sys
 DAY = 86_400
 MAX_LINE = 16_384
 MAX_GAP = 5
+STOPPED_EXIT = 3
 IDENTITY = ("started", "platform", "binarySha256", "requestedSeconds", "batch", "pauseSeconds")
 COUNTS = ("acknowledged", "cancelled", "disconnects", "backups")
 PEAKS = ("maxHandles", "maxPeakRssBytes", "maxDiskBytes")
@@ -62,8 +63,12 @@ def fields(row, previous):
         names.update((*RUN, *UNKNOWN, "wallSeconds", "cycle"))
     if row.get("status") == "fail":
         names.add("error")
+    if row.get("status") == "stopped":
+        require(version == 2 and row.get("stopReason") == "stop-file", "invalid stop")
+        names.add("stopReason")
     require(set(row) == names, "unexpected or missing fields")
-    require(row["status"] in ("running", "pass", "fail") and type(row["completed24h"]) is bool,
+    require(row["status"] in ("running", "pass", "fail", "stopped")
+            and type(row["completed24h"]) is bool,
             "invalid status")
     if previous is not None:
         require(previous["status"] == "running", "data after terminal record")
@@ -153,20 +158,24 @@ def validate(row, previous):
         wall = row["wallSeconds"]
         require(seconds(wall, 8 * DAY) and abs(elapsed - wall) <= MAX_GAP
                 and (not previous or wall >= previous["wallSeconds"]), "wall-clock discontinuity")
-    terminal = row["status"] == "pass"
-    require(row["completed24h"] == (terminal and elapsed >= requested >= DAY), "invalid 24h claim")
+    passed = row["status"] == "pass"
+    require(row["completed24h"] == (passed and elapsed >= requested >= DAY), "invalid 24h claim")
     keys = counts + DURATIONS
     if previous is None:
         require(all(row[k] == 0 for k in keys) and elapsed <= MAX_GAP and row.get("cycle") is None,
                 "invalid initial record")
         return
     delta = elapsed - previous["elapsedSeconds"]
-    if terminal:
-        require(0 <= delta <= MAX_GAP and elapsed >= requested and row["backups"] > 0
+    if passed or row["status"] == "stopped":
+        # A stop marker may appear partway through the pause after the last checked cycle.
+        remaining = max(0, requested - previous["elapsedSeconds"])
+        pause = 0 if passed else min(row["pauseSeconds"], remaining)
+        require(0 <= delta <= pause + MAX_GAP and row["backups"] > 0
                 and row.get("cycle") is None and all(row[k] == previous[k] for k in keys),
                 "premature or inconsistent completion")
-        if version == 2:
-            require(previous["elapsedSeconds"] >= requested, "target not met in the final cycle")
+        if passed:
+            require(elapsed >= requested and (version == 1 or remaining == 0),
+                    "target not met in the final cycle")
         return
     require(previous["elapsedSeconds"] < requested and delta > 0, "invalid cycle time")
     seq = previous["backups"] + 1
@@ -222,7 +231,7 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         print(json.dumps(dict(status="invalid", completed24h=False, reason=str(error))), file=sys.stderr)
         return 1
-    return {"pass": 0, "insufficient": 2}.get(result["status"], 1)
+    return {"pass": 0, "insufficient": 2, "stopped": STOPPED_EXIT}.get(result["status"], 1)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,93 @@ def check(data):
 
 
 class WriterReport(unittest.TestCase):
+    def test_cache_counts_follow_the_observed_statements_and_stabilize(self):
+        rows = records()
+        rows[0]["kind"] = "writer-cache-v1"
+        for i, sample in enumerate(rows[1:-1]):
+            n = 1 if not i else 2
+            sample["statementCache"] = dict(entries=n, misses=n, hits=[0, 16, 33][i],
+                                            evictions=0, skipped=0, bytes=1000*n,
+                                            maxEntries=16, maxBytes=2**20)
+        self.assertEqual(check(payload(rows))["statementCache"], rows[-2]["statementCache"])
+        for i, key, value in [(1, "misses", True), (1, "hits", 1), (2, "bytes", 999),
+                              (2, "hits", 17), (3, "bytes", 2001), (3, "evictions", 1),
+                              (3, "entries", 3), (3, "maxBytes", 10), (3, "skipped", 1)]:
+            altered = json.loads(json.dumps(rows))
+            altered[i]["statementCache"][key] = value
+            with self.assertRaises(ValueError):
+                check(payload(altered))
+        for invalid in [records()[0], dict(rows[0], kind="writer-cache-v2")]:
+            with self.assertRaises(ValueError):
+                check(payload([invalid, *rows[1:]]))
+        del rows[2]["statementCache"]
+        with self.assertRaises(ValueError):
+            check(payload(rows))
+
+    def test_stop_needs_one_complete_batch_and_confirmed_reopen(self):
+        head, first, sample, tail, closed = records()
+        stopped = dict(closed, kind="stopped", stopReason="stop-file", acknowledged=4,
+                       cancelled=4, exhausted=4, reopenedScore=life.INITIAL - 4)
+        result = check(payload([head, first, sample, stopped]))
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["elapsedSeconds"], 1)
+        self.assertEqual(result["acknowledged"], 4)
+        for bad in [
+                [head, first, dict(stopped, acknowledged=0, cancelled=0, exhausted=0,
+                                  reopenedScore=life.INITIAL)],
+                [head, first, sample, stopped, closed],
+                [head, first, sample, stopped, tail],
+                [head, first, sample, dict(stopped, reopenedScore=life.INITIAL)],
+                [head, first, sample, dict(stopped, acknowledged=3)],
+                [head, first, sample, dict(stopped, exitCode=-1)],
+                [head, first, sample, dict(stopped, stopReason="")],
+                [head, first, sample, dict(stopped, kind="closed")],
+                [head, first, sample, tail, dict(closed, kind="stopped")]]:
+            with self.assertRaises(ValueError):
+                check(payload(bad))
+        stop_late = dict(closed, kind="stopped", stopReason="stop-file")
+        self.assertEqual(check(payload([head, first, sample, tail, stop_late]))["status"], "stopped")
+
+    def test_stop_failure_and_missing_close_are_distinct(self):
+        r = records()
+        stopped = dict(r[-1], kind="stopped", stopReason="stop-file")
+        failed = {k: r[0][k] for k in ("runId", "writerPid")}
+        failed.update(kind="failed", error="RuntimeError")
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / "writer.jsonl"
+            args = ["--verify", "--cli", __file__, "--report", str(report)]
+            for ending, code, status in [([stopped], 3, "stopped"), ([failed], 1, "fail"),
+                                         ([], 1, "incomplete")]:
+                report.write_bytes(payload(r[:-1] + ending))
+                with patch.object(life, "fingerprint", return_value="b" * 64), \
+                        patch.object(life, "run", side_effect=AssertionError), \
+                        patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(life.main(args), code)
+                    self.assertEqual(json.loads(output.getvalue())["status"], status)
+            with self.assertRaises(SystemExit), patch("sys.stderr", new_callable=io.StringIO):
+                life.main(args + ["--stop-file", str(report)])
+        for bad in ([failed, stopped], [failed, failed], [dict(failed, error="")]):
+            with self.assertRaises(ValueError):
+                check(payload(r[:-1] + bad))
+
+    def test_stop_does_not_mask_failed_cleanup(self):
+        with tempfile.TemporaryDirectory() as root:
+            for code in (0, 1):
+                report = Path(root) / f"writer-{code}.jsonl"
+                with patch.object(life, "DiskSession") as session, patch.object(life, "seed"), \
+                        patch.object(life.soak, "verify"), \
+                        patch.object(life, "run_batches", return_value=(4, True)), \
+                        patch.object(life.soak, "verify_reader", side_effect=RuntimeError) as reader:
+                    writer = session.return_value.__enter__.return_value._proc
+                    writer.pid = 11
+                    writer.returncode = code
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        life.run(Path(__file__), report, 60, 1, 4)
+                    self.assertEqual(reader.call_count, int(code == 0))
+                with report.open("rb") as stream:
+                    result = life.verify(stream, life.fingerprint(Path(__file__)))
+                self.assertEqual(result["status"], "fail")
+
     def test_separate_first_last_and_high_water_values(self):
         summary = check(payload(records()))
         self.assertEqual(summary["samples"], 3)
@@ -116,6 +203,11 @@ class WriterReport(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 life.run(Path(__file__), path, 1, 1, 1)
             self.assertEqual(path.read_bytes(), b"keep")
+            output = Path(root) / "new"
+            for marker in (path, output):
+                with self.assertRaises(ValueError), patch.object(life, "seed", side_effect=AssertionError):
+                    life.run(Path(__file__), output, 1, 1, 1, stop_file=marker)
+                self.assertFalse(output.exists())
 
     def test_verify_mode_never_starts_cli(self):
         with tempfile.TemporaryDirectory() as root:
@@ -138,6 +230,44 @@ class WriterReport(unittest.TestCase):
                 result = life.verify(source, life.fingerprint(cli))
             self.assertGreaterEqual(result["acknowledged"], 2)
             self.assertGreaterEqual(result["elapsedSeconds"], 1)
+
+    @unittest.skipUnless(os.environ.get("PAVO_CLI") and sys.platform in ("win32", "linux"),
+                         "requires PAVO_CLI and native process counters")
+    def test_live_stop_during_first_write_finishes_batch_and_checks_data(self):
+        cli = Path(os.environ["PAVO_CLI"]).resolve(strict=True)
+        real_sample = life.soak.sample
+        for recovery in (True, False):
+            with self.subTest(recovery=recovery), tempfile.TemporaryDirectory() as root:
+                report, marker = Path(root) / "new.jsonl", Path(root) / "request"
+                args = ["--cli", str(cli), "--report", str(report), "--seconds", "10",
+                        "--batch", "2", "--stop-file", str(marker)]
+
+                def sample(proc):
+                    marker.touch(exist_ok=True)
+                    return real_sample(proc)
+
+                # The writer samples before batch 1 and the recovery drill after write 1.
+                with patch.object(life.soak, "sample", side_effect=sample), \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    if recovery:
+                        code = life.soak.main([*args, "--lost-receipt"])
+                    else:
+                        code = life.main([*args, "--statement-cache"])
+                    self.assertEqual(code, 3)
+                    summary = json.loads(out.getvalue())
+                self.assertEqual(summary["status"], "stopped")
+                self.assertEqual(summary["acknowledged"], 2)
+                self.assertTrue(marker.is_file())
+                if recovery:
+                    self.assertEqual(summary["backups"], 1)
+                    self.assertEqual(summary["unconfirmedOld"] + summary["unconfirmedNew"], 1)
+                    self.assertFalse(summary["completed24h"])
+                else:
+                    self.assertEqual(summary["samples"], 2)
+                    self.assertEqual(summary["cancelled"], 2)
+                    self.assertEqual(summary["exhausted"], 2)
+                    self.assertEqual(summary["statementCache"]["hits"], 8)
+                    self.assertEqual(summary["statementCache"]["misses"], 2)
 
 
 if __name__ == "__main__":

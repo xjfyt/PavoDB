@@ -62,6 +62,72 @@ def audit(rows):
 
 
 class SoakEvidence(unittest.TestCase):
+    def test_stop_is_a_checked_terminal_not_a_timing_pass(self):
+        a, b, c, _ = records()
+        end = dict(b, status="stopped", cycle=None, stopReason="stop-file",
+                   elapsedSeconds=120, wallSeconds=120)
+        self.assertEqual(audit([a, b, end])["status"], "stopped")
+        self.assertEqual(audit([a, b, end])["backups"], 1)
+        self.assertEqual(audit([a, b])["status"], "incomplete")
+        for bad in [
+                [a, dict(a, status="stopped", stopReason="stop-file")],
+                [a, b, end, c], [a, b, end, end], [a, b, dict(end, status="pass")],
+                [a, b, dict(end, cycle=b["cycle"])], [a, b, dict(end, completed24h=True)],
+                [a, b, dict(end, acknowledged=3)], [a, b, dict(end, unconfirmedOld=0)],
+                [a, b, dict(end, stopReason="")], [a, b, dict(end, maxHandles=11)],
+                [a, b, dict(end, elapsedSeconds=126, wallSeconds=126)]]:
+            with self.assertRaises(ValueError):
+                audit(bad)
+        a, b, *_ = records(legacy=True, lost=False)
+        with self.assertRaises(ValueError):
+            audit([a, b, dict(b, status="stopped", stopReason="stop-file")])
+
+    def test_stop_timing_uses_remaining_duration(self):
+        a, b, *_ = records(91)
+        end = dict(b, cycle=None, status="stopped", stopReason="stop-file",
+                   elapsedSeconds=96, wallSeconds=96)
+        self.assertEqual(audit([a, b, end])["status"], "stopped")
+        with self.assertRaises(ValueError):
+            audit([a, b, dict(end, elapsedSeconds=96.01, wallSeconds=96.01)])
+        # A stop arriving during the final cycle must not turn into a 24-hour pass.
+        rows = list(records(DAY))
+        rows[-1].update(status="stopped", stopReason="stop-file", completed24h=False)
+        self.assertEqual(audit(rows)["status"], "stopped")
+        self.assertFalse(audit(rows)["completed24h"])
+        rows[-1]["completed24h"] = True
+        with self.assertRaises(ValueError):
+            audit(rows)
+
+    def test_stop_marker_is_exclusive_and_only_observed(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            report = directory / "job.jsonl"
+            marker = directory / "停止 1"
+            with self.assertRaises(ValueError):
+                soak.prepare_stop_file(report, report)
+            with self.assertRaises(OSError):
+                soak.prepare_stop_file(directory / "missing" / "stop", report)
+            target = soak.prepare_stop_file(marker, report)
+            self.assertFalse(target.exists())
+            self.assertFalse(soak.wait_for_stop(target, 0))
+            with patch.object(soak.time, "sleep", side_effect=lambda _: marker.write_bytes(b"keep")) as nap:
+                self.assertTrue(soak.wait_for_stop(target, 60))
+                nap.assert_called_once_with(0.2)
+            self.assertTrue(soak.wait_for_stop(target, -1))
+            with self.assertRaises(ValueError):
+                soak.run(Path(__file__), report, 1, 1, 0, stop_file=marker)
+            self.assertEqual(marker.read_bytes(), b"keep")
+            self.assertFalse(report.exists())
+            with self.assertRaises(ValueError):
+                soak.wait_for_stop(directory, 1)
+
+    def test_marker_polls_do_not_shorten_wait(self):
+        with patch.object(soak, "stop_requested", return_value=False), \
+                patch.object(soak.time, "monotonic", side_effect=[4, 4, 4.25, 4.375]), \
+                patch.object(soak.time, "sleep") as nap:
+            self.assertFalse(soak.wait_for_stop(Path("unused"), 0.375))
+            self.assertEqual([c.args[0] for c in nap.call_args_list], [0.2, 0.125])
+
     def test_linux_peak_ignores_non_utf8_process_names(self):
         status = b"Name:\tgraph\xe5\x9b\nVmRSS:\t17 kB\nVmHWM:\t  513 kB\n"
         self.assertEqual(soak.linux_peak_rss(status), 513 * 1024)
@@ -152,6 +218,11 @@ class SoakEvidence(unittest.TestCase):
             args = [str(report), "--cli", str(binary)]
             self.assertEqual(main(args), 0)
             self.assertEqual(main(args + ["--require-24h"]), 2)
+            a, b, *_ = records()
+            end = dict(b, status="stopped", stopReason="stop-file", cycle=None)
+            report.write_bytes(encode([a, b, end]))
+            self.assertEqual(main(args), 3)
+            self.assertEqual(main(args + ["--require-24h"]), 3)
             binary.write_bytes(b"other")
             self.assertEqual(main(args), 1)
             report.write_bytes(encode(list(records())[:-1]))

@@ -56,66 +56,115 @@ def check_limits(seconds, interval, batch):
             and integer(batch, 1, 128), "invalid duration or load")
 
 
-def run(cli, report, seconds, interval, batch):
+def cache_sample(stats, revision, batches, previous):
+    # The initial ALL succeeds. Each write reuses it for cancellation and
+    # exhaustion, then reads POINT on two versions. Each batch ends with ALL.
+    keys = {"entries", "bytes", "hits", "misses", "skipped", "evictions", "maxEntries", "maxBytes"}
+    require(type(stats) is dict and set(stats) == keys and all(integer(v) for v in stats.values()),
+            "missing or malformed cache counters")
+    n = 2 if revision else 1
+    require(stats["maxEntries"] == 16 and stats["maxBytes"] == 2**20
+            and stats["entries"] == stats["misses"] == n
+            and stats["hits"] == 1 + 4 * revision + batches - n
+            and stats["skipped"] == stats["evictions"] == 0, "unexpected reuse or eviction")
+    require(0 < stats["bytes"] <= stats["maxBytes"]
+            and (previous is None or (stats["bytes"] > previous["bytes"] if batches == 1
+                                     else stats["bytes"] == previous["bytes"])),
+            "unexpected cache occupancy")
+    return stats
+
+
+def run_batches(db, proc, path, seconds, interval, batch, marker, record, statement_cache=False):
+    revision = 0
+    previous = None
+    while True:
+        require(db._proc is proc and proc.poll() is None, "writer replaced or stopped")
+        info = db.info()
+        require(info["revision"] == revision and info["audits"] == 1, "writer reopened")
+        handles, peak = soak.sample(proc)
+        require(handles > 0 and peak > 0, "missing process counters")
+        if revision:
+            elapsed, wall_elapsed = time.perf_counter_ns() - start, time.time_ns() - wall
+        else:
+            start, wall = time.perf_counter_ns(), time.time_ns()
+            elapsed = wall_elapsed = 0
+        extra = {}
+        if statement_cache:
+            previous = cache_sample(info.get("statementCache"), revision, revision // batch, previous)
+            extra["statementCache"] = previous
+        record(kind="sample", elapsedNs=elapsed, wallNs=wall_elapsed, **extra,
+               revision=revision, score=INITIAL - revision, handles=handles,
+               peakRssBytes=peak, fileBytes=path.stat().st_size)
+        if revision:
+            remaining_ns = seconds * SECOND - elapsed
+            stopped = soak.wait_for_stop(marker, min(interval, remaining_ns / SECOND))
+            if stopped or remaining_ns <= 0:
+                return revision, stopped
+        for _ in range(batch):
+            revision = exercise(db, revision)
+        soak.verify(db, INITIAL - revision, 0)
+
+
+def run(cli, report, seconds, interval, batch, *, stop_file=None, statement_cache=False):
     check_limits(seconds, interval, batch)
+    marker = soak.prepare_stop_file(stop_file, report)
     digest = fingerprint(cli)
-    with report.open("x", encoding="utf-8") as out, tempfile.TemporaryDirectory() as root:
-        path = Path(root) / "writer.pavo"
-        seed(cli, path)
+    with report.open("x", encoding="utf-8") as out:
         run_id = uuid.uuid4().hex
+        started = False
 
         def record(**fields):
             print(json.dumps(dict(runId=run_id, writerPid=proc.pid, **fields), allow_nan=False),
                   file=out, flush=True)
 
-        with DiskSession(path, cli=cli, write=True, profile_open=True) as db:
-            proc = db._proc
-            revision = 0
-            soak.verify(db, INITIAL, 0)
-            record(kind="writer-v1", cliSha256=digest, platform=platform.platform(), seconds=seconds,
-                   interval=interval, batch=batch, started=datetime.now(timezone.utc).isoformat())
-            while True:
-                require(db._proc is proc and proc.poll() is None, "writer replaced or stopped")
-                info = db.info()
-                require(info["revision"] == revision and info["audits"] == 1, "writer reopened")
-                handles, peak = soak.sample(proc)
-                require(handles > 0 and peak > 0, "missing process counters")
-                if revision:
-                    elapsed, wall_elapsed = time.perf_counter_ns() - start, time.time_ns() - wall
-                else:
-                    start, wall = time.perf_counter_ns(), time.time_ns()
-                    elapsed = wall_elapsed = 0
-                record(kind="sample", elapsedNs=elapsed, wallNs=wall_elapsed,
-                       revision=revision, score=INITIAL - revision, handles=handles,
-                       peakRssBytes=peak, fileBytes=path.stat().st_size)
-                if revision and elapsed >= seconds * SECOND:
-                    break
-                if revision:
-                    time.sleep(min(interval, seconds - elapsed / SECOND))
-                for _ in range(batch):
-                    revision = exercise(db, revision)
-                soak.verify(db, INITIAL - revision, 0)
-        require(proc.returncode == 0, "writer did not close normally")
-        require(fingerprint(cli) == digest, "CLI changed")
-        soak.verify_reader(cli, path, INITIAL - revision, 0)
-        record(kind="closed", exitCode=proc.returncode, reopenedScore=INITIAL - revision,
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "writer.pavo"
+                seed(cli, path)
+                with DiskSession(path, cli=cli, write=True, profile_open=True,
+                                 statement_cache=statement_cache) as db:
+                    proc = db._proc
+                    soak.verify(db, INITIAL, 0)
+                    kind = "writer-cache-v1" if statement_cache else "writer-v1"
+                    record(kind=kind, cliSha256=digest, platform=platform.platform(),
+                           seconds=seconds, interval=interval, batch=batch,
+                           started=datetime.now(timezone.utc).isoformat())
+                    started = True
+                    revision, stopped = run_batches(db, proc, path, seconds, interval, batch,
+                                                    marker, record, statement_cache)
+                require(proc.returncode == 0, "writer did not close normally")
+                require(fingerprint(cli) == digest, "CLI changed")
+                soak.verify_reader(cli, path, INITIAL - revision, 0)
+            stopped = stopped or soak.stop_requested(marker)
+        except BaseException as error:
+            if started:
+                record(kind="failed", error=type(error).__name__)
+            raise
+        end = (dict(kind="stopped", stopReason="stop-file") if stopped else dict(kind="closed"))
+        record(**end, exitCode=proc.returncode, reopenedScore=INITIAL - revision,
                acknowledged=revision, cancelled=revision, exhausted=revision)
+
+
+class IncompleteRun(ValueError):
+    """A valid prefix lacks a terminal record."""
 
 
 def verify(stream, digest):
     """Check one complete run, including the initial sample and clean close."""
     header = None
     samples = elapsed = last_wall = 0
-    closed = False
+    status = None
     counters = ("handles", "peakRssBytes", "fileBytes")
+    cache = None
     identity = {"runId", "writerPid", "kind"}
     for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
-        require(not closed and len(line) <= MAX_LINE and line.endswith(b"\n"), "extra or bad record")
+        require(status is None and len(line) <= MAX_LINE and line.endswith(b"\n"),
+                "extra or bad record")
         r = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
         require(type(r) is dict and identity <= r.keys() and integer(r["writerPid"], 1, 2**32 - 1),
                 "invalid writer identity")
         if header is None:
-            require(r["kind"] == "writer-v1" and set(r) == identity | {
+            require(r["kind"] in ("writer-v1", "writer-cache-v1") and set(r) == identity | {
                 "cliSha256", "platform", "seconds", "interval", "batch", "started"}, "bad header")
             require(isinstance(r["runId"], str) and re.fullmatch("[0-9a-f]{32}", r["runId"])
                     and isinstance(r["platform"], str) and r["platform"].strip()
@@ -128,16 +177,27 @@ def verify(stream, digest):
             continue
         require(r["runId"] == header["runId"] and r["writerPid"] == header["writerPid"],
                 "changed writer")
-        if r["kind"] == "closed":
+        if r["kind"] == "failed":
+            require(set(r) == identity | {"error"} and isinstance(r["error"], str) and r["error"],
+                    "invalid failure")
+            status, failure = "fail", r["error"]
+            continue
+        if r["kind"] in ("closed", "stopped"):
+            stopped = r["kind"] == "stopped"
+            reason = {"stopReason"} if stopped else set()
             keys = {"exitCode", "reopenedScore", "acknowledged", "cancelled", "exhausted"}
-            require(samples >= 2 and elapsed >= duration and set(r) == identity | keys
+            require(samples >= 2 and (stopped or elapsed >= duration)
+                    and set(r) == identity | keys | reason
+                    and (not stopped or r["stopReason"] == "stop-file")
                     and all(integer(r[k]) for k in keys) and r["exitCode"] == 0
                     and r["reopenedScore"] == INITIAL - revision
                     and r["acknowledged"] == r["cancelled"] == r["exhausted"] == revision,
                     "incomplete run or reopen")
-            closed = True
+            status = "stopped" if stopped else "pass"
             continue
         fields = {"elapsedNs", "wallNs", "revision", "score", *counters}
+        if header["kind"] == "writer-cache-v1":
+            cache = cache_sample(r.pop("statementCache", None), samples * header["batch"], samples, cache)
         require(r["kind"] == "sample" and set(r) == identity | fields
                 and all(integer(r[k]) for k in fields) and all(r[k] > 0 for k in counters),
                 "invalid sample")
@@ -162,11 +222,16 @@ def verify(stream, digest):
             maximum = {k: max(maximum[k], last[k]) for k in counters}
         elapsed, last_wall = r["elapsedNs"], r["wallNs"]
         samples += 1
-    require(closed, "no confirmed close")
-    return dict(status="pass", cliSha256=digest, platform=header["platform"], samples=samples,
+    require(header is not None, "empty report")
+    if status is None:
+        raise IncompleteRun("no confirmed close")
+    if status == "fail":
+        return dict(status=status, error=failure, samples=samples, cliSha256=digest)
+    extra = {"statementCache": cache} if cache is not None else {}
+    return dict(status=status, cliSha256=digest, platform=header["platform"], samples=samples,
                 elapsedSeconds=elapsed / SECOND, requestedSeconds=header["seconds"],
                 acknowledged=revision, cancelled=revision, exhausted=revision,
-                first=first, last=last, maximum=maximum)
+                first=first, last=last, maximum=maximum, **extra)
 
 
 def main(argv=None):
@@ -174,12 +239,15 @@ def main(argv=None):
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True, help="new JSONL file or input to --verify")
     parser.add_argument("--verify", action="store_true", help="read back only, without starting the CLI")
+    parser.add_argument("--statement-cache", action="store_true", help="check cache counts on every sample")
+    parser.add_argument("--stop-file", type=Path, help="create this new file to stop after a batch (exit 3)")
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--interval", type=int, help="seconds between batches (1-60, default 5)")
     parser.add_argument("--batch", type=int, help="writes per batch (1-128, default 8)")
     args = parser.parse_args(argv)
     if args.verify:
-        if any(x is not None for x in (args.seconds, args.interval, args.batch)):
+        if args.statement_cache or any(x is not None for x in (
+                args.seconds, args.interval, args.batch, args.stop_file)):
             parser.error("--verify only accepts --cli and --report")
     elif args.seconds is None:
         parser.error("--seconds is required for a new run")
@@ -187,13 +255,17 @@ def main(argv=None):
         cli = args.cli.resolve(strict=True)
         if not args.verify:
             run(cli, args.report, args.seconds, args.interval if args.interval is not None else 5,
-                args.batch if args.batch is not None else 8)
+                args.batch if args.batch is not None else 8, stop_file=args.stop_file,
+                statement_cache=args.statement_cache)
         with args.report.open("rb") as stream:
-            print(json.dumps(verify(stream, fingerprint(cli)), allow_nan=False))
+            result = verify(stream, fingerprint(cli))
+    except IncompleteRun:
+        result = dict(status="incomplete")
     except (OSError, ValueError, RuntimeError, OverflowError, RecursionError) as error:
         print(f"FAIL {error}", file=sys.stderr)
         return 1
-    return 0
+    print(json.dumps(result, allow_nan=False))
+    return {"pass": 0, "stopped": soak.STOPPED_EXIT}.get(result["status"], 1)
 
 
 if __name__ == "__main__":

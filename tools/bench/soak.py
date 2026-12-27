@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,50 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from pavodb import DiskSession
 from check_disk_clients import ALL, POINT, seed
 from workload_process import windows_metrics
-from verify_soak import DAY, fingerprint, score_pair, validate
+from verify_soak import DAY, STOPPED_EXIT, fingerprint, score_pair, validate
 
 
 # Popen.kill uses TerminateProcess(..., 1) on Windows and SIGKILL on POSIX.
 KILL_CODE = 1 if os.name == "nt" else -signal.SIGKILL
+
+
+def stop_requested(marker):
+    """Observe a dedicated marker without opening, replacing or removing it."""
+    if marker is None:
+        return False
+    try:
+        mode = marker.lstat().st_mode
+    except FileNotFoundError:
+        if not marker.parent.is_dir():
+            raise ValueError("missing --stop-file directory")
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError("--stop-file must be a regular file")
+    return True
+
+
+def prepare_stop_file(marker, report):
+    if marker is None:
+        return None
+    marker = marker.parent.resolve(strict=True) / marker.name
+    if marker == report.resolve() or stop_requested(marker):
+        raise ValueError("--stop-file must be absent and distinct from the report")
+    return marker
+
+
+def wait_for_stop(marker, delay):
+    """Only called between complete cycles. Use a monotonic deadline for short polls."""
+    if marker is None:
+        if delay > 0:
+            time.sleep(delay)
+        return False
+    deadline = time.monotonic() + delay
+    while not stop_requested(marker):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.2, remaining))
+    return True
 
 
 def linux_peak_rss(status):
@@ -182,7 +222,8 @@ def exercise(cli, path, count, expected, stats, cycle):
     return expected
 
 
-def run(cli, report, seconds, batch, pause, lost_receipt=False):
+def run(cli, report, seconds, batch, pause, lost_receipt=False, *, stop_file=None):
+    marker = prepare_stop_file(stop_file, report)
     stats = dict(status="running", platform=platform.platform(), schemaVersion=2, driverPid=os.getpid(),
                  runId=uuid.uuid4().hex, lostReceipt=lost_receipt, unconfirmedOld=0, unconfirmedNew=0,
                  cycle=None, binarySha256=fingerprint(cli), requestedSeconds=seconds,
@@ -223,31 +264,48 @@ def run(cli, report, seconds, batch, pause, lost_receipt=False):
                     record()
                     stats["cycle"] = None
                     remaining = seconds - stats["elapsedSeconds"]
-                    if remaining <= 0:
+                    stopped = wait_for_stop(marker, min(pause, remaining))
+                    if stopped or remaining <= 0:
                         break
-                    time.sleep(min(pause, remaining))
-            stats.update(status="pass", completed24h=seconds >= DAY)
+            if stopped or stop_requested(marker):
+                if fingerprint(cli) != stats["binarySha256"]:
+                    raise RuntimeError("binary changed")
+                stats.update(status="stopped", stopReason="stop-file")
+            else:
+                stats.update(status="pass", completed24h=seconds >= DAY)
             record()
         except BaseException as e:
             # Preserve any partial attempt for diagnosis, never as a successful cycle.
+            stats.pop("stopReason", None)
             stats.update(status="fail", completed24h=False, error=type(e).__name__)
             record()
             raise
     return stats
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cli", type=Path, required=True)
     p.add_argument("--report", type=Path, required=True, help="new JSONL file")
+    p.add_argument("--stop-file", type=Path, help="create this new file to stop after a cycle (exit 3)")
     p.add_argument("--seconds", type=int, default=86400)
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--pause", type=float, default=30)
     p.add_argument("--lost-receipt", action="store_true",
                    help="also interrupt a two-row write without consuming its reply in each cycle")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if not (0 < args.seconds <= 604800 and 1 <= args.batch <= 1024 and
             math.isfinite(args.pause) and 0 <= args.pause <= 60):
         p.error("invalid duration or load")
-    print(json.dumps(run(args.cli.resolve(), args.report, args.seconds, args.batch, args.pause,
-                         args.lost_receipt)))
+    try:
+        result = run(args.cli.resolve(), args.report, args.seconds, args.batch, args.pause,
+                     args.lost_receipt, stop_file=args.stop_file)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"FAIL {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, allow_nan=False))
+    return {"pass": 0, "stopped": STOPPED_EXIT}.get(result["status"], 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
