@@ -2,7 +2,7 @@
 
 > **对应代码** — [基础负载与进程协议](bench.py) · [内核对照](engine.py) · [提交中断探针](commit_crash.py)
 > **维护提示** — 同步维护 JSONL 协议、图生成、文件头与测量边界
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、集中验证入口
 
@@ -158,3 +158,23 @@ python3 tools/bench/compare_queries.py --baseline 439673d --candidate HEAD --pai
 后两种模式均建立三个节点。从键 1 到键 2 有 1,000 条边，再从键 1 到键 3 建一条边，逐行核对全部 1,001 个终点。直接和预备均含参数复制、绑定、执行和结果释放。建图、预热、校验与输出均不计时。`usage` 对图上的预备语句另跑一次，记录成功扣除的工作步数和估算物化字节数。同一版本同一例各进程必须一致，两个版本可有差别。物化计费不能换算成进程峰值。
 
 报告保留整轮的 `samplesNs`。先取八轮的中位数除以每轮调用数，得到进程内的平均单次耗时估计 `ns`。`baselineNs` 和 `candidateNs` 分别取各版进程的中位数。`pairedRatio` 先按对求候选除以基线，再取中位数，可能与前两列直接相除略有不同。批量计时无法给出单请求 p95。结果只代表该机器、语句和小图，不能据此推断存储打开时间或其他遍历形状的收益。
+
+## 十、稀疏邻接的配对审计
+
+[审计对照](compare_audit.py)在 Windows 和 Linux 上运行两份可信的 [`sparse_audit`](../../prototypes/storage/INDEX.md) 程序。请在独立构建目录中使用同一份示例及合成规则编译两版存储库。传入完整的存储库提交号和可执行文件。版本号由调用者声明，脚本核对文件摘要，不能从可执行文件反推版本。
+
+先用相同程序验证流程。下例需从干净的提交构建，报告路径必须尚不存在。Windows 的程序名带 `.exe`。
+
+```bash
+cargo build --release --locked -p pavodb-storage --example sparse_audit
+rev=$(git rev-parse HEAD)
+probe=target/release/examples/sparse_audit
+python3 tools/bench/compare_audit.py \
+  --baseline "$probe" --baseline-revision "$rev" \
+  --candidate "$probe" --candidate-revision "$rev" \
+  --base 128 --shape wide-singleton --pairs 2 --report same-audit.json
+```
+
+- `128` 只测直接查键。比较分组时选择 `262144` 或 `524288`。每种形状、规模和轮次使用新报告。准备阶段会在系统临时目录创建新库，较大规模需单独预留超过 1 GiB 的进程内存及文件空间。此驱动不设内存上限，不接受已有数据库。
+- 候选程序生成并独立核验图。每次采样都在新进程中使用同一文件，核对程序和图的 SHA-256、两个方向的端点检查、批次路径以及计费。每次校验摘要都要读取文件，不代表冷盘。取 2 到 32 间的偶数对，默认基线先行，下一对交换顺序。可用 `--candidate-first` 改变首对次序。
+- `open` 单列只读打开，`audit` 是完整核对。每次先把关系遍历和尾批收尾相加，再统计 `edgeAndFinish`。以每对候选除以基线的比值取中位数 `pairedRatio`，`fasterPairs` 只计严格更快的对。即使两次使用相同程序也可能观察到差异，不以耗时判通过。失败报告保留已收集的原始记录。
