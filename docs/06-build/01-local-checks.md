@@ -111,7 +111,7 @@ python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 
 ## 四、首个预览包
 
-[Preview build](../../.github/workflows/preview.yml) 仅手动触发。Windows x64 与 Ubuntu x86_64 在编译前先运行[验收清单检查](../../tools/acceptance/test_registry.py)，核对固定断言来源。新增客户端用例应放在独立测试文件中，例如 [TypeScript 写入回归](../../tools/typescript/disk.test.ts)。编译前还核对合成归档、格式断言、配对计量、缓存和恢复报告的回归用例。清单检查通过后再跑默认工作区、稀疏审计示例、[格式矩阵](../../scripts/check_formats.py)、单进程写入与停止回归、双客户端单元与批写故障测试、[六入口整数与重名字段复验](../../tools/conformance/check_json_boundaries.py)、恢复演练及独立核对的短测，随后上传 CI 构建产物。完整 200 项核心验收另跑。
+[Preview build](../../.github/workflows/preview.yml) 仅手动触发。Windows x64 与 Ubuntu x86_64 在编译前先运行[验收清单检查](../../tools/acceptance/test_registry.py)，核对固定断言来源。新增客户端用例应放在独立测试文件中，例如 [TypeScript 写入回归](../../tools/typescript/disk.test.ts)。编译前还核对合成归档、格式断言、配对计量、缓存和恢复报告的回归用例。清单检查通过后再跑默认工作区、稀疏审计示例、[格式矩阵](../../scripts/check_formats.py)、单进程写入、双进程读与停止回归、双客户端单元与批写故障测试、[六入口整数与重名字段复验](../../tools/conformance/check_json_boundaries.py)、恢复演练及独立核对的短测，随后上传 CI 构建产物。完整 200 项核心验收另跑。
 
 任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本校验随仓保存的[固定上游 MIT 声明](../../scripts/Oxigraph-LICENSE-MIT.txt)及源提交，可离线打包。
 
@@ -122,8 +122,10 @@ cargo build --locked --release -p pavodb-storage --example compatibility_fixture
 python3 scripts/check_formats.py --cli target/release/pavo --fixtures target/release/examples/compatibility_fixtures --report formats.json
 python3 tools/python/check_disk_clients.py --cli target/release/pavo
 python3 tools/conformance/check_json_boundaries.py --bin-dir target/release
-python3 scripts/package-preview.py --revision "$(git rev-parse HEAD)"
+python3 scripts/package-preview.py --check-clients --revision "$(git rev-parse HEAD)"
 ```
+
+手动工作流在压缩前开启 `--check-clients`，本地运行该选项需要 Node.js 24+。打包脚本在独立临时目录中用待装包的 `pavo`、Python 和 TypeScript 模块做[双客户端对照](../../tools/python/check_disk_clients.py)，另起进程检查快照工具接受正确参数、拒绝同名参数。检查失败时不创建本次归档。两个测试脚本不收入包内。省略该选项仍做原有的版本和归档字节回读检查。只有可信的本地构建才执行此步骤，收到外部归档时先做下述离线核对。
 
 [打包脚本](../../scripts/package-preview.py)只接受当前架构的默认 release 配置。使用已复核的干净源码，保持仓库版本、源码提交、锁文件和实际二进制一致。另跑核心与知识验收、千万边按需会话以及[连续恢复](../05-maintenance/02-recovery.md)，分别记录平台、运行时长和差异。工作区测试会重新编译部分可执行文件，先冻结候选，再以副本验收。Windows 程序使用 `.exe`，Linux 另核对实际引用的 glibc 符号。
 

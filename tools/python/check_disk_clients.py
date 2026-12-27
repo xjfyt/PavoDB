@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from inspect_disk import inspect, table
@@ -119,10 +120,26 @@ def discard_receipt(cli, path, target):
                 changed=reply.get("changed"), rows=rows)
 
 
+def check_snapshot(cli, path):
+    """Run the standalone viewer as shipped, before either client writes."""
+    viewer = Path(__file__).with_name("inspect_disk.py")
+    dest = path.with_suffix(".html")
+    command = [sys.executable, "-E", "-S", "-B", "-X", "utf8", viewer, path,
+               "--cli", cli, "--query", POINT, "--output", dest, "--params"]
+    invalid = subprocess.run([*command, r'{"id":1,"\u0069d":2}'], timeout=30, capture_output=True)
+    if invalid.returncode != 2 or b"--params" not in invalid.stderr or dest.exists():
+        raise RuntimeError("ambiguous snapshot parameter was not rejected")
+    subprocess.run([*command, '{"id":2}'], timeout=30, check=True)
+    html = dest.read_text(encoding="utf-8")
+    if "<td>42</td>" not in html or "PrimaryKeySeek" not in html:
+        raise RuntimeError("incorrect parameterized snapshot")
+
+
 def check(cli):
     with tempfile.TemporaryDirectory() as tmp:
         a, b = [Path(tmp) / (s + "图🦚.pavo") for s in ("py", "ts")]
         seed(cli, a)
+        check_snapshot(cli, a)
         c, d = [Path(tmp) / f"{kind}-lost.pavo" for kind in ("py", "ts")]
         for path in (b, c, d):
             shutil.copyfile(a, path)

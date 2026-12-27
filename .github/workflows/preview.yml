@@ -41,6 +41,7 @@ jobs:
       - run: python -m unittest discover -s scripts -p test_check_preview.py
       - run: python -m unittest discover -s scripts -p test_check_formats.py
       - run: python -m unittest discover -s tools/bench -p test_compare_sessions.py
+      - run: python -m unittest discover -s tools/bench -p test_verify_sessions.py
       - run: python -m unittest discover -s tools/bench -p test_compare_audit.py
       - run: python -m unittest discover -s tools/bench -p test_statement_cache.py
       - run: python -m unittest discover -s tools/bench -p test_verify_soak.py
@@ -51,6 +52,9 @@ jobs:
       - run: cargo build --locked --release -p pavodb-storage --example compatibility_fixtures
       - run: python scripts/check_formats.py --cli ${{ matrix.cli }} --fixtures ${{ matrix.fixtures }}
       - run: python -m unittest discover -s tools/bench -p test_session_lifetime.py
+        env:
+          PAVO_CLI: ${{ matrix.cli }}
+      - run: python -m unittest discover -s tools/bench -p test_shared_readers.py
         env:
           PAVO_CLI: ${{ matrix.cli }}
       - run: python crates/pavodb-server/tests/split_request.py ${{ matrix.server }}
@@ -65,7 +69,7 @@ jobs:
       - run: python tools/bench/recovery_drill.py --bin-dir target/release --report drill.json
       - run: python tools/bench/soak.py --cli ${{ matrix.cli }} --seconds 30 --pause 1 --report soak.jsonl
       - run: python tools/bench/verify_soak.py soak.jsonl --cli ${{ matrix.cli }}
-      - run: python scripts/package-preview.py --revision ${{ github.sha }}
+      - run: python scripts/package-preview.py --check-clients --revision ${{ github.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-${{ matrix.os }}-${{ github.sha }}

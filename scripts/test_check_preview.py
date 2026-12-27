@@ -5,11 +5,13 @@ import hashlib
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import platform
 import runpy
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from check_preview import ROOT, main, payload
@@ -31,6 +33,58 @@ class Preview(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.builder = runpy.run_path(str(ROOT / "scripts/package-preview.py"))
+
+    def build(self, verify):
+        # No real compiler or programs. Test the staging and failure paths.
+        build = self.root / "release"
+        build.mkdir(exist_ok=True)
+        for name in payload(self.builder["WINDOWS"]):
+            if name.startswith("bin/"):
+                (build / Path(name).name).write_bytes(name.encode())
+        package = self.builder["package"]
+
+        def command(*args):
+            if args[-1] == "--version":
+                return "pavo " + self.builder["VERSION"]
+            return f"rustc {self.channel} (test)"
+
+        with patch.dict(package.__globals__, notices=lambda: b"test", command=command), \
+                redirect_stdout(StringIO()):
+            package(build, self.root / "out", REVISION, check_clients=verify)
+
+    @unittest.skipUnless(platform.machine().lower() in ("x86_64", "amd64")
+                         and sys.platform in ("win32", "linux"), "native preview target")
+    def test_client_check_uses_staged_files_and_excludes_harnesses(self):
+        def observe(argv, *, cwd, check, **kwargs):
+            self.assertTrue(check)
+            self.assertIn("-E", argv)
+            self.assertIn("-S", argv)
+            self.assertEqual(argv[-3], cwd / "clients/python/check_disk_clients.py")
+            self.assertEqual(argv[-2], "--cli")
+            self.assertEqual(argv[-1].parent, cwd / "bin")
+            self.assertEqual(argv[-1].read_bytes(), ("bin/" + argv[-1].name).encode())
+            for name in ["python/pavodb.py", "python/inspect_disk.py", "python/check_disk_clients.py",
+                         "typescript/disk.ts", "typescript/pavodb.ts", "typescript/wire.ts",
+                         "typescript/disk_consumer.ts"]:
+                self.assertEqual((cwd / "clients" / name).read_bytes(),
+                                 (ROOT / "tools" / name).read_bytes())
+
+        with patch("subprocess.run", side_effect=observe) as run:
+            self.build(True)
+        self.assertEqual(run.call_count, 1)
+        self.archive, = (self.root / "out").iterdir()
+        self.verify(sha(self.archive.read_bytes()), 0, "PASS")
+
+    @unittest.skipUnless(platform.machine().lower() in ("x86_64", "amd64")
+                         and sys.platform in ("win32", "linux"), "native preview target")
+    def test_failed_client_check_leaves_no_archive_and_default_does_not_run_clients(self):
+        with patch("subprocess.run", side_effect=RuntimeError("client mismatch")) as run:
+            with self.assertRaisesRegex(RuntimeError, "client mismatch"):
+                self.build(True)
+            self.assertEqual(list((self.root / "out").iterdir()), [])
+            self.build(False)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(len(list((self.root / "out").iterdir())), 1)
 
     def sample(self, windows):
         target = "windows-x86_64" if windows else "linux-x86_64-gnu"

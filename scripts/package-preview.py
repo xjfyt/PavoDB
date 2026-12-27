@@ -61,7 +61,21 @@ def notices():
     return "\n\n".join(texts[key] for key in sorted(texts)).encode()
 
 
-def package(directory, out, revision):
+def verify_clients(base, cli):
+    """Test the staged bytes with only the two harnesses added to the temp tree."""
+    clients = base / "clients"
+    for name in ("python/check_disk_clients.py", "typescript/disk_consumer.ts"):
+        # Archive construction uses the original explicit member list. Neither
+        # harness nor any files from the temporary database are payloads.
+        (clients / name).write_bytes((ROOT / "tools" / name).read_bytes())
+    # Ignore PYTHONPATH and site packages so a source checkout cannot supply a
+    # missing client. Keep the directory containing the staged script on sys.path.
+    subprocess.run([sys.executable, "-E", "-S", "-B", "-X", "utf8", clients / "python/check_disk_clients.py",
+                    "--cli", base / "bin" / cli], cwd=base, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, check=True, timeout=180)
+
+
+def package(directory, out, revision, *, check_clients=False):
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("provide the exact source commit")
     if platform.machine().lower() not in ("x86_64", "amd64") or sys.platform not in ("win32", "linux"):
@@ -104,6 +118,8 @@ Python 客户端见 clients/python，TypeScript 客户端需要 Node.js 24 或�
             path.write_bytes(data)
             if name.startswith("bin/"):
                 path.chmod(0o755)
+        if check_clients:
+            verify_clients(base, programs[0])
         if WINDOWS:
             with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as z:
                 for name in files:
@@ -134,5 +150,7 @@ if __name__ == "__main__":
     p.add_argument("--revision", required=True)
     p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     p.add_argument("--out", type=Path, default=ROOT / "dist")
+    p.add_argument("--check-clients", action="store_true",
+                   help="exercise staged clients with the staged CLI and Node.js 24+ before archiving")
     args = p.parse_args()
-    package(args.bin_dir, args.out, args.revision)
+    package(args.bin_dir, args.out, args.revision, check_clients=args.check_clients)
