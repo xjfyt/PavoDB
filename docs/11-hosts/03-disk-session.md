@@ -6,7 +6,9 @@
 
 ## 一、打开与关闭
 
-`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--profile-open] [--statement-cache] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。用 `pavo --version` 查看程序版本。不要向网络开放，也不要与其他写者共享目录。
+`0.1.0-preview.1` 的 `pavo --disk-session DATABASE [--write] [--profile-open] [--statement-cache] [--max-graph-bytes N]` 在同一进程复用一份已建索引的 v2 文件。仅限可信本地目录和可信调用方。不要向网络开放，也不要与其他写者共享目录。
+
+请配套使用同一归档或同一源码提交的客户端与程序。`pavo --version` 只显示包版本。例如 `afc0e15` 和 `abf7782` 都显示 `0.1.0-preview.1`，前者没有 `--statement-cache` 和下述无索引文件的写入预检。
 
 默认只读，按 [RecordReader](../../prototypes/storage/README.md) 打开，不能创建或修复。显式 `--write` 由 [PointWriter](../../prototypes/storage/TRANSACTIONS.md) 独占现有文件。两种模式均在首条请求前完整校验一次实体、端点和索引，失败在标准错误报告并以非零状态退出。旧 v2 缺少索引时，先在关闭的副本上执行 `pavo --indexes rebuild DATABASE`。不切换整图加载。写模式还要求目录不含额外约束，至多 1,024 张表和 1 MiB 表定义。
 

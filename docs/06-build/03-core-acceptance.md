@@ -127,7 +127,7 @@ Windows 上 Python 3.11 的单调时钟可能把 1 毫秒的提交中断间隔�
 
 ## 六、语义扩展单列
 
-[knowledge-v1](../../tools/semantics/knowledge-v1.json) 的 SHA-256 为 `b19659e4b2b90ace6063179b845558e3ba3b44ab5eeb963e0ec90f2cfb0cd210`，只归一化 CRLF。执行[独立验收器](../../tools/semantics/run_knowledge.py)时保留提交号、锁文件及各测试二进制的摘要和耗时。固定清单独立于核心 200 项，不抵消核心失败。变更输入、预期或断言时先保留旧清单和结果，逐项解释变化。
+[knowledge-v1](../../tools/semantics/knowledge-v1.json) 的 SHA-256 为 `b19659e4b2b90ace6063179b845558e3ba3b44ab5eeb963e0ec90f2cfb0cd210`，只归一化 CRLF。执行[独立验收器](../../tools/semantics/run_knowledge.py)时记录提交号、锁文件摘要、各测试程序的字节摘要和每个用例的耗时。固定清单独立于核心 200 项，不抵消核心失败。变更输入、预期或断言时先保留旧清单和结果，逐项解释变化。
 
 本组 38 项调用 12 个 Rust 集成测试程序。验收器从本次 Cargo 构建事件取得路径，`binaries` 记录清单实际引用的目标在运行前的字节摘要。早期记录可能还包含未用的目标。不能用预览包中 `pavo-knowledge` 的摘要替代测试程序的摘要。
 

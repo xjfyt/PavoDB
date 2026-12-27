@@ -91,7 +91,9 @@ pavo --indexes rebuild graph.pavo
 pavo --indexes verify graph.pavo
 ```
 
-默认不增加属性索引。将第一节示例库的 `V.score` 选作等值索引可运行 `pavo --indexes rebuild demo.pavo --property V score`。每个字段重复一次 `--property 表名 字段名`，该清单替换所有可选索引。未指定清单时保留当前配置。可用 `--clear-properties` 移除全部属性索引，不能同时指定字段。两项均只允许在 `rebuild` 时使用。执行后用 `--records info` 核对字段，用 `--indexes verify` 核对数据与统计。
+默认不增加属性索引。在第一节使用的终端中，运行 `target/debug/pavo --indexes rebuild "$dir/demo.pavo" --property V score` 可为示例库的 `V.score` 建立等值索引。建好后，按需会话对 `score` 的点写会返回 `unsupported`。若还要试[点写示例](03-disk-session.md)，请在建索引前保留一份已关闭的独立副本。
+
+每个字段重复一次 `--property 表名 字段名`，该清单替换所有可选索引。未指定清单时保留当前配置。可用 `--clear-properties` 移除全部属性索引，不能同时指定字段。两项均只允许在 `rebuild` 时使用。执行后用 `--records info` 核对字段，用 `--indexes verify` 核对数据与统计。
 
 两种命令均可附加 `--max-graph-bytes N` 和 `--query-bytes N`，前者沿用库容量限制，后者限制维护时累计计费的解码字节，未指定时累计预算为平台 `usize::MAX`。边的端点可能被多次读取，计费可超过文件逻辑大小。`verify` 严格只读。`rebuild` 持有排他锁，只更换派生索引和对应元数据，实体无效时失败。若同步提交时遇到中断，关闭后重开检查，详见[磁盘索引](../../prototypes/storage/INDEX.md)。
 

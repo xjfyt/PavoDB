@@ -11,7 +11,7 @@ PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预�
 
 ## 一、运行一个图
 
-使用预览包时，从可信渠道单独取得完整提交号和归档的 SHA-256。使用对应的可信源码和 Python 3.11 及以上版本[离线核对归档与包内文件](docs/06-build/01-local-checks.md)。解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
+使用预览包时，从可信渠道单独取得完整提交号和归档的 SHA-256。使用对应的可信源码和 Python 3.11 及以上版本[离线核对归档与包内文件](docs/06-build/01-local-checks.md)。解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。请使用同一归档或同一源码提交的客户端、程序、原生库和头文件。`pavo --version` 只显示包版本，无法区分同一预览版下的不同提交。
 
 从源码构建时安装 Rust 1.98.1，在仓库根目录执行 `cargo run --locked --example cycle`。它建立一个两点环，查询长度为 1 至 3 的路径，输出 `[[1],[2],[2]]`。
 

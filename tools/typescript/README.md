@@ -69,9 +69,9 @@ try {
 
 ## 五、按需会话
 
-在仓库根目录的 Bash 中，先按[独立命令行示例](../../docs/11-hosts/00-overview.md)用 `target/debug/pavo` 在临时目录创建含三行 `V` 的图。留在同一个终端，执行 `export PAVO_DEMO="$dir/demo.pavo"`。下列两个示例分别保存为仓库根目录的 `.mts` 文件，用 Node.js 运行。使用解压包时将导入路径改为 `./clients/typescript/` 下的同名文件，程序改为 `bin/pavo`。Windows 给程序名加 `.exe`。
+在仓库根目录的 Bash 中，先按[独立命令行示例](../../docs/11-hosts/00-overview.md)用 `target/debug/pavo` 在临时目录创建含三行 `V` 的图。留在同一个终端，执行 `export PAVO_DEMO="$dir/demo.pavo"`。下列示例分别保存为仓库根目录的 `.mts` 文件，用 Node.js 运行。使用解压包时将导入路径改为 `./clients/typescript/` 下的同名文件，程序改为 `bin/pavo`。Windows 给程序名加 `.exe`。
 
-在 Node.js 24+ 上使用同版本 `pavo` 打开已有索引的 v2 文件。`timeoutMs` 默认 120000，每次请求独立计时。一次只允许一个请求，提前退出迭代时等待取消应答。
+在 Node.js 24+ 上打开已有索引的 v2 文件。请使用同一归档或同一源码提交的客户端和 `pavo`，`pavo --version` 只显示包版本。`timeoutMs` 默认 120000，每次请求独立计时。一次只允许一个请求，提前退出迭代时等待取消应答。
 
 请先等请求完成并结束分页，再调用 `await db.close()`。空闲时客户端关闭输入，另给子进程完整的 `timeoutMs` 释放文件并退出。大图写入后的清理可能耗时数秒。超时会终止并回收进程，报告 `timeout`。非零退出码或信号退出报告 `transport`。这些关闭错误的 `commitUnknown` 为 `false`，已确认的写入无需重放。异常退出后若只读打开失败，请先以写模式重开恢复并核对数据。
 
