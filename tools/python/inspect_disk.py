@@ -5,7 +5,24 @@ import json
 import os
 from pathlib import Path
 
-from pavodb import DiskSession
+from pavodb import DiskSession, _load_frame, _params
+
+
+def parse_params(text):
+    # Decode before converting to a parameter mapping, while duplicate names
+    # (including escaped ones in nested objects) are still observable.
+    try:
+        params = _load_frame(text.encode("utf-8"))
+        if not isinstance(params, dict):
+            raise ValueError("expected an object")
+        _params(params)
+        # JSON escapes can create a lone surrogate even in valid UTF-8 input.
+        json.dumps(params, ensure_ascii=False).encode("utf-8")
+        return params
+    except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+        raise argparse.ArgumentTypeError(
+            "expected a UTF-8 JSON object with unique keys and valid parameter values"
+        ) from exc
 
 
 def table(columns, rows):
@@ -46,17 +63,21 @@ th{{background:#155451;color:white;position:sticky;top:0}}tr:nth-child(even){{ba
 {table(columns, rows[:limit])}</html>"""
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--query", required=True)
-    parser.add_argument("--params", type=json.loads, default={})
+    parser.add_argument("--params", type=parse_params, default={})
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--max-graph-bytes", type=int)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     with DiskSession(args.file, cli=args.cli, max_graph_bytes=args.max_graph_bytes) as session:
         html = inspect(session, args.query, args.params, args.limit)
     with open(args.output, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as out:
         out.write(html)
+
+
+if __name__ == "__main__":
+    main()

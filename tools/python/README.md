@@ -1,6 +1,6 @@
 # Python 本地客户端
 
-> **对应代码** — [客户端](pavodb.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[磁盘分页与提交故障用例](test_disk_session.py)和[超时测试](test_watchdog.py)
+> **对应代码** — [客户端](pavodb.py)、[快照参数测试](test_inspect_disk.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[磁盘分页与提交故障用例](test_disk_session.py)和[超时测试](test_watchdog.py)
 > **维护提示** — 修改进程协议、事务、错误或过程参数时更新
 > **最后验证** — 2026-12-27
 
@@ -9,7 +9,7 @@
 Python 3.9+ 标准库即可使用。先从仓库根目录构建与客户端匹配的 [JSONL 运行器](../../prototypes/runner/README.md)。每个会话打开一个可信的本机子进程，默认使用内存图。以下命令用合成数据建图并检索主题、两篇文章与各自的证据，退出即丢弃数据。
 
 ```bash
-cargo build --locked -p pavodb-runner
+cargo build --locked -p pavodb-runner -p pavodb
 export PAVO_RUNNER="$PWD/target/debug/pavo-runner"
 export PYTHONPATH="$PWD/tools/python${PYTHONPATH:+:$PYTHONPATH}"
 python3 tools/python/graphrag.py --query 树冠覆盖
@@ -67,11 +67,14 @@ python3 tools/python/compare_networkx.py --runner target/debug/pavo-runner
 
 ## 五、按需访问与本地查看
 
+在仓库根目录的 Bash 中，先按[独立命令行示例](../../docs/11-hosts/00-overview.md)用 `target/debug/pavo` 在临时目录创建含三行 `V` 的图。留在同一个终端，执行 `export PAVO_DEMO="$dir/demo.pavo"`。保留第一节的 `PYTHONPATH`。使用解压包时将导入路径改为包内的 `clients/python`，程序改为 `bin/pavo`，数据库仍需先创建。
+
 已有索引的 v2 文件可通过同版本 `pavo` 打开。默认只读，`write=True` 仅启用受限批写。会话和正在迭代的分页只能由打开它的线程使用。每次请求默认超时 120 秒，包括首次审计。超时或断连后关闭子进程，写操作先重开核对结果再决定是否重放。
 
 ```python
+import os
 from pavodb import DiskSession
-with DiskSession("graph.pavo", cli="target/release/pavo") as db:
+with DiskSession(os.environ["PAVO_DEMO"], cli="target/debug/pavo") as db:
     print(db.info())
     with db.pages("MATCH (v:V) RETURN v.id", page_size=32) as pages:
         for page in pages:
@@ -94,15 +97,16 @@ with DiskSession("graph.pavo", cli="target/release/pavo") as db:
 使用配套的 [CLI](../../docs/11-hosts/03-disk-session.md)。`profile_open=True` 在 `info()` 中保留首次完整审计的 `openAudit`。`profile()` 只执行一次，返回 `ProfiledResult`，除列和行外还带快照修订和执行统计。默认只计数。`timing=True` 增加首行、末行、总耗时及消费耗时，单位为纳秒。消费时间包含在总耗时内。空集的首末行时间为 `None`。
 
 ```python
+import os
 from pavodb import DiskSession
 
-with DiskSession("graph.pavo", cli="target/release/pavo", profile_open=True, statement_cache=True) as db:
+with DiskSession(os.environ["PAVO_DEMO"], cli="target/debug/pavo", profile_open=True, statement_cache=True) as db:
     print(db.info()["openAudit"])
     point = "MATCH (v:V {id:$id}) RETURN v.id"
-    db.query(point, {"id": 2})
+    print(db.query(point, {"id": 2}).rows)  # [[2]]
     result = db.profile(point, {"id": 1}, timing=True)
-    print(db.info()["statementCache"]["hits"])
-    print(result.revision, result.rows, result.profile["operators"])
+    print(db.info()["statementCache"]["hits"])  # 1
+    print(result.revision, result.rows, result.profile["operators"])  # 0, [[1]], 计划与实耗
     with db.pages("MATCH (v:V) RETURN v.id", page_size=1, on_profile=print) as pages:
         for i, page in enumerate(pages):
             if i == 1:
@@ -117,7 +121,10 @@ with DiskSession("graph.pavo", cli="target/release/pavo", profile_open=True, sta
 
 下列[查看器](inspect_disk.py)把查询文本、结果和可折叠执行计划保存在本地 HTML，默认截取前 100 行。文件包含真实数据，保留在可信目录中。Windows 给程序名加 `.exe`。
 
+`--params` 省略时传入空对象。使用时须为 JSON 对象，允许参数值为 `null`。参数名按解开转义后的文本逐层核对，拒绝同名字段。例如 `{"id":1,"\u0069d":2}` 会在启动进程前报错，退出码为 2，不生成 HTML。下例查询第二行，结果为 `20`。
+
 ```bash
-python3 tools/python/check_disk_clients.py --cli target/release/pavo
-python3 tools/python/inspect_disk.py graph.pavo --cli target/release/pavo --query 'MATCH (v:V) RETURN v.id' --output snapshot.html
+python3 tools/python/check_disk_clients.py --cli target/debug/pavo
+python3 tools/python/inspect_disk.py "$PAVO_DEMO" --cli target/debug/pavo \
+  --query 'MATCH (v:V {id:$id}) RETURN v.score' --params '{"id":2}' --output "$dir/snapshot.html"
 ```
