@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import cp, { type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DiskSession, Session, type DiskOptions } from "./pavodb.ts";
@@ -224,6 +227,109 @@ test("pages isolate mutable headers and merge large batches in order", async t =
   assert.deepEqual(large.rows.at(-1), plan.rows[0]);
   await assert.rejects(db.query("plan", {}, { explain: true }), { stage: "transport" });
   await assert.rejects(db.info(), /closed/);
+});
+
+test("withPinned reads the old revision and promptly releases it on the real CLI", async () => {
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const cli = process.env.PAVO_CLI ?? fileURLToPath(new URL("../../target/debug/pavo" + suffix, import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), "pavodb-pin-"));
+  const path = join(dir, "graph.pavo");
+  try {
+    cp.execFileSync(cli, ["--create", "--script", "--atomic", path], {
+      input: "CREATE NODE TABLE V(id INT64 PRIMARY KEY, score INT64);\nCREATE (:V {id:1,score:10});\n",
+      windowsHide: true, timeout: 30000,
+    });
+    const db = await DiskSession.open({ cli, path, write: true });
+    const query = "MATCH (v:V {id:1}) RETURN v.score AS score";
+    try {
+      const old = await db.withPinned(async revision => {
+        assert.equal(revision, 0);
+        await db.set("V", "score", updates);
+        assert.equal((await db.info()).pinnedRevision, 0);
+        assert.deepEqual((await db.query(query)).rows, [[20]]);
+        return (await db.query(query, {}, { pinned: true })).rows;
+      });
+      assert.deepEqual(old, [[10]]);
+      assert.equal((await db.info()).pinnedRevision, null);
+      const failure = new Error("consumer failed");
+      await assert.rejects(db.withPinned(async () => {
+        for await (const _ of db.pages(query, {}, { pinned: true })) throw failure;
+      }), error => error === failure);
+      assert.equal((await db.info()).pinnedRevision, null);
+      assert.equal(await db.withPinned(revision => revision), 1);
+    } finally { await db.close(); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 }); }
+});
+
+test("only an acquired scope owns its snapshot", async t => {
+  const { db } = await peer(t, [["pin", budget], ["pin", done], ["info", { ...done, pinnedRevision: 0 }],
+    ["unpin", done], ["pin", done], ["unpin", done]]);
+  await assert.rejects(db.withPinned(() => assert.fail()), { stage: "budget" });
+  await db.pin();
+  const blocked = { stage: "transaction" };
+  await assert.rejects(db.withPinned(() => assert.fail()), blocked);
+  assert.equal((await db.info()).pinnedRevision, 0);
+  await db.unpin();
+  const scope = db.withPinned(async revision => {
+    await assert.rejects(db.withPinned(() => assert.fail()), blocked);
+    await assert.rejects(db.pin(), blocked);
+    await assert.rejects(db.unpin(), blocked);
+    return revision;
+  });
+  await assert.rejects(db.unpin(), blocked);
+  assert.equal(await scope, 0);
+});
+
+test("failed snapshot release closes the peer without masking a callback failure", async t => {
+  for (const fail of [false, true]) {
+    const { db, proc } = await peer(t, [["pin", done], ["unpin", budget]]);
+    const original = new Error("consumer");
+    const scope = db.withPinned(() => {
+      if (fail) throw original;
+      return 1;
+    });
+    if (fail) await assert.rejects(scope, error => error === original);
+    else await assert.rejects(scope, { stage: "budget" });
+    assert.equal(proc.exitCode, 0);
+    await assert.rejects(db.info(), /closed/);
+  }
+});
+
+test("scope cleanup preserves uncertain writes and errors after explicit close", async t => {
+  for (const reply of [null, { ...storage, commitUnknown: true }]) {
+    const { db, proc } = await peer(t, [["pin", done], ["set", reply]]);
+    await assert.rejects(db.withPinned(() => db.set("V", "score", updates)),
+      { stage: reply ? "storage" : "transport", commitUnknown: true });
+    assert.equal(proc.exitCode, 0);
+    await assert.rejects(db.withPinned(() => 1), { stage: "transport", message: /closed/ });
+    await assert.rejects(db.info(), /closed/);
+  }
+  const { db } = await peer(t, [["pin", done]]);
+  const original = new Error("closed");
+  await assert.rejects(db.withPinned(async () => {
+    await db.close();
+    throw original;
+  }), error => error === original);
+});
+
+test("a retired connection cannot report successful snapshot cleanup", async t => {
+  const { db } = await peer(t, [["pin", done], ["set", null]]);
+  await assert.rejects(db.withPinned(async () => {
+    await assert.rejects(db.set("V", "score", updates), { commitUnknown: true });
+    return "lost receipt";
+  }), { stage: "transport", message: /closed/ });
+});
+
+test("info checks an optional pinned revision against the locally acquired one", async t => {
+  await assert.rejects(peer(t, [["info", { ...done, pinnedRevision: 0 }]]), { stage: "transport" });
+  for (const pinnedRevision of [null, false, "0", 1]) {
+    const { db } = await peer(t, [["pin", done], ["info", done], ["info", { ...done, pinnedRevision }]]);
+    await assert.rejects(db.withPinned(async () => {
+      assert.equal((await db.info()).pinnedRevision, undefined);
+      await db.info();
+    }), { stage: "transport" });
+    await assert.rejects(db.info(), /closed/);
+  }
 });
 
 test("final revision matches the requested snapshot after a write and a no-op", async t => {

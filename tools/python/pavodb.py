@@ -9,7 +9,7 @@ import re
 import subprocess
 import threading
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Callable, Iterator, Optional, Union
@@ -583,7 +583,8 @@ class _Trace:
 
 
 def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
-                trace: Optional[_Trace] = None, opening: Options = None, cache: Options = None) -> dict:
+                trace: Optional[_Trace] = None, opening: Options = None, cache: Options = None,
+                pinned_revision: Optional[int] = None) -> dict:
     if not raw.endswith(b"\n") or len(raw) > _DISK_RESPONSE_LINE:
         raise ValueError("invalid disk frame")
     frame = _load_frame(raw)
@@ -627,6 +628,10 @@ def _disk_frame(raw: bytes, op: str, revision: Optional[int], updates: int,
         # Even an empty read must deliver its column names before completion.
         if op in ("query", "explain", "profile") or frame["revision"] != revision:
             raise ValueError("unexpected disk completion")
+        if op == "info" and "pinnedRevision" in frame:
+            pinned = frame["pinnedRevision"]
+            if pinned != pinned_revision or (pinned is not None and not _count(pinned)):
+                raise ValueError("inconsistent pinned revision")
         if trace:
             trace.finish(frame)
         if opening is not None:
@@ -677,6 +682,7 @@ class DiskSession(_Child):
         self._busy = False
         self._revision = 0
         self._pinned_revision = None
+        self._pin_scope = False
         self._launch(args, timeout)
         try:
             self.info()
@@ -710,10 +716,13 @@ class DiskSession(_Child):
         count = len(updates) if isinstance(updates, (list, tuple)) else 0
         opening = self._opening if op == "info" else None
         cache = self._cache if op == "info" else None
-        return self._exchange(op, line, lambda raw: _disk_frame(raw, op, revision, count, trace, opening, cache))
+        return self._exchange(op, line, lambda raw: _disk_frame(
+            raw, op, revision, count, trace, opening, cache, self._pinned_revision))
 
     def _done(self, op, **fields):
         self._available()
+        if self._pin_scope and op in ("pin", "unpin"):
+            raise PavoError("transaction", "snapshot managed by pinned()")
         result = self._send(op, **fields)
         self._revision = result["revision"]
         if op == "pin":
@@ -730,6 +739,34 @@ class DiskSession(_Child):
 
     def unpin(self):
         return self._done("unpin")
+
+    @contextmanager
+    def pinned(self) -> Iterator[int]:
+        """Hold one revision for reads with pinned=True. Writes still commit individually."""
+        self._available()
+        if self._pinned_revision is not None:
+            raise PavoError("transaction", "snapshot already pinned")
+        revision = self.pin()["revision"]
+        self._pin_scope = True
+        completed = False
+        try:
+            yield revision
+            completed = True
+        finally:
+            self._pin_scope = False
+            if self._proc is None:
+                if completed:
+                    raise PavoError("transport", "session closed before snapshot release")
+            else:
+                try:
+                    self.unpin()
+                except BaseException:
+                    # Never reuse a session with an uncertain release. Preserve
+                    # the body error, or the release error on normal return.
+                    with suppress(BaseException):
+                        self.close()
+                    if completed:
+                        raise
 
     def set(self, label: str, field: str, updates: list[dict]):
         return self._done("set", label=label, field=field, updates=updates)

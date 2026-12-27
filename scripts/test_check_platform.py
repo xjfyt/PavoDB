@@ -66,14 +66,15 @@ class PlatformChecks(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PYTHONOPTIMIZE": "2"}):
             self.assertNotIn("PYTHONOPTIMIZE", checker.environment())
 
-    def simulate(self, smoke_only, stale, tools=None):
+    def simulate(self, smoke_only, stale, tools=None, *, missing_cli=False):
         with tempfile.TemporaryDirectory() as name, redirect_stdout(io.StringIO()):
-            root = Path(name)
+            root = Path(name).resolve()
+            files = checker.binaries(root / "debug", checker.SYSTEM)
             if stale:
-                files = checker.binaries(root / "debug", checker.SYSTEM)
                 (root / "debug").mkdir()
-                for item in files.values():
-                    item.write_bytes(b"stale")
+                for key, item in files.items():
+                    if not (missing_cli and key == "pavo"):
+                        item.write_bytes(b"stale")
             opts = Namespace(smoke_only=smoke_only, release=False, offline=True)
             with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": name}), \
                     mock.patch.object(checker, "machine", return_value={}), \
@@ -86,6 +87,8 @@ class PlatformChecks(unittest.TestCase):
                         allowed.append(str(files["pavo"]))
                     self.assertIn(cmd.args[0][0], allowed)
                     self.assertEqual(cmd.args[1]["CARGO_NET_OFFLINE"], "true")
+                    self.assertEqual(cmd.args[1]["PAVO_CLI"], str(files["pavo"]))
+                    self.assertEqual(cmd.args[1]["PAVO_RUNNER"], str(files["pavo-runner"]))
                 return report
 
     def test_failed_build_rejects_stale_files(self):
@@ -104,6 +107,14 @@ class PlatformChecks(unittest.TestCase):
         self.assertEqual(python["status"], "BLOCKED")
         self.assertIn("rustc", python["reason"])
         self.assertFalse(python["commands"])
+
+    def test_python_smoke_does_not_fall_back_to_an_unrelated_cli(self):
+        report = self.simulate(smoke_only=True, stale=True, missing_cli=True)
+        self.assertIn("pavo-runner", report["artifacts"])
+        self.assertNotIn("pavo", report["artifacts"])
+        row = next(row for row in report["checks"] if row["id"] == "python")
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertFalse(row["commands"])
 
     def test_missing_artifacts_skip_smoke(self):
         result = self.simulate(smoke_only=True, stale=False)

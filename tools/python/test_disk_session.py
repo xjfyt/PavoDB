@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +48,7 @@ BUDGET = {"type": "error", "code": "budget", "message": "limit"}
 STORAGE = {"type": "error", "code": "storage", "message": "write failed"}
 RUNNER = os.environ.get("PAVO_RUNNER", Path(__file__).resolve().parents[2] / "target/debug" /
                         ("pavo-runner.exe" if os.name == "nt" else "pavo-runner"))
+CLI = os.environ.get("PAVO_CLI", Path(RUNNER).with_name("pavo.exe" if os.name == "nt" else "pavo"))
 COMMIT_PEER = """
 import json, sys, time
 for op in ("open", "begin", "commit"):
@@ -146,6 +148,98 @@ class DiskPeer(unittest.TestCase):
                              profile_open=profile_open, statement_cache=statement_cache)
         self.addCleanup(db.close)
         return db
+
+
+class DiskSnapshots(DiskPeer):
+    def test_scoped_read_of_old_value_releases_on_error_and_keeps_committed_write(self):
+        seed = (b"CREATE NODE TABLE V(id INT64 PRIMARY KEY, score INT64);"
+                b"CREATE (:V {id:1,score:42});")
+        point = "MATCH (v:V {id:1}) RETURN v.score AS score"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scores.pavo"
+            subprocess.run([CLI, "--create", path, "--script", "--atomic"], input=seed,
+                           check=True, timeout=30, stdout=subprocess.DEVNULL)
+            with DiskSession(path, cli=CLI, write=True) as db:
+                with self.assertRaisesRegex(LookupError, "caller"):
+                    with db.pinned() as revision:
+                        self.assertEqual(revision, 0)
+                        db.set("V", "score", [{"key": 1, "value": 41}])
+                        self.assertEqual(db.info()["pinnedRevision"], revision)
+                        with db.pages(point, pinned=True) as pages:
+                            self.assertEqual(next(pages).rows, [[42]])
+                            raise LookupError("caller")
+                self.assertIsNone(db.info()["pinnedRevision"])
+                self.assertEqual(db.query(point).rows, [[41]])
+                with db.pinned() as revision:
+                    self.assertEqual(revision, 1)
+                    self.assertEqual(db.query(point, pinned=True).rows, [[41]])
+                self.assertIsNone(db.info()["pinnedRevision"])
+
+    def test_scope_only_releases_its_own_successful_pin(self):
+        script = [("pin", BUDGET), ("pin", DONE), ("unpin", DONE),
+                  ("pin", DONE), ("unpin", DONE), ("pin", DONE), ("unpin", DONE)]
+        with self.peer(script) as db:
+            with self.assertRaisesRegex(PavoError, "budget"), db.pinned():
+                self.fail("rejected pin")
+            db.pin()
+            with self.assertRaisesRegex(PavoError, "transaction"), db.pinned():
+                self.fail("borrowed manual pin")
+            db.unpin()
+            with db.pinned():
+                with self.assertRaisesRegex(PavoError, "transaction"), db.pinned():
+                    self.fail("nested pin")
+                for op in (db.pin, db.unpin):
+                    with self.assertRaisesRegex(PavoError, "transaction"):
+                        op()
+            db.pin()
+            db.unpin()
+
+    def test_release_failure_closes_session_without_masking_body_error(self):
+        for reply, stage in [(BUDGET, "budget"), (None, "transport")]:
+            for body_error in (None, LookupError("caller")):
+                script = [("pin", DONE), ("unpin", reply)]
+                with self.subTest(stage=stage, error=body_error), self.peer(script) as db:
+                    with self.assertRaises(LookupError if body_error else PavoError) as failure:
+                        with db.pinned():
+                            if body_error:
+                                raise body_error
+                    if body_error:
+                        self.assertIs(failure.exception, body_error)
+                    else:
+                        self.assertEqual(failure.exception.stage, stage)
+                    with self.assertRaisesRegex(RuntimeError, "closed"):
+                        db.info()
+
+    def test_terminated_session_skips_release_and_preserves_unknown_commit(self):
+        for reply, stage in [(dict(STORAGE, commitUnknown=True), "storage"), (None, "transport")]:
+            with self.subTest(stage=stage), self.peer([("pin", DONE), ("set", reply)]) as db:
+                with patch.object(db, "unpin", wraps=db.unpin) as release:
+                    with self.assertRaises(PavoError) as failure, db.pinned():
+                        db.set("V", "score", [{"key": 1, "value": 41}])
+                    release.assert_not_called()
+                self.assertEqual(failure.exception.stage, stage)
+                self.assertTrue(failure.exception.commit_unknown)
+                self.assertIsNone(db._proc)
+
+    def test_closed_session_cannot_report_a_successful_release(self):
+        with self.peer([("pin", DONE)]) as db:
+            with self.assertRaisesRegex(PavoError, "transport"), db.pinned():
+                db.close()
+        with self.peer([("pin", DONE), ("set", None)]) as db:
+            with self.assertRaisesRegex(PavoError, "transport"), db.pinned():
+                with self.assertRaises(PavoError) as write:
+                    db.set("V", "score", [{"key": 1, "value": 41}])
+                self.assertTrue(write.exception.commit_unknown)
+
+    def test_optional_info_pin_must_match_exactly(self):
+        with self.assertRaisesRegex(PavoError, "transport"):
+            self.peer([("info", dict(DONE, pinnedRevision=0))])
+        for wrong in (None, 1, False, 0.0, "0"):
+            script = [("pin", DONE), ("info", dict(DONE, pinnedRevision=wrong))]
+            with self.subTest(wrong=wrong), self.peer(script) as db:
+                with self.assertRaisesRegex(PavoError, "transport"), db.pinned():
+                    db.info()
+                self.assertIsNone(db._proc)
 
 
 class DiskReadPages(DiskPeer):

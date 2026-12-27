@@ -26,9 +26,9 @@
 {"op":"set","label":"V","field":"score","updates":[{"key":1,"value":11}]}
 {"op":"query","query":"MATCH (v:V {id:$id}) RETURN v.score AS score","params":{"id":1},"pinned":true}
 {"op":"next"}
+{"op":"unpin"}
 {"op":"query","query":"MATCH (v:V {id:$id}) RETURN v.score AS score","params":{"id":1}}
 {"op":"next"}
-{"op":"unpin"}
 ```
 
 实际客户端应等上一个回应再发下一帧。每个操作以 `{"type":"done","revision":0}` 或 `{"type":"error","code":"bind","message":"..."}` 结束。额外字段由操作决定。整数按 JSON 数字原样传输，调用方应支持有符号 64 位整数。
@@ -36,7 +36,7 @@
 - `info` 返回 `format`、`epoch`、`nodes`、`edges`、`logicalBytes`、`writable`、`hasIndexes`、`propertyIndexes`、`openMs`（打开及完整审计合计）、`audits`、`pinnedRevision`（未固定时为 null）及 `limits`。打开后不再次执行全图审计。
 - 显式传入 `--statement-cache` 后，`info.statementCache` 报告当前 `entries`、`bytes`，上限 `maxEntries`（16）、`maxBytes`（1 MiB），以及累计 `hits`、`misses`、`evictions`、`skipped`。查询、解释和统计共用[未绑定语法树](../../crates/pavodb/DISK_QUERY.md)，仍按请求选择新旧快照。命中和未命中按查找次数计，即使随后的绑定或消费失败也保留该次计数。`skipped` 只计执行成功但因容量或语句形状而放弃存入的未命中。统计不输出语句内容。默认关闭，响应不含此字段。
 - `revision` 是进程内版本，打开从 0 开始。每次实际修改一个或多个节点的成功批次加一。只读或无变化不递增。不能跨重开比较，也不能替代持久提交凭证。
-- `pin` 固定当前版本，重复固定报错。`unpin` 释放。固定将延迟旧磁盘页复用，读取后应尽快释放。示例中的两次查询分别返回 10 和 11，对应版本 0 与 1。
+- `pin` 固定当前版本，重复固定报错。`unpin` 释放。固定将延迟旧磁盘页复用，读取后应尽快释放。示例中的两次查询分别返回 10 和 11，对应版本 0 与 1。 [Python 的 `pinned()`](../../tools/python/README.md) 和 [TypeScript 的 `withPinned`](../../tools/typescript/README.md) 会在作用域退出时释放快照。只需已知键的前后值时，可以在同一独占会话内先查再写，避免跨提交固定。释放后文件未必立即缩小。
 - `set` 仅在写模式可用。`updates` 每次 1 至 4096 项，按表主键的实际类型给出互异的 `key`。只能更新同一标签下已存在节点的同一个非空、非主键、无索引 INT64 属性，前后 JSON 字节宽度须相同。整批一次同步提交，返回 `changed`（实际变化行数）和 `encodedBytes`。提交前检查失败不公布前缀。若进程异常退出、应答丢失或写入回执不完整，关闭并重开核对目标行，禁止按缺少应答推定未提交。
 
 当 `set` 返回 `code: "storage"` 时，错误帧还包含布尔字段 `commitUnknown`。提交前失败时该值为 `false`，原快照仍可用。进入持久提交后报错或更新快照失败时该值为 `true`，进程发出错误帧后结束会话，即使先前固定过快照也不能继续请求。收到 `true` 或旧版缺少该标记的存储错误时，重开核对整批实际值再决定是否重试。其他操作和其他错误类别不发送该字段。

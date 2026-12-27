@@ -210,6 +210,7 @@ def run(args, work):
     files = binaries(directory, SYSTEM)
     env = environment()
     env["PAVO_RUNNER"] = str(files["pavo-runner"])
+    env["PAVO_CLI"] = str(files["pavo"])
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
     checks = []
@@ -295,7 +296,7 @@ def run(args, work):
     step("http", lambda c: c([PYTHON, "crates/pavodb-server/tests/smoke.py",
                               files["pavodb-server"]]), artifacts=["pavodb-server"])
     step("python", lambda c: c([PYTHON, "-m", "unittest", "discover", "-s", "tools/python"]),
-         ["rustc"], ["pavo-runner"])
+         ["rustc"], ["pavo-runner", "pavo"])
     def viewer(call):
         call([PYTHON, "prototypes/hosts/test_viewer_transport.py"])
         call([PYTHON, "prototypes/hosts/test_viewer.py", "--runner", runner])

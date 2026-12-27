@@ -46,11 +46,14 @@ async function profilesFor(db: DiskSession) {
 async function discardReceipt(file: string, target: number) {
   const db = await DiskSession.open({ cli, path: file, write: true });
   const replies: Buffer[] = [];
+  const operations: string[] = [];
   let stage: string, unknown: boolean;
   const send = Wire.prototype.exchange;
   try {
     Wire.prototype.exchange = function<T>(this: Wire, op: string, line: string,
         decode: (bytes: Buffer) => T): Promise<T> {
+      operations.push(op);
+      if (op === "pin") return send.call(this, op, line, decode) as Promise<T>;
       if (op !== "set") throw new Error("unexpected request while discarding set reply");
       return send.call(this, op, line, (frame: Buffer) => {
         replies.push(frame);
@@ -58,7 +61,8 @@ async function discardReceipt(file: string, target: number) {
       }) as Promise<T>;
     };
     try {
-      await db.set("V", "score", [{key: 2, value: 41}, {key: target, value: 31}]);
+      await db.withPinned(() =>
+        db.set("V", "score", [{key: 2, value: 41}, {key: target, value: 31}]));
       throw new Error("missing receipt treated as success");
     } catch (error) {
       if (!(error instanceof PavoError)) throw error;
@@ -67,7 +71,8 @@ async function discardReceipt(file: string, target: number) {
     } finally {
       Wire.prototype.exchange = send;
     }
-    if (replies.length !== 1 || await rejected(db.info()) !== "transport") {
+    if (replies.length !== 1 || operations.join(",") !== "pin,set" ||
+        await rejected(db.info()) !== "transport") {
       throw new Error("request repeated or connection not retired");
     }
   } finally { await db.close(); }
@@ -106,14 +111,19 @@ try {
   try {
     const warm = await writer.query(point, {id: 2});
     const cachedPlan = await writer.query(point, {id: 1}, {explain: true});
-    await writer.pin();
-    const {revision, changed} = await writer.set("V", "score", updates);
-    const before = await writer.query(point, {id: 1}, {pinned: true});
+    const {receipt, before, oldProfile} = await writer.withPinned(async pinned => {
+      const receipt = await writer.set("V", "score", updates);
+      if (pinned !== 0 || (await writer.info()).pinnedRevision !== pinned) {
+        throw new Error("incorrect pinned revision after commit");
+      }
+      return {receipt, before: await writer.query(point, {id: 1}, {pinned: true}),
+        oldProfile: await writer.profile(point, {id: 1}, {pinned: true})};
+    });
+    const {revision, changed} = receipt;
     const now = await writer.query(point, {id: 1});
-    const profiles = {...measured, before: await writer.profile(point, {id: 1}, {pinned: true}),
-      now: await writer.profile(point, {id: 1})};
-    await writer.unpin();
-    const {audits, statementCache: cache} = await writer.info();
+    const profiles = {...measured, before: oldProfile, now: await writer.profile(point, {id: 1})};
+    const {audits, pinnedRevision, statementCache: cache} = await writer.info();
+    if (pinnedRevision !== null) throw new Error("snapshot still held");
     console.log(JSON.stringify({scan, denied, missing, pages, first, after, budget,
       recovered, plan, revision, changed, before, now, audits, profiles, warm, cachedPlan, cache, lost},
       (_, v) => typeof v === "bigint" ? {i64: String(v)} : v));

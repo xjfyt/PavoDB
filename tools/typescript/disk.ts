@@ -156,7 +156,7 @@ function finish(frame: Params, trace: Trace) {
   return p;
 }
 
-function decode(bytes: Buffer, op: string, revision: number | null, updates: number,
+function decode(bytes: Buffer, op: string, revision: number | null, updates: number, pinned: number | null,
                 trace?: Trace, opening?: Partial<OpenAudit>, cache?: Partial<StatementCacheStats>): Done | Batch {
   if (bytes.length > responseLine) throw new Error("disk response exceeds 16 MiB");
   const data = parseFrame(bytes);
@@ -203,6 +203,9 @@ function decode(bytes: Buffer, op: string, revision: number | null, updates: num
     if (op === "query" || op === "explain" || op === "profile" || data.revision !== revision) {
       throw new Error("unexpected disk completion");
     }
+    if (op === "info" && data.pinnedRevision !== undefined && data.pinnedRevision !== pinned) {
+      throw new Error("unexpected pinned revision");
+    }
     if (trace) finish(data, trace);
     if (opening) checkAudit(data, opening);
     if (cache) checkStatementCache(data, cache);
@@ -231,6 +234,7 @@ export class DiskSession {
   #closing = false;
   #revision = 0;
   #pinnedRevision: number | null = null;
+  #scoped = false;
 
   private constructor(wire: Wire) { this.#wire = wire; }
 
@@ -277,7 +281,8 @@ export class DiskSession {
     const count = Array.isArray(fields.updates) ? fields.updates.length : 0;
     const opening = op === "info" ? this.#opening : undefined;
     const cache = op === "info" ? this.#cache : undefined;
-    return this.#wire.exchange(op, line, bytes => decode(bytes, op, revision, count, trace, opening, cache));
+    return this.#wire.exchange(op, line, bytes =>
+      decode(bytes, op, revision, count, this.#pinnedRevision, trace, opening, cache));
   }
 
   async #done(op: string, fields: Params = {}): Promise<Done> {
@@ -299,11 +304,53 @@ export class DiskSession {
     } finally { this.#busy = false; }
   }
 
-  info(): Promise<Done & { openAudit?: OpenAudit; statementCache?: StatementCacheStats }> {
+  info(): Promise<Done & {
+    pinnedRevision?: number | null; openAudit?: OpenAudit; statementCache?: StatementCacheStats;
+  }> {
     return this.#done("info");
   }
-  pin() { return this.#done("pin"); }
-  unpin() { return this.#done("unpin"); }
+
+  async #manualPin(op: "pin" | "unpin") {
+    if (this.#scoped) throw new PavoError("transaction", "snapshot managed by withPinned");
+    return this.#done(op);
+  }
+  pin() { return this.#manualPin("pin"); }
+  unpin() { return this.#manualPin("unpin"); }
+
+  async #releasePin() {
+    if (this.#closing || this.#wire.closed) throw new PavoError("transport", "session closed");
+    try {
+      await this.#done("unpin");
+    } catch (error) {
+      // Failed release leaves the snapshot state uncertain. Do not reuse the session.
+      await this.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  /** Release the snapshot on scope exit. Read it explicitly with { pinned: true }. */
+  async withPinned<T>(work: (revision: number) => T | Promise<T>): Promise<T> {
+    if (typeof work !== "function") throw new TypeError("expected a snapshot callback");
+    if (this.#closing || this.#wire.closed) throw new PavoError("transport", "session closed");
+    if (this.#scoped || this.#pinnedRevision !== null) {
+      throw new PavoError("transaction", "snapshot already pinned");
+    }
+    this.#scoped = true;
+    try {
+      const { revision } = await this.#done("pin");
+      let result: T;
+      try {
+        result = await work(revision);
+      } catch (error) {
+        // Never replace a callback failure, especially an uncertain write, with a cleanup error.
+        await this.#releasePin().catch(() => {});
+        throw error;
+      }
+      await this.#releasePin();
+      return result;
+    } finally { this.#scoped = false; }
+  }
+
   set(label: string, field: string, updates: { key: number | bigint | string; value: number | bigint }[]) {
     return this.#done("set", { label, field, updates });
   }

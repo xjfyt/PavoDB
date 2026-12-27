@@ -94,6 +94,27 @@ try {
 
 默认只读。开启 `write: true` 后，利用 `pin` 和 `unpin` 在同一进程内核对 `set` 前后值。大整数传 `bigint`。[目录更新示例](disk_consumer.ts)与 [Python 对照](../python/check_disk_clients.py)共用相同数据与查询，包括缺参、权限、分页、第二页取消后再查、预算耗尽、执行计划、读键计数、语法树复用、快照和持久化重开。对照脚本另提供一份可丢弃的文件，由独立 Node 测试进程在解码前丢弃实际写回复。两行写入分别覆盖末键无效与整批提交，两种情况均须报告 `commitUnknown`，停用旧会话，再从重开结果判断实际状态。只在该进程串行测试期间临时替换一次回复处理，客户端库本身没有故障开关。
 
+只比较已知键的前后值时，在同一独占写会话先读旧值、写一批、再读新值即可。若提交后还要查询旧版，使用 `withPinned`。下例会修改临时示例库。请用节点 1 分数仍为 10 的独立副本，预期输出版本 0、旧值 10 和新值 11。
+
+```ts
+import { DiskSession } from "./tools/typescript/pavodb.ts";
+const query = "MATCH (v:V {id:$id}) RETURN v.score";
+const db = await DiskSession.open({
+  cli: "target/debug/pavo", path: process.env.PAVO_DEMO!, write: true
+});
+try {
+  const old = await db.withPinned(async revision => {
+    await db.set("V", "score", [{key: 1, value: 11}]);
+    const {rows} = await db.query(query, {id: 1}, {pinned: true});
+    return {revision, rows};
+  });
+  const current = await db.query(query, {id: 1});
+  console.log(old.revision, old.rows, current.rows);
+} finally { await db.close(); }
+```
+
+`withPinned` 等回调结束后释放快照并返回回调的结果。读取旧值要显式传 `pinned: true`。请等待操作完成、结束分页后再返回。已有固定快照时不能进入作用域，作用域内禁止嵌套或手动固定、释放。固定会延迟旧页复用，释放不保证立即缩小文件。每次 `set` 独立提交，回调失败不会撤销写入。若释放失败，会话关闭并保留回调原异常。没有原异常时报告释放错误。
+
 对重复读取，可用 `statementCache: true` 启用[按需语句缓存](../../docs/11-hosts/03-disk-session.md)，默认关闭。CLI 在本次会话内按完整语句文本复用语法树。文本和字面量可能保留到淘汰或关闭，请将敏感值放入参数。每次按实际参数与快照重新绑定，查询、计划和执行统计共用缓存，结果仍逐次生成。开启后，`(await db.info()).statementCache` 提供条目数、计费字节、两项上限及累计命中、未命中、淘汰、跳过次数。字段类型见 [StatementCacheStats](disk.ts)。响应缺少必要统计、容量越界或计数回退时报告 `transport` 并关闭会话。
 
 ### 1、在同一次读取中收集统计

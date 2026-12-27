@@ -88,6 +88,23 @@ with DiskSession(os.environ["PAVO_DEMO"], cli="target/debug/pavo") as db:
 
 写会话可用 `pin()`、`set("V", "score", [{"key": 1, "value": 42}])`、`query(..., pinned=True)` 和 `unpin()` 核对前后值。快照只在当前进程有效。写回执的变更数不得超过输入数，有实际变更时版本加一，无变化时版本保持不变。回执违反这些规则时按提交结果不明处理。
 
+只比较已知键的前后值时，在同一独占写会话先读旧值、写一批、再读新值即可。若提交后还要查询旧版，可用 `pinned()`。下例会修改临时示例库。请用节点 1 分数仍为 10 的独立副本，预期输出版本 0、旧值 10 和新值 11。
+
+```python
+import os
+from pavodb import DiskSession
+
+query = "MATCH (v:V {id:$id}) RETURN v.score"
+with DiskSession(os.environ["PAVO_DEMO"], cli="target/debug/pavo", write=True) as db:
+    with db.pinned() as revision:
+        db.set("V", "score", [{"key": 1, "value": 11}])
+        old = db.query(query, {"id": 1}, pinned=True)
+    current = db.query(query, {"id": 1})
+    print(revision, old.rows, current.rows)
+```
+
+退出内层 `with` 时自动释放快照，包括业务代码抛错的情况。读取旧值要显式传 `pinned=True`，先结束所有分页再退出。已有固定快照时不能进入作用域，作用域内禁止嵌套或手动固定、释放。固定会延迟旧页复用，释放不保证立即缩小文件。每次 `set` 独立提交，退出作用域不会撤销写入。若释放失败，会话关闭并保留原异常。没有原异常时报告释放错误。
+
 `DiskSession.set` 失败时检查 `PavoError.commit_unknown`。为真表示写入可能已落盘，客户端已关闭会话。请重开文件，按主键核对整批实际值，再决定是否重试。提交阶段出错、提交后刷新快照失败、超时或应答丢失都按此处理。旧版 [CLI](../../docs/11-hosts/03-disk-session.md) 的 `set` 存储错误缺少 `commitUnknown` 时也按结果不明处理。明确标记为 `false` 的提交前存储错误及参数或权限拒绝允许继续使用会话。
 
 对重复读取，可用 `statement_cache=True` 启用[按需语句缓存](../../docs/11-hosts/03-disk-session.md)，默认关闭。CLI 在本次会话内按完整语句文本复用语法树。文本和字面量可能保留到淘汰或关闭，请将敏感值放入参数。每次按实际参数与快照重新绑定，查询、计划和执行统计共用缓存，结果仍逐次生成。开启后，`db.info()["statementCache"]` 提供条目数、计费字节、两项上限及累计命中、未命中、淘汰、跳过次数。响应缺少必要统计、容量越界或计数回退时报告 `transport` 并关闭会话。

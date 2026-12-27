@@ -74,22 +74,25 @@ def catalog(cli, path):
         # One syntax tree reused across operations, parameter values and revisions.
         result["warm"] = vars(writer.query(POINT, {"id": 2}))
         result["cachedPlan"] = vars(writer.query(POINT, {"id": 1}, explain=True))
-        writer.pin()
-        receipt = writer.set("V", "score", updates)
-        result.update(revision=receipt["revision"], changed=receipt["changed"],
-                      before=vars(writer.query(POINT, {"id": 1}, pinned=True)),
-                      now=vars(writer.query(POINT, {"id": 1})))
-        result["profiles"].update(before=vars(writer.profile(POINT, {"id": 1}, pinned=True)),
-                                  now=vars(writer.profile(POINT, {"id": 1})))
-        writer.unpin()
+        with writer.pinned() as revision:
+            receipt = writer.set("V", "score", updates)
+            if revision != 0 or writer.info()["pinnedRevision"] != revision:
+                raise RuntimeError("incorrect pinned revision after commit")
+            result.update(revision=receipt["revision"], changed=receipt["changed"],
+                          before=vars(writer.query(POINT, {"id": 1}, pinned=True)))
+            result["profiles"]["before"] = vars(writer.profile(POINT, {"id": 1}, pinned=True))
+        result["now"] = vars(writer.query(POINT, {"id": 1}))
+        result["profiles"]["now"] = vars(writer.profile(POINT, {"id": 1}))
         info = writer.info()
+        if info["pinnedRevision"] is not None:
+            raise RuntimeError("snapshot still held")
         result.update(audits=info["audits"], cache=info["statementCache"])
     return result
 
 
 def discard_receipt(cli, path, target):
     """Mask exactly one real response at the decoder boundary on a disposable file."""
-    replies = []
+    replies, operations = [], []
     with DiskSession(path, cli=cli, write=True) as writer:
         send = writer._exchange
 
@@ -98,6 +101,9 @@ def discard_receipt(cli, path, target):
                 replies.append(frame)
                 return decode(b"")
 
+            operations.append(op)
+            if op == "pin":
+                return send(op, data, decode)
             if op != "set":
                 raise RuntimeError("unexpected request while discarding set reply")
             return send(op, data, discard)
@@ -105,12 +111,13 @@ def discard_receipt(cli, path, target):
         updates = [{"key": 2, "value": 41}, {"key": target, "value": 31}]
         with patch.object(writer, "_exchange", intercept):
             try:
-                writer.set("V", "score", updates)
+                with writer.pinned():
+                    writer.set("V", "score", updates)
             except PavoError as error:
                 stage, unknown = error.stage, error.commit_unknown
             else:
                 raise RuntimeError("missing receipt treated as success")
-        if writer._proc is not None or len(replies) != 1:
+        if writer._proc is not None or len(replies) != 1 or operations != ["pin", "set"]:
             raise RuntimeError("request repeated or connection not retired")
     # The harness can inspect the actual response. The client never received it.
     reply = json.loads(replies[0])
