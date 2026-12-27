@@ -2,7 +2,7 @@
 
 > **对应代码** — [平台检查](../../scripts/check-platform.py) · [脚本回归](../../scripts/test_check_platform.py) · [本地集中检查](01-local-checks.md)
 > **维护提示** — 更换系统基线、原生工具链、二进制名或恢复判据时，同步更新命令和记录模板
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、换机后从这里开始
 
@@ -89,13 +89,26 @@ python3 scripts/check_glibc.py --bin-dir target/release --maximum 2.28 --report 
 
 ## 四、隔离掉电与空间耗尽
 
-Linux x86_64 可在普通用户下运行[虚拟机脚本](../../tools/bench/guest_recovery.py)，只使用可信的本地内核、静态 BusyBox 和同平台候选二进制。内核须内建 ext4、devtmpfs、virtio-blk。要求 QEMU TCG、mkfs.ext4 和 ldd。若发行版未配置默认固件路径，传入 `--bios` 和 `--qemu-data`。示例中所有路径由操作者指定。
+Linux x86_64 可在普通用户下运行[虚拟机脚本](../../tools/bench/guest_recovery.py)，只使用可信的本地内核、静态 BusyBox 和同平台候选二进制。内核须内建 ext4、devtmpfs 与 virtio PCI 支持。默认要求内建 virtio-blk。宿主需要 QEMU TCG、mkfs.ext4，默认还需 ldd。若发行版未配置默认固件路径，传入 `--bios` 和 `--qemu-data`。示例中所有路径由操作者指定。
 
 ```bash
 python3 tools/bench/guest_recovery.py --qemu "$(command -v qemu-system-x86_64)" \
   --kernel "$kernel" --busybox "$busybox" --cli target/release/pavo \
   --runner target/release/pavo-runner --report "$work/power.json"
 ```
+
+对没有内建 virtio-blk 的内核，用 `--virtio-blk` 指向来自同一内核版本和架构的未压缩 `virtio_blk.ko`。初始化脚本只在客机内加载该文件，所需前置驱动仍须内建。使用的静态 BusyBox 需提供 `insmod`。
+
+默认用宿主的 `ldd` 解析两个受信程序。若要核对另一套 x86_64 glibc 运行库，先在目标用户空间用 `ldd` 确认两份程序的完整依赖。将同版的 `ld-linux-x86-64.so.2`、`libc.so.6` 和其他所需库按加载文件名复制为普通文件，单独放入空目录。将该目录传给 `--guest-lib64` 后，脚本只将这些库放入客机 `/lib64`，不再用宿主库补全。目录内禁止符号链接、子目录和无关文件。缺库或版本不合可能导致客机程序无法启动。
+
+```bash
+python3 tools/bench/guest_recovery.py --qemu "$(command -v qemu-system-x86_64)" \
+  --kernel "$kernel" --busybox "$busybox" --virtio-blk "$module" \
+  --guest-lib64 "$runtime" --cli "$bin/pavo" --runner "$bin/pavo-runner" \
+  --report "$work/older-kernel.json"
+```
+
+结果中的 `guestFilesSha256` 记录写入客机初始内存盘的脚本、程序、库和可选驱动的实际字节摘要。恢复核对按解码后的字段名拒绝重复键，并区分整数、浮点数与布尔值。
 
 每项独占全新 96 MiB ext4 文件。虚拟机无网络、共享文件系统或物理磁盘透传。提交前、提交请求已发但未读答复、已读成功答复时，由父进程分别强制结束虚拟机，再从同一磁盘重启。未读答复不证明特定同步点已经执行。另在虚拟机内写满测试盘，要求出现 ENOSPC，释放填充文件后重开。逐项核对节点版本、端点、自环、平行边、索引、再次写入和磁盘点查。报告的启动与重启耗时含虚拟机启动及脚本执行。这项证据不涵盖宿主掉电、设备缓存故障或其他系统。
 

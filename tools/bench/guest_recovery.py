@@ -1,6 +1,6 @@
 """Linux-only disposable VM test. Never formats or mounts a host device.
 
-Supply a matching x86_64 Linux kernel with virtio-blk and ext4 built in, a
+Supply a matching x86_64 Linux kernel with ext4 built in, virtio-blk, a
 static BusyBox, and trusted local PavoDB executables. No root, networking,
 accelerator, host filesystem passthrough or existing disk images required.
 """
@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import time
 
+from result_json import read_object
+
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -33,6 +35,7 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 fail() { echo "PAVO_FAIL $1"; poweroff -f; exit 1; }
 mode=$(sed -n 's/.*case=\([a-z]*\).*/\1/p' /proc/cmdline)
+if [ -f /virtio_blk.ko ]; then insmod /virtio_blk.ko || fail virtio_blk; fi
 for n in 1 2 3 4 5; do [ -b /dev/vda ] && break; sleep 1; done
 mount -t ext4 /dev/vda /data || fail mount
 db=/data/test.pavo
@@ -111,21 +114,44 @@ def archive(out, files):
         emit(directory, stat.S_IFDIR | 0o755)
     emit("dev/console", stat.S_IFCHR | 0o600, device=(5, 1))
     emit("init", stat.S_IFREG | 0o755, INIT.encode())
+    hashes = {"init": hashlib.sha256(INIT.encode()).hexdigest()}
     for path, source in files.items():
-        emit(path, stat.S_IFREG | 0o755, source.read_bytes())
+        data = source.read_bytes()
+        hashes[path] = hashlib.sha256(data).hexdigest()
+        emit(path, stat.S_IFREG | 0o755, data)
     emit("TRAILER!!!", 0)
+    return hashes
 
 
-def rootfs(args, target):
+def guest_files(args):
     files = {"bin/busybox": args.busybox, "bin/pavo": args.cli, "bin/pavo-runner": args.runner}
+    if args.virtio_blk:
+        if not args.virtio_blk.is_file():
+            raise ValueError("expected an uncompressed guest virtio_blk module")
+        files["virtio_blk.ko"] = args.virtio_blk
+    if args.guest_lib64:
+        # A trusted, staged x86-64 runtime. Do not mix in libraries from the host.
+        for lib in sorted(args.guest_lib64.iterdir()):
+            if (lib.is_symlink() or not lib.is_file() or not re.fullmatch(
+                    r"(?:ld-linux-x86-64|lib[A-Za-z0-9_+.-]+)\.so(?:\.[0-9]+)*", lib.name)):
+                raise ValueError("expected regular shared libraries in --guest-lib64")
+            files["lib64/" + lib.name] = lib
+        if not {"lib64/ld-linux-x86-64.so.2", "lib64/libc.so.6"} <= files.keys():
+            raise ValueError("missing guest loader or libc")
+        return files
     for binary in [args.cli, args.runner]:
         deps = subprocess.check_output(["ldd", binary], text=True, timeout=15)
         if "not found" in deps:
             raise RuntimeError("unresolved runtime library")
         for dep in re.findall(r"(/[^\s]+)\s+\(0x[0-9a-f]+\)", deps):
             files[dep.lstrip("/")] = Path(dep)
+    return files
+
+
+def rootfs(args, target):
+    files = guest_files(args)
     with gzip.open(target, "wb", compresslevel=1) as out:
-        archive(out, files)
+        return archive(out, files)
 
 
 def boot(args, directory, mode):
@@ -165,23 +191,29 @@ def boot(args, directory, mode):
     return log.decode(errors="replace"), round(time.monotonic() - start, 3)
 
 
+def same_json(actual, expected):
+    # Equality in Python also accepts True == 1 and 1.0 == 1.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def validate(text, mode):
     start, marker, output = text.partition("PAVO_RECOVERY")
     if not marker or "PAVO_CHECKED" not in output or "PAVO_FAIL" in text:
         raise ValueError("incomplete recovery transcript")
-    results = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    results = [read_object(line) for line in output.splitlines()
+               if line.lstrip().startswith(("{", "["))]
     verify = {"ok": True, "operation": "verify"}
+    checks = [verify, {"columns": [], "rows": []}, {"columns": ["ok"], "rows": [[9]]}, verify]
     if (len(results) != 6 or results[0].get("columns") != ["id", "rev"]
             or results[1].get("columns") != ["src", "mark", "dst"]
-            or results[2:] != [verify, {"columns": [], "rows": []},
-                               {"columns": ["ok"], "rows": [[9]]}, verify]):
+            or not same_json(results[2:], checks)):
         raise ValueError("index verification or post-recovery write failed")
     rows = [r.get("rows") for r in results[:2]]
     if mode == "space" and "PAVO_FULL" not in start:
         raise ValueError("no ENOSPC evidence")
     old = [[[0, 0], [1, 0]], [[0, 0, 0], [0, 1, 1]]]
     new = [[[0, 1], [2, 1]], [[0, 0, 0], [0, 2, 2], [0, 3, 2]]]
-    state = "old" if rows[:2] == old else "new" if rows[:2] == new else "partial"
+    state = "old" if same_json(rows, old) else "new" if same_json(rows, new) else "partial"
     if state not in {"before": {"old"}, "pending": {"old", "new"},
                      "ack": {"new"}, "space": {"old"}}[mode]:
         raise ValueError(f"unexpected recovered state: {state}")
@@ -192,24 +224,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("qemu", "cli", "runner", "kernel", "busybox"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--virtio-blk", type=Path, help="matching uncompressed virtio_blk.ko for the guest")
+    parser.add_argument("--guest-lib64", type=Path, help="staged guest /lib64, replaces host ldd resolution")
     parser.add_argument("--bios", type=Path)
     parser.add_argument("--qemu-data", type=Path)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
         parser.error("run as a non-root user on Linux x86_64")
-    for key in ("qemu", "cli", "runner", "kernel", "busybox", "bios", "qemu_data"):
+    for key in ("qemu", "cli", "runner", "kernel", "busybox", "bios", "qemu_data",
+                "virtio_blk", "guest_lib64"):
         value = getattr(args, key)
         if value:
             setattr(args, key, value.resolve(strict=True))
     if args.report.exists():
         parser.error("provide a new report path")
-    report = dict(schema=1, kernel=digest(args.kernel), cli=digest(args.cli), runner=digest(args.runner),
+    report = dict(schema=1, kernel=digest(args.kernel),
                   qemu=subprocess.check_output([args.qemu, "--version"], text=True).splitlines()[0],
                   device="96 MiB ext4, virtio-blk, cache=none", cases={})
     with tempfile.TemporaryDirectory(prefix="pavo-guest-") as tmp:
         root = Path(tmp)
-        rootfs(args, root / "root.gz")
+        files = rootfs(args, root / "root.gz")
+        report.update(guestFilesSha256=files, cli=files["bin/pavo"], runner=files["bin/pavo-runner"])
         for name in ("before", "pending", "ack", "space"):
             case = report["cases"][name] = {"status": "fail"}
             with tempfile.TemporaryDirectory(dir=root) as trial:
