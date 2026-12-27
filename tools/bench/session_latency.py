@@ -28,6 +28,70 @@ from workload_report import P1_FRAME_BYTES, SIZES, check_session_terminal, exact
 
 FRAME = P1_FRAME_BYTES
 TOTAL = 2 * 1024**2
+ALLOCATION_SOURCE = {"Linux": "stat.st_blocks * 512", "Windows": "FILE_STANDARD_INFO.AllocationSize"}
+
+
+def linux_sizes(path):
+    info = path.stat()
+    blocks = getattr(info, "st_blocks", None)
+    require(type(blocks) is int and 0 <= blocks < 2**64 // 512, "invalid stat.st_blocks")
+    return info.st_size, blocks * 512  # st_blksize is the preferred I/O size, not this unit.
+
+
+def windows_reader():
+    """Read EOF and filesystem allocation on one metadata handle per sample."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Standard(c.Structure):
+        _fields_ = [("AllocationSize", c.c_int64), ("EndOfFile", c.c_int64),
+                    ("NumberOfLinks", w.DWORD), ("DeletePending", w.BYTE), ("Directory", w.BYTE)]
+
+    api = c.WinDLL("kernel32", use_last_error=True)
+    api.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    api.CreateFileW.restype = w.HANDLE
+    api.GetFileInformationByHandleEx.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
+    api.CloseHandle.argtypes = [w.HANDLE]
+    api.GetFileInformationByHandleEx.restype = api.CloseHandle.restype = w.BOOL
+
+    def read(path):
+        # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING.
+        handle = api.CreateFileW(str(path), 0x80, 7, None, 3, 0, None)
+        if handle == c.c_void_p(-1).value:
+            raise c.WinError(c.get_last_error())
+        try:
+            info = Standard()
+            # FileStandardInfo (1) also reports allocation for ordinary files,
+            # where GetCompressedFileSizeW can return the logical length.
+            if not api.GetFileInformationByHandleEx(handle, 1, c.byref(info), c.sizeof(info)):
+                raise c.WinError(c.get_last_error())
+            require(not info.Directory and info.AllocationSize >= 0, "invalid FILE_STANDARD_INFO")
+            return info.EndOfFile, info.AllocationSize
+        finally:
+            if not api.CloseHandle(handle):
+                raise c.WinError(c.get_last_error())
+
+    return read
+
+
+def sample_file(database, report, reader, *, closed=False):
+    # Allocation is an instantaneous filesystem observation. It can be above or
+    # below EOF, and does not measure device writes or exclusive physical space.
+    if reader is None:
+        size = database.stat().st_size
+    else:
+        size, allocated = reader(database)
+        observation = report["allocation"]
+        if closed:
+            exact(len(observation["samplesBytes"]), 101, "write allocation samples")
+            observation["closedBytes"] = allocated
+        else:
+            observation["samplesBytes"].append(allocated)
+    if closed:
+        report["closedFileBytes"] = size
+    else:
+        require(size > 0, "missing database length")
+        report.setdefault("fileBytes", []).append(size)
 
 
 def build_plan(spec, pin_writes):
@@ -93,7 +157,7 @@ def verify_final(report, final):
     report["remaining"] -= 1
 
 
-def exchange(stdin, stdout, plan, report, *, database=None):
+def exchange(stdin, stdout, plan, report, *, database=None, reader=None):
     labels = [kind for kind, _ in plan]
     require(len(labels) == 1407 and labels.count("write") == 100, "unexpected P1 workload")
     report.update(labels=labels, responseNs=[], planned=Counter(labels), verified=Counter(),
@@ -121,12 +185,9 @@ def exchange(stdin, stdout, plan, report, *, database=None):
             expected = "batch" if j < len(batches) else terminal["type"]
             require(frame.get("type") == expected, f"unexpected frame {i} ({kind})")
         report["responseNs"].append(elapsed)
-        # Sample *after* the receipt. This is the logical file length, not
-        # allocated storage or a count of physical disk writes.
+        # Keep both observations outside the request-to-receipt interval.
         if database is not None and (i == 0 or kind == "write"):
-            size = database.stat().st_size
-            require(size > 0, "missing database length")
-            report.setdefault("fileBytes", []).append(size)
+            sample_file(database, report, reader)
     report["inputSha256"] = hashlib.sha256(sent).hexdigest()
     try:
         disk_session.validate(plan[:-1], raw[:-len(line)], report)
@@ -139,6 +200,9 @@ def exchange(stdin, stdout, plan, report, *, database=None):
 
 
 def measure(command, cwd, plan, report, timeout):
+    reader = None
+    if "allocation" in report:
+        reader = windows_reader() if sys.platform == "win32" else linux_sizes
     start = time.perf_counter_ns()
     deadline = time.monotonic() + timeout
     # A worker producing diagnostics must not fill a pipe while we await stdout.
@@ -156,7 +220,7 @@ def measure(command, cwd, plan, report, timeout):
             timer.start()
             try:
                 database = Path(cwd) / "clone.pavo"
-                exchange(proc.stdin, proc.stdout, plan, report, database=database)
+                exchange(proc.stdin, proc.stdout, plan, report, database=database, reader=reader)
                 proc.stdin.close()
                 require(not proc.stdout.read(1), "trailing response")
             finally:
@@ -175,7 +239,7 @@ def measure(command, cwd, plan, report, timeout):
             exact(proc.returncode, 0, "worker exit")
             require(errors.seek(0, 2) == 0, "unexpected diagnostics")
             exact(len(report["fileBytes"]), 101, "write length samples")
-            report["closedFileBytes"] = database.stat().st_size
+            sample_file(database, report, reader, closed=True)
             require(0 < metrics["peakRssBytes"] <= 128 * 2**20, "invalid peak RSS")
             require(sum(report["responseNs"]) <= elapsed, "impossible response times")
         except BaseException:
@@ -282,6 +346,8 @@ def private_copy(args, spec, report):
 
 def run(args, report):
     spec = signature(args.scale, args.distribution)
+    if getattr(args, "observe_allocation", False):
+        report["allocation"] = dict(source=ALLOCATION_SOURCE[report["os"]], samplesBytes=[])
     report.update(statementCache=args.statement_cache, pinWrites=args.pin_writes,
                   verifyReopen=args.verify_reopen or args.windows_sparse_copy)
     with private_copy(args, spec, report) as (cli, db):
@@ -308,6 +374,9 @@ def main(argv=None):
                         help="check both updated keys and one control after a read-only reopen")
     parser.add_argument("--windows-sparse-copy", action="store_true",
                         help="mark the private Windows clone sparse, then also verify the reopen")
+    parser.add_argument("--observe-allocation", action="store_true",
+                        help="sample filesystem allocation after initial info, each write and close. "
+                             "Sampling adds work between timed requests and excludes device I/O counts")
     parser.add_argument("--timeout", type=int, default=900, help="whole CLI session in seconds")
     args = parser.parse_args(argv)
     if args.windows_sparse_copy and sys.platform != "win32":

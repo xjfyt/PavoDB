@@ -11,7 +11,8 @@ from bench import Failure, fingerprint, require
 from compare_sessions import CLOCK_SLACK_SECONDS
 import disk_session
 from result_json import read_object
-from session_latency import FRAME, TOTAL, build_plan, reopen_frames, reopen_script, summarize, verify_final
+from session_latency import (ALLOCATION_SOURCE, FRAME, TOTAL, build_plan, reopen_frames,
+                             reopen_script, summarize, verify_final)
 import workload_process
 from workload_report import SIZES, check_session_terminal, exact, signature
 
@@ -23,6 +24,25 @@ def _digest(value, length=64):
 
 def _positive(value):
     return type(value) is int and 0 < value < 2**64
+
+
+def _allocation(report):
+    if "allocation" not in report:
+        return {}
+    observation = report["allocation"]
+    require(type(observation) is dict and set(observation) == {"source", "samplesBytes", "closedBytes"},
+            "incomplete allocation observation")
+    exact(observation["source"], ALLOCATION_SOURCE[report["os"]], "allocation source")
+    samples, closed = observation["samplesBytes"], observation["closedBytes"]
+    require(type(samples) is list and len(samples) == 101, "invalid allocation sample count")
+    # Sparse files can have holes. Filesystems can also allocate beyond EOF.
+    windows = report["os"] == "Windows"
+    values = [*samples, closed]
+    require(all(type(n) is int and 0 <= n < 2**64 and (n < 2**63 if windows else n % 512 == 0)
+                for n in values), "invalid allocation bytes")
+    return dict(allocation=dict(source=observation["source"], initialBytes=samples[0],
+                                lastWriteBytes=samples[-1], closedBytes=closed,
+                                maxSampledBytes=max(values)))
 
 
 def _plan(report):
@@ -157,7 +177,8 @@ def review(path):
     return dict(revision=report["revision"], os=report["os"], operations=len(labels),
                 pinWrites=report["pinWrites"], statementCache=report["statementCache"],
                 sparseCopy=sparse, verifyReopen=verify, elapsedNs=elapsed,
-                writeNs=stats["write"], slowestWrite=writes.index(max(writes)) + 1)
+                writeNs=stats["write"], slowestWrite=writes.index(max(writes)) + 1,
+                **_allocation(report))
 
 
 def main(argv=None):

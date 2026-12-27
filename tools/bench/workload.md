@@ -193,6 +193,18 @@ python3 tools/bench/session_latency.py --workspace large-long-tail --scale large
 
 `fileBytes` 在首条状态和每次成功写入回执后读取，`closedFileBytes` 在进程退出后读取。均为文件逻辑长度，不能据此推断实际分配、刷盘量或空闲空间。回执耗时无法直接拆出存储层成本，也不能与一次性喂入整份请求的整场耗时互换。程序、驱动、请求、输出、夹具和标记均保留摘要。报告不含原始帧，重放需保留对应输入和程序。
 
+可选的 `--observe-allocation` 同时记录文件系统报告的分配字节数。参数可与 `--verify-reopen` 或 Windows 的 `--windows-sparse-copy` 组合。以全程固定读版本的普通副本为例。
+
+```bash
+python3 tools/bench/session_latency.py --workspace large-long-tail --scale large --distribution long-tail \
+  --cli "$NEW_CLI" --revision "$NEW_REV" --verify-reopen --observe-allocation --report allocation.json
+python3 tools/bench/verify_latency.py allocation.json
+```
+
+`allocation.samplesBytes` 和 `fileBytes` 按序一一对应。下标 0 为初始状态，1 至 100 为各次写入成功后。`allocation.closedBytes` 在进程退出后、可选重开前读取。Windows 通过只读元数据句柄读取 [FILE_STANDARD_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info) 的 `AllocationSize` 与 `EndOfFile`，Linux 取同次 [stat](https://docs.python.org/3/library/os.html#os.stat_result.st_blocks) 的 `st_blocks × 512` 与 `st_size`。分配量可能低于或高于逻辑长度，不能推算设备写入量、独占空间或两次采样之间的峰值。采样在单笔计时之外，会增加请求间隔和整场时间。
+
+[复核器](verify_latency.py)对存在的 `allocation` 校验平台、样本数和各值，另列初始、末笔、关闭后和已采样最大值。省略选项时不产生该字段。
+
 ### 3、关闭后核对数据和 Windows 副本属性
 
 使用 `--verify-reopen` 对闭库后的副本做第二次核对。该步骤在计时窗口外另启一个只读 CLI，独立应用 128 MiB 和 `--timeout` 限制。要求只审计一次、会话版本从 0 开始、没有固定旧版、图的规模不变。检查节点 1、2 都是更新后的值，节点 3 保持原值，并核对重开前后的文件摘要。报告中 `reopen` 单列 `process`、`fileSha256`、`outputSha256` 和 `verifiedNodes`。不要将两次开库的耗时相加后归给写请求。

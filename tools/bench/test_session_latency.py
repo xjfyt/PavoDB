@@ -15,6 +15,7 @@ from unittest.mock import patch
 from bench import Failure
 from disk_session import requests, signature, transcript
 import session_latency as latency
+from verify_latency import review
 from workload import state
 
 
@@ -212,6 +213,94 @@ class Latency(unittest.TestCase):
                              database=Database())
         self.assertEqual(report["fileBytes"], list(range(100, 201)))
         self.assertEqual(report["responseNs"], [1] * 1407)
+        self.assertNotIn("allocation", report)
+
+    def test_observation_is_after_each_receipt_and_after_worker_exit(self):
+        clock, observed = 0, []
+
+        def tick():
+            nonlocal clock
+            clock += 1
+            return clock
+
+        def sizes(path):
+            nonlocal clock
+            self.assertEqual(path.name, "clone.pavo")
+            self.assertEqual(worker.stdin.closed, len(observed) == 101)
+            self.assertEqual(bool(reaped.called), len(observed) == 101)
+            clock += 1_000_000
+            observed.append(512 * len(observed))
+            return path.stat().st_size, observed[-1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, out = root / "graph.pavo", root / "result.json"
+            source.write_bytes(b"x" * 4097)
+            (root / "workload-input.json").write_bytes(encode(state(source, self.spec)))
+            args = ["--cli", __file__, "--revision", "a" * 40, "--workspace", tmp,
+                    "--scale", "small", "--distribution", "uniform", "--report", str(out),
+                    "--statement-cache", "--observe-allocation"]
+            frames = self.frames.copy()
+            for i in (0, -1):
+                frames[i] = encode(dict(json.loads(frames[i]), format=2, epoch=1,
+                                        limits=dict(maxGraphBytes=2**32)))
+            metrics = dict(peakRssBytes=4096, rssSource="wait4 ru_maxrss", cpuSource="wait4",
+                           userCpuSeconds=0.001, systemCpuSeconds=0)
+            with patch.object(latency, "install", return_value="Linux RLIMIT_AS virtual address space"), \
+                    patch.object(latency.time, "perf_counter_ns", tick), \
+                    patch.object(latency, "linux_sizes", sizes), \
+                    patch.object(latency.sys, "platform", "linux"), \
+                    patch.object(latency.platform, "system", return_value="Linux"), \
+                    patch.object(latency.platform, "machine", return_value="x86_64"), \
+                    patch.object(latency.threading, "Timer"), \
+                    patch.object(latency.meter, "linux_metrics", return_value=metrics) as reaped, \
+                    patch.object(latency.subprocess, "Popen") as start, redirect_stdout(io.StringIO()):
+                worker = start.return_value.__enter__.return_value
+                worker.stdin, worker.stdout = io.BytesIO(), io.BytesIO(b"".join(frames))
+                worker.returncode = 0
+                self.assertEqual(latency.main(args), 0)
+            record = json.loads(out.read_bytes())
+            self.assertEqual(record["fileBytes"], [4097] * 101)
+            self.assertEqual(record["closedFileBytes"], 4097)
+            self.assertEqual(record["allocation"], dict(source="stat.st_blocks * 512",
+                             samplesBytes=[512 * n for n in range(101)], closedBytes=101 * 512))
+            self.assertEqual(record["responseNs"], [1] * 1407)
+            self.assertEqual(record["process"]["elapsedNs"], 101_000_000 + 2 * 1407 + 1)
+            self.assertEqual(source.read_bytes(), b"x" * 4097)
+            self.assertEqual(review(out)["allocation"]["maxSampledBytes"], 101 * 512)
+
+    def test_linux_blocks_use_512_byte_units_even_with_large_io_size(self):
+        class Sample:
+            def stat(self):
+                return SimpleNamespace(st_size=1000, st_blocks=count, st_blksize=4096)
+
+        for count in (0, 1, 2**24):
+            self.assertEqual(latency.linux_sizes(Sample()), (1000, count * 512))
+        for count in (None, True, -1, 1.0, 2**55):
+            with self.subTest(blocks=count), self.assertRaises(Failure):
+                latency.linux_sizes(Sample())
+
+    def test_native_observer_only_reads_an_existing_file(self):
+        if latency.sys.platform not in ("win32", "linux"):
+            self.skipTest("allocation sampling requires Windows or Linux")
+        read = latency.windows_reader() if latency.sys.platform == "win32" else latency.linux_sizes
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clone.pavo"
+            with self.assertRaises(OSError):
+                read(path)
+            self.assertFalse(path.exists())
+            data = b"x" * 4097
+            path.write_bytes(data)
+            before = path.stat()
+            with path.open("r+b"):
+                size, allocation = read(path)
+            self.assertEqual(size, len(data))
+            self.assertGreaterEqual(allocation, 0)
+            read(path)
+            after = path.stat()
+            for key in ("st_file_attributes", "st_mtime_ns", "st_ino"):
+                self.assertEqual(getattr(before, key, None), getattr(after, key, None))
+            self.assertEqual(path.read_bytes(), data)
 
     def test_exchange_error_reaps_the_child(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(latency.subprocess, "Popen") as start, \

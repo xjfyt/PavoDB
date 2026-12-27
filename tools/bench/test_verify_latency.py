@@ -95,6 +95,40 @@ class VerifyLatency(unittest.TestCase):
             self.assertEqual(result["pinWrites"], pin)
             self.assertIs(result["verifyReopen"], reopen)
             self.assertIs(result["sparseCopy"], windows and reopen)
+            self.assertNotIn("allocation", result)
+
+    def test_allocation_can_exceed_eof_or_shrink_and_is_separate_from_file_length(self):
+        for windows, reopen in ((False, False), (True, False), (True, True)):
+            raw = example(windows=windows, reopen=reopen)
+            source = "FILE_STANDARD_INFO.AllocationSize" if windows else "stat.st_blocks * 512"
+            values = [0, 2**34] + [4096] * 99
+            raw["allocation"] = dict(source=source, samplesBytes=values, closedBytes=8192)
+            with self.subTest(windows=windows, reopen=reopen):
+                summary = review(self.save(raw))
+                self.assertEqual(summary["allocation"], dict(source=source, initialBytes=0,
+                                 lastWriteBytes=4096, closedBytes=8192, maxSampledBytes=2**34))
+                self.assertEqual(summary["slowestWrite"], 55)
+
+    def test_allocation_must_be_complete_and_match_the_platform(self):
+        raw = example()
+        observation = dict(source="stat.st_blocks * 512", samplesBytes=[512] * 101, closedBytes=0)
+        raw["allocation"] = observation
+        self.reject(raw, [
+            ("allocation", None), ("allocation", True), ("allocation", dict(observation, extra=0)),
+            ("allocation", "source", "FILE_STANDARD_INFO.AllocationSize"),
+            ("allocation", "samplesBytes", [512] * 100), ("allocation", "samplesBytes", [512] * 102),
+            ("allocation", "samplesBytes", "0" * 101), ("allocation", "samplesBytes", 0, False),
+            ("allocation", "samplesBytes", 100, 512.0), ("allocation", "samplesBytes", 45, -512),
+            ("allocation", "samplesBytes", 80, 513), ("allocation", "closedBytes", True),
+            ("allocation", "closedBytes", 2**64), ("allocation", "closedBytes", 1),
+        ])
+        for missing in observation:
+            incomplete = {k: v for k, v in observation.items() if k != missing}
+            self.reject(raw, [("allocation", incomplete)])
+        raw = example(windows=True)
+        raw["allocation"] = dict(observation, source="FILE_STANDARD_INFO.AllocationSize")
+        self.reject(raw, [("allocation", "source", observation["source"]),
+                          ("allocation", "closedBytes", 2**63), ("allocation", "samplesBytes", 50, -1)])
 
     def test_reconstructs_order_cache_and_input(self):
         raw = example(pin=55, cache=True)
