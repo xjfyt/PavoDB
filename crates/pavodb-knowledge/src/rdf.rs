@@ -115,13 +115,29 @@ impl Fact {
     }
     /// Produce the N-Quads spelling, using one separating space and trailing dot.
     pub fn nquad(&self) -> String {
-        let mut out = format!("{} {} {}", self.subject, self.predicate, self.object);
+        let mut out = String::new();
+        self.append_nquad(&mut out);
+        out
+    }
+
+    pub(crate) fn append_nquad(&self, out: &mut String) {
+        out.reserve(
+            self.subject.len()
+                + self.predicate.len()
+                + self.object.len()
+                + self.graph.as_ref().map_or(0, |g| g.len() + 1)
+                + 5,
+        );
+        out.push_str(&self.subject);
+        out.push(' ');
+        out.push_str(&self.predicate);
+        out.push(' ');
+        out.push_str(&self.object);
         if let Some(g) = &self.graph {
             out.push(' ');
             out.push_str(g);
         }
         out.push_str(" .\n");
-        out
     }
 }
 

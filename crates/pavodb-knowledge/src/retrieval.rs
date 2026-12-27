@@ -3,11 +3,14 @@
 use crate::*;
 use pavodb::{BulkNode, Database, Params, SearchIndex, Value, json};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 mod communities;
 mod refresh;
 mod saved;
+#[cfg(test)]
+mod tests;
 pub use communities::Community;
 pub use refresh::{RefreshIndex, RefreshPhase, RefreshStatus, RefreshTiming, SearchScope};
 const FORMAT: u32 = 1;
@@ -104,6 +107,18 @@ impl Search {
     }
 }
 
+// Only document-local blank terms change when scoped to a revision.
+fn projection_fact<'a>(fact: &'a Fact, origin: &Origin, revision: u64) -> Cow<'a, Fact> {
+    if fact.subject.starts_with("_:")
+        || fact.object.starts_with("_:")
+        || fact.graph.as_ref().is_some_and(|g| g.starts_with("_:"))
+    {
+        Cow::Owned(fact.scoped(origin, revision))
+    } else {
+        Cow::Borrowed(fact)
+    }
+}
+
 impl Projection {
     fn new(owner: &Knowledge, view: &View, b: &Budget) -> Result<Self> {
         b.check()?;
@@ -119,7 +134,6 @@ impl Projection {
         let mut dimension = None;
         for (_, rev, doc) in owner.visible(view) {
             b.tick(1 + doc.assertions.len() + doc.vector.len())?;
-            let valid = |a: &&Assertion| a.valid.contains(view.valid_at);
             let complete = doc
                 .assertions
                 .iter()
@@ -131,10 +145,13 @@ impl Projection {
                 b.charge(doc.text.len())?;
                 text.push_str(&doc.text);
             }
-            for a in doc.assertions.iter().filter(valid) {
+            for a in &doc.assertions {
+                if !complete && !a.valid.contains(view.valid_at) {
+                    continue;
+                }
                 b.charge(256 + a.fact.size())?;
                 text.push('\n');
-                text.push_str(&a.fact.scoped(&rev.origin, rev.revision).nquad());
+                projection_fact(&a.fact, &rev.origin, rev.revision).append_nquad(&mut text);
             }
             let embedding = if complete && !doc.vector.is_empty() {
                 if dimension.is_some_and(|d| d != doc.vector.len()) {
