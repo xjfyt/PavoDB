@@ -63,7 +63,7 @@ jobs:
         env:
           PAVO_RUNNER: ${{ matrix.runner }}
           PAVO_CLI: ${{ matrix.cli }}
-      - run: node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
+      - run: node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts tools/typescript/import.test.ts
         env:
           PAVO_RUNNER: ${{ matrix.runner }}
           PAVO_CLI: ${{ matrix.cli }}

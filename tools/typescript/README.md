@@ -1,6 +1,6 @@
 # Node.js 与 TypeScript 客户端
 
-> **对应代码** — [会话与事务](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts) · [磁盘会话](disk.ts) · [分页与提交故障测试](disk.test.ts)
+> **对应代码** — [会话、事务与多批预览](pavodb.ts) · [JSONL 传输](wire.ts) · [检索示例](graphrag.ts) · [集成测试](pavodb.test.ts) · [磁盘会话](disk.ts) · [分页与提交故障测试](disk.test.ts) · [多批预览测试](import.test.ts)
 > **维护提示** — 变更运行器版本、文件打开、整数、事务、分页或子进程语义时同步更新
 > **最后验证** — 2026-12-27
 
@@ -11,10 +11,10 @@
 ```bash
 cargo build --locked -p pavodb-runner -p pavodb
 node tools/typescript/graphrag.ts
-node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
+node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts tools/typescript/import.test.ts
 ```
 
-示例构建内存图，以“树冠覆盖”为主题起点，返回两篇文章和“图 1”“第 6 页”。示例与测试默认使用本仓 `target/debug/pavo-runner`，可用 `PAVO_RUNNER` 覆盖。接入外部项目需显式传递可信的运行器路径或设置该环境变量。将 `pavodb.ts`、`wire.ts` 和 `disk.ts` 放在同一目录，使用 ESM 加载。`pavodb.ts` 会加载磁盘模块，即使只使用普通会话也需要这三个文件。本目录尚未发布到注册表。
+示例构建内存图，以“树冠覆盖”为主题起点，返回两篇文章和“图 1”“第 6 页”。示例与普通会话测试默认使用本仓 `target/debug/pavo-runner`，可用 `PAVO_RUNNER` 覆盖。按需会话和多批预览测试默认使用 `target/debug/pavo`，可用 `PAVO_CLI` 覆盖。接入外部项目请显式传递可信的程序路径。将 `pavodb.ts`、`wire.ts` 和 `disk.ts` 放在同一目录，使用 ESM 加载。`pavodb.ts` 会加载磁盘模块，即使只使用普通会话也需要这三个文件。本目录尚未发布到注册表。
 
 ## 二、使用会话
 
@@ -150,3 +150,24 @@ try {
 ```
 
 分页时提供 `onProfile(report, revision)` 即开启统计。`pages` 或 `query` 启用 `timing: true` 时须同时提供 `onProfile`。逐页消费以及等待下一次迭代的时间计入 `consumerNs`。回调只接收已核对的终帧。正常完成时 `report.complete` 为真。提前取消或执行失败时为假，修订为 `null`，需要丢弃暂存行。带报告的执行错误是 `PavoError` 的子类 `ProfileError`。类型 `DiskProfile`、`ProfiledResult` 与 `OpenAudit` 见 [disk.ts](disk.ts)。缺少必要统计、完成行数或页数与实收不符、计时矛盾均按传输失败处理。统计与 `explain: true` 互斥。
+
+## 六、多批导入只读预览
+
+按[多批 CLI 示例](../../docs/11-hosts/00-overview.md#6在同一份快照上试算多批)准备已有库 `demo.pavo` 和输入文件 `series.json`。在仓库根目录运行以下 `.mts` 文件。Windows 的程序名加 `.exe`，也可设置 `PAVO_CLI` 后省略 `cli`。
+
+```ts
+import { previewImportSeries } from "./tools/typescript/pavodb.ts";
+const report = await previewImportSeries("demo.pavo", "crm", "series.json", {
+  cli: "target/debug/pavo", timeoutMs: 120_000,
+});
+console.log(report.position, report.projectedPosition); // 0, 2
+for (const batch of report.batches) {
+  console.log(batch.sequence, batch.status, batch.inserted, batch.rejections);
+}
+```
+
+每次调用以 `pavo --import-series-preview` 完整只读打开现有数据库。输入文件最多 4 MiB，1 至 64 批，每批最多 4096 行，合计最多 65,536 行。客户端和 CLI 分别读取同一文件，调用期间请保持输入不变。预览不创建数据库、不改写文件、不推进收据。
+
+`position` 是实际位置。只有 `ready` 推进 `projectedPosition`，供后批引用。`duplicate` 和 `rejected` 保持预计位置，拒绝后可在后批用同一序号修正。发生业务拒绝时仍返回包含全部批次的 `ImportSeriesPreview`。实际提交前须重新核对。超出安全整数范围的序号与位置用 `bigint` 表示。
+
+`maxGraphBytes` 和 `maxOpenRecords` 限制完整开库，`querySteps` 和 `queryBytes` 限制整组试算。请使用安全整数，后三项也接受 `bigint`。默认子进程超时为 120000 毫秒，报告上限为 16 MiB。超时、进程异常或报告不完整会抛出 `PavoError`，`commitUnknown` 始终为 `false`。参数或输入预检失败可能抛出原生异常。

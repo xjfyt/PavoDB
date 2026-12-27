@@ -1,6 +1,6 @@
 # Python 本地客户端
 
-> **对应代码** — [客户端](pavodb.py)、[快照参数测试](test_inspect_disk.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[磁盘分页与提交故障用例](test_disk_session.py)和[超时测试](test_watchdog.py)
+> **对应代码** — [客户端](pavodb.py)、[快照参数测试](test_inspect_disk.py)、[GraphRAG 示例](graphrag.py)、[集成用例](test_pavodb.py)、[多批预览测试](test_import_series.py)、[磁盘分页与提交故障用例](test_disk_session.py)和[超时测试](test_watchdog.py)
 > **维护提示** — 修改进程协议、事务、错误或过程参数时更新
 > **最后验证** — 2026-12-27
 
@@ -51,7 +51,7 @@ with Session() as db:
 
 ## 四、集中验证
 
-完成工作区构建后从仓库根目录执行。测试默认使用 `target/debug/pavo-runner`，Windows 加 `.exe`，也可设置 `PAVO_RUNNER` 覆盖。只使用内存图和临时文件。超时、响应编号错误和提交应答丢失用例通过 `rustc` 临时编译[故障测试程序](../acceptance/fixtures/fault_runner.rs)。运行客户端本身无需编译器。
+完成工作区构建后从仓库根目录执行。测试默认使用 `target/debug/pavo-runner`，Windows 加 `.exe`，也可设置 `PAVO_RUNNER` 覆盖。多批预览测试还使用同目录的 `pavo`，可以设置 `PAVO_CLI` 指向其他构建。只使用内存图和临时文件。超时、响应编号错误和提交应答丢失用例通过 `rustc` 临时编译[故障测试程序](../acceptance/fixtures/fault_runner.rs)。运行客户端本身无需编译器。
 
 ```bash
 python3 -m unittest discover -s tools/python
@@ -147,3 +147,20 @@ python3 tools/python/check_disk_clients.py --cli target/debug/pavo
 python3 tools/python/inspect_disk.py "$PAVO_DEMO" --cli target/debug/pavo \
   --query 'MATCH (v:V {id:$id}) RETURN v.score' --params '{"id":2}' --output "$dir/snapshot.html"
 ```
+
+## 六、在同一份快照上试算多批
+
+按[多批预览示例](../../docs/11-hosts/00-overview.md#6在同一份快照上试算多批)准备现有的 `demo.pavo` 和 `series.json`。用 `cli` 指定可信的 `pavo` 路径，Windows 加 `.exe`。省略 `cli` 时读取环境变量 `PAVO_CLI`。
+
+```python
+from pavodb import preview_import_series
+
+report = preview_import_series("demo.pavo", "crm", "series.json", cli="target/debug/pavo")
+print(report["position"], report["projectedPosition"])  # 0 2
+for batch in report["batches"]:
+    print(batch["sequence"], batch["status"], batch["rejections"])
+```
+
+函数通过 `--import-series-preview` 只读打开整库，不创建数据库或临时输入文件。客户端和命令行分别读取输入，调用期间请保持文件不变。输入上限为 4 MiB，包含 1 至 64 批。每批最多 4,096 行，总计最多 65,536 行。用 `max_graph_bytes`、`max_open_records` 限制开库，用 `query_steps`、`query_bytes` 限制全部批次共享的预算。`timeout` 单位为秒，默认 120。
+
+返回完整报告，序号与位置为 Python 整数。只有 `ready` 推进预计位置。`duplicate` 与 `rejected` 均保留在原位置，即使用同一序号修正成功，也能查到之前的拒绝原因。预览不会提交数据。文件缺失抛出 `FileNotFoundError`。预算耗尽、超时或报告不完整等错误抛出 `PavoError`，不返回部分结果。客户端收齐可信 CLI 的输出后，按 16 MiB 的上限检查整行报告。该值不限制子进程或客户端的峰值内存。

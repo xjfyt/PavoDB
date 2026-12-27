@@ -14,7 +14,8 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Callable, Iterator, Optional, Union
 
-__all__ = ["DiskSession", "PavoError", "Prepared", "ProfiledResult", "Result", "Session"]
+__all__ = ["DiskSession", "PavoError", "Prepared", "ProfiledResult", "Result", "Session",
+           "preview_import_series"]
 PathLike = Union[str, os.PathLike]
 Options = Optional[dict[str, Any]]
 _MAX_REQUEST = 4 * 1024 * 1024
@@ -467,6 +468,145 @@ class Session(_Child):
 
 def _count(value: Any) -> bool:
     return type(value) is int and 0 <= value < 2**64
+
+
+def _series_shape(path: Path) -> list[tuple[int, int, int]]:
+    # A valid prefix is not a complete series. Keep the expected sequence and
+    # row bounds, releasing the input objects before starting the CLI.
+    with path.open("rb") as stream:
+        raw = stream.read(_MAX_REQUEST + 1)
+    if len(raw) > _MAX_REQUEST:
+        raise ValueError("series input exceeds 4 MiB")
+    try:
+        doc = _load_frame(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid JSON import series") from exc
+    if (not isinstance(doc, dict) or doc.keys() != {"batches"}
+            or not isinstance(doc["batches"], list) or not 1 <= len(doc["batches"]) <= 64):
+        raise ValueError("expected 1..64 batches")
+    shape = []
+    total = 0
+    for item in doc["batches"]:
+        if (not isinstance(item, dict) or item.keys() != {"sequence", "nodes", "edges"}
+                or not _count(item["sequence"]) or not isinstance(item["nodes"], list)
+                or not isinstance(item["edges"], list)):
+            raise ValueError("invalid import batch")
+        nodes, edges = len(item["nodes"]), len(item["edges"])
+        total += nodes + edges
+        if nodes + edges > 4096 or total > 65536:
+            raise ValueError("too many import rows")
+        shape.append((item["sequence"], nodes, edges))
+    return shape
+
+
+def _series_report(raw: bytes, shape: list[tuple[int, int, int]], rejected: bool) -> dict:
+    if (len(raw) > 16 * 1024 * 1024 or not raw.endswith(b"\n") or raw.count(b"\n") != 1
+            or raw.find(b"\r", 0, -2) >= 0):
+        raise ValueError("expected one complete series report")
+    doc = _load_frame(raw)
+    if (not isinstance(doc, dict) or doc.keys() != {"position", "projectedPosition", "batches"}
+            or not _count(doc["position"]) or not _count(doc["projectedPosition"])
+            or not isinstance(doc["batches"], list) or len(doc["batches"]) != len(shape)):
+        raise ValueError("invalid series envelope")
+    cursor = doc["position"]
+    failed = False
+    counts = ("inserted", "updated", "unchanged")
+    numbers = (*counts, "position", "projectedPosition", "sequence")
+    for row, (seq, nodes, edges) in zip(doc["batches"], shape):
+        if (not isinstance(row, dict) or row.keys() != {*numbers, "status", "rejections"}
+                or not all(_count(row[k]) for k in numbers) or row["position"] != doc["position"]
+                or row["sequence"] != seq or not isinstance(row["rejections"], list)):
+            raise ValueError("inconsistent batch fields")
+        status, errors = row["status"], row["rejections"]
+        changed = sum(row[k] for k in counts)
+        if status == "ready":
+            if seq != cursor + 1 or not changed or changed != nodes + edges or errors:
+                raise ValueError("invalid ready batch")
+            cursor = seq
+        elif status == "duplicate":
+            if not 1 <= seq <= cursor or nodes + edges == 0 or changed or errors:
+                raise ValueError("invalid duplicate batch")
+        elif status == "rejected" and 1 <= len(errors) <= max(1, nodes + edges) and not changed:
+            failed = True
+            previous = 0
+            for err in errors:
+                if (not isinstance(err, dict) or err.keys() != {"group", "row", "stage", "message"}
+                        or err["stage"] not in ("import", "constraint", "bind")
+                        or not isinstance(err["message"], str) or not err["message"].encode("utf-8")):
+                    raise ValueError("invalid rejection")
+                group, index = err["group"], err["row"]
+                if group == "batch" and index is None and len(errors) == 1:
+                    break
+                if (seq != cursor + 1 or group not in ("node", "edge") or not _count(index)
+                        or not 1 <= index <= (nodes if group == "node" else edges)):
+                    raise ValueError("invalid rejection position")
+                offset = index if group == "node" else nodes + index
+                if offset <= previous:
+                    raise ValueError("out-of-order rejection")
+                previous = offset
+        else:
+            raise ValueError("invalid batch status")
+        if row["projectedPosition"] != cursor:
+            raise ValueError("inconsistent projected position")
+    if cursor != doc["projectedPosition"] or failed != rejected:
+        raise ValueError("incomplete or contradictory series result")
+    return doc
+
+
+def preview_import_series(database: PathLike, source: str, input_file: PathLike, *,
+                          cli: Optional[PathLike] = None, timeout: float = 120,
+                          max_graph_bytes: Optional[int] = None, max_open_records: Optional[int] = None,
+                          query_steps: Optional[int] = None, query_bytes: Optional[int] = None) -> dict:
+    """Read-only cumulative preview. Rejected batches remain in a complete report."""
+    if cli is None:
+        cli = os.environ.get("PAVO_CLI")
+    if not cli:
+        raise ValueError("supply a trusted CLI path or set PAVO_CLI")
+    if type(timeout) not in (int, float) or not 0 < timeout <= (2**31 - 1) / 1000:
+        raise ValueError("expected a positive finite timeout in seconds")
+    if (not isinstance(source, str) or not source.strip() or source.startswith("--")
+            or len(source.encode("utf-8")) > 1024 or re.search(r"[\x00-\x1f\x7f-\x9f]", source)):
+        raise ValueError("invalid import source")
+    if any(os.fspath(p) == ":memory:" for p in (database, input_file, cli)):
+        raise ValueError("expected file paths on disk")
+    db, path = Path(database).absolute(), Path(input_file).absolute()
+    for file in (db, path):
+        if file.is_symlink():
+            raise ValueError("expected a regular file, not a symlink")
+        if not file.is_file():
+            raise FileNotFoundError(file)
+    args = [str(Path(cli).absolute()), "--import-series-preview", str(db),
+            "--source", source, "--input", str(path)]
+    for flag, value, low, high in (
+        ("--max-graph-bytes", max_graph_bytes, 1, 2**32),
+        ("--max-open-records", max_open_records, 0, 2**64 - 1),
+        ("--query-steps", query_steps, 1, 2**64 - 1),
+        ("--query-bytes", query_bytes, 1, 2**64 - 1),
+    ):
+        if value is not None:
+            if type(value) is not int:
+                raise TypeError(f"{flag} must be an integer")
+            if not low <= value <= high:
+                raise ValueError(f"invalid {flag}")
+            args.extend([flag, str(value)])
+    shape = _series_shape(path)
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise PavoError("timeout", "import preview timed out") from exc
+    try:
+        error = result.stderr.decode("utf-8")
+        rejected = result.returncode == 1 and error in (
+            "pavo: batch rejected", "pavo: batch rejected\n", "pavo: batch rejected\r\n")
+        if result.returncode == 1 and not result.stdout and not rejected:
+            match = re.fullmatch(r"pavo: (?:(budget|storage|import|constraint|bind): )?([^\r\n]+)(?:\r?\n)?", error)
+            if match:
+                raise PavoError(match[1] or "import", match[2])
+        if not rejected and (result.returncode != 0 or error):
+            raise ValueError("unexpected import preview exit")
+        return _series_report(result.stdout, shape, rejected)
+    except (ValueError, RecursionError) as exc:
+        raise PavoError("transport", str(exc)) from exc
 
 
 def _audit(info: dict, opening: dict) -> None:

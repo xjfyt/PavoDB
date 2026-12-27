@@ -42,7 +42,7 @@ python3 -m unittest discover -s tools/bench
 python3 -m unittest discover -s tools/python
 python3 -m unittest discover -s tools/rdf
 python3 -m unittest discover -s tools/mcp
-node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
+node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts tools/typescript/import.test.ts
 cargo run --locked --example indexed_search
 python3 tools/bench/commit_crash.py --runner target/debug/pavo-runner
 python3 prototypes/hosts/test_viewer.py --runner target/debug/pavo-runner
@@ -62,7 +62,7 @@ git diff --cached --check
 ```bash
 cargo test --locked -p pavodb-storage maintenance::
 cargo test --locked -p pavodb-storage --example sparse_audit
-cargo test --locked -p pavodb --test snapshot_query --test import_batches
+cargo test --locked -p pavodb --test snapshot_query --test import_batches --test import_series_cli --test cli
 cargo test --locked -p pavodb --test disk_profile --test disk_profile_cli --test disk_import --test disk_import_cli
 cargo test --locked -p pavodb-knowledge --test validation_qualified --test validation_paths --test validation_datetime --test validation_pattern --test refresh_index
 cargo build --locked --release -p pavodb --example profile_sessions --example disk_import --example statement_cache

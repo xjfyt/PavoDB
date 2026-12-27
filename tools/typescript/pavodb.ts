@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { Wire, PavoError, parameters, type Params, type Result } from "./wire.ts";
+import { Wire, PavoError, parameters, parseFrame, type Params, type Result } from "./wire.ts";
 
 export { PavoError, type Params, type Result, type Value } from "./wire.ts";
 
@@ -202,3 +204,159 @@ export class Session implements Transaction {
 }
 
 export { DiskSession, type DiskOptions, type ReadOptions, type StatementCacheStats } from "./disk.ts";
+
+export interface ImportSeriesOptions {
+  cli?: string;
+  timeoutMs?: number;
+  maxGraphBytes?: number;
+  maxOpenRecords?: number | bigint;
+  querySteps?: number | bigint;
+  queryBytes?: number | bigint;
+}
+
+export interface ImportSeriesPreview {
+  position: number | bigint;
+  projectedPosition: number | bigint;
+  batches: {
+    sequence: number | bigint;
+    position: number | bigint;
+    projectedPosition: number | bigint;
+    status: "ready" | "duplicate" | "rejected";
+    inserted: number;
+    updated: number;
+    unchanged: number;
+    rejections: {
+      group: "batch" | "node" | "edge";
+      row: number | null;
+      stage: "import" | "bind" | "constraint";
+      message: string;
+    }[];
+  }[];
+}
+
+function unsigned(value: number | bigint) {
+  return typeof value === "bigint" ? value >= 0n && value <= 0xffff_ffff_ffff_ffffn
+    : Number.isSafeInteger(value) && value >= 0;
+}
+
+type BatchShape = {sequence: number | bigint; nodes: number; edges: number};
+
+// Retain the shape, not the properties, while the CLI opens the graph.
+async function seriesShape(file: string): Promise<BatchShape[]> {
+  const limit = 4 * 1024 * 1024;
+  const chunks: Buffer[] = [];
+  for await (const chunk of createReadStream(file, {end: limit})) chunks.push(chunk);
+  const input = Buffer.concat(chunks);
+  if (input.length > limit) throw new RangeError("batch exceeds 4 MiB");
+  const doc = parseFrame(input);
+  if (!Array.isArray(doc?.batches) || Object.keys(doc).length !== 1 ||
+      !doc.batches.length || doc.batches.length > 64) throw new TypeError("expected 1..64 batches");
+  let total = 0;
+  const shape: BatchShape[] = [];
+  for (const batch of doc.batches) {
+    if (!unsigned(batch?.sequence) || !Array.isArray(batch.nodes) || !Array.isArray(batch.edges) ||
+        Object.keys(batch).length !== 3) throw new TypeError("invalid import batch");
+    const nodes = batch.nodes.length, edges = batch.edges.length;
+    total += nodes + edges;
+    if (nodes + edges > 4096 || total > 65_536) throw new RangeError("too many import rows");
+    shape.push({sequence: batch.sequence, nodes, edges});
+  }
+  return shape;
+}
+
+function decodePreview(expected: BatchShape[], output: Buffer, rejected: boolean): ImportSeriesPreview {
+  function check(ok: boolean): asserts ok {
+    if (!ok) throw new Error("invalid import preview");
+  }
+  check(output.length > 1 && output.indexOf(10) === output.length - 1 &&
+    !output.subarray(0, -2).includes(13));
+  const result: ImportSeriesPreview = parseFrame(output);
+  check(Object.keys(result).length === 3 && unsigned(result.projectedPosition) &&
+    unsigned(result.position) && Array.isArray(result.batches) && result.batches.length === expected.length);
+  let projected = BigInt(result.position), anyRejected = false;
+  for (const [i, batch] of result.batches.entries()) {
+    const {sequence, nodes, edges} = expected[i];
+    const {status, inserted, updated, unchanged, rejections} = batch;
+    const count = nodes + edges;
+    check(Object.keys(batch).length === 8 && batch.sequence === sequence &&
+      batch.position === result.position && Array.isArray(rejections) &&
+      [inserted, updated, unchanged].every(n => Number.isInteger(n) && n >= 0) &&
+      inserted + updated + unchanged === (status === "ready" ? count : 0) &&
+      (rejections.length > 0) === (status === "rejected"));
+    if (status === "ready") {
+      check(count > 0 && BigInt(sequence) === projected + 1n);
+      projected++;
+    } else if (status === "duplicate") {
+      check(count > 0 && sequence > 0 && BigInt(sequence) <= projected);
+    } else {
+      check(status === "rejected");
+      anyRejected = true;
+      let last = 0;
+      for (const error of rejections) {
+        const {group, row, stage, message} = error;
+        check(Object.keys(error).length === 4 && ["import", "constraint", "bind"].includes(stage) &&
+          typeof message === "string" && !!message && message.isWellFormed());
+        if (group === "batch") {
+          check(row === null && rejections.length === 1);
+        } else {
+          check((group === "node" || group === "edge") && BigInt(sequence) === projected + 1n &&
+            row !== null && Number.isInteger(row) && row > 0 && row <= (group === "node" ? nodes : edges));
+          const index = group === "node" ? row : nodes + row;
+          check(index > last);
+          last = index;
+        }
+      }
+    }
+    check(unsigned(batch.projectedPosition) && BigInt(batch.projectedPosition) === projected);
+  }
+  check(anyRejected === rejected && BigInt(result.projectedPosition) === projected);
+  return result;
+}
+
+/** Preview one source on an existing read-only snapshot. Rejected batches are returned in place. */
+export async function previewImportSeries(
+  database: string, source: string, inputFile: string,
+  {cli = process.env.PAVO_CLI, timeoutMs = 120_000, maxGraphBytes, maxOpenRecords, querySteps, queryBytes}:
+    ImportSeriesOptions = {},
+): Promise<ImportSeriesPreview> {
+  if (!cli || [database, inputFile, cli].some(p => typeof p !== "string" || !p || !p.isWellFormed() ||
+      p.includes("\0") || p === ":memory:")) throw new TypeError("expected file paths and a trusted CLI");
+  if (typeof source !== "string" || !source.trim() || !source.isWellFormed() || source.startsWith("--") ||
+      /\p{Cc}/u.test(source) || Buffer.byteLength(source) > 1024) throw new TypeError("invalid source");
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff) throw new RangeError("invalid timeoutMs");
+  const command = resolve(cli), path = resolve(database), file = resolve(inputFile);
+  const args = ["--import-series-preview", path, "--source", source, "--input", file];
+  for (const [name, value] of [["max-graph-bytes", maxGraphBytes], ["max-open-records", maxOpenRecords],
+    ["query-steps", querySteps], ["query-bytes", queryBytes]] as const) {
+    if (value === undefined) continue;
+    if (typeof value !== "number" && (typeof value !== "bigint" || name === "max-graph-bytes")) {
+      throw new TypeError(`invalid --${name}`);
+    }
+    if (!unsigned(value) || (!value && name !== "max-open-records") ||
+        (name === "max-graph-bytes" && value > 2 ** 32)) throw new RangeError(`invalid --${name}`);
+    args.push("--" + name, String(value));
+  }
+  if (!(await lstat(path)).isFile() || !(await lstat(file)).isFile()) throw new Error("expected existing regular files");
+  const shape = await seriesShape(file);
+  return new Promise((done, fail) => {
+    const child = execFile(command, args, {
+      encoding: "buffer", windowsHide: true, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      const diagnostic = stderr.toString("utf8");
+      const rejected = error?.code === 1 && /^pavo: batch rejected(?:\r?\n)?$/.test(diagnostic);
+      if (!rejected && (error || stderr.length)) {
+        const detail = /^pavo: (?:(budget|storage|import|constraint|bind): )?([^\r\n]+)(?:\r?\n)?$/.exec(diagnostic);
+        if (error?.code === 1 && !stdout.length && detail && Buffer.from(diagnostic).equals(stderr)) {
+          return fail(new PavoError(detail[1] ?? "import", detail[2]));
+        }
+        if (error?.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+          return fail(new PavoError("timeout", "import preview timed out"));
+        }
+        return fail(new PavoError("transport", "import preview process failed"));
+      }
+      try { done(decodePreview(shape, stdout, rejected)); }
+      catch { fail(new PavoError("transport", "invalid import preview report")); }
+    });
+    child.stdin?.end();
+  });
+}
