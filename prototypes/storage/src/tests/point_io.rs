@@ -248,7 +248,11 @@ fn sweep(phase: Phase) -> Result<()> {
     // Capture the actual success path instead of assuming a fixed I/O count.
     let expected = exercise(&original.0, phase, Failure::Once, usize::MAX, false)?;
     let prefix = match phase {
-        Phase::Commit => staged_io(&original.0)?,
+        Phase::Commit => {
+            let prefix = staged_io(&original.0)?;
+            assert!(!prefix.is_empty(), "fixture did not exercise staging I/O");
+            prefix
+        }
         Phase::Close => Vec::new(),
     };
     assert!(expected.starts_with(&prefix));
