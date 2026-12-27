@@ -92,6 +92,34 @@ def fields(row, previous):
     return version
 
 
+def pause_bounds(previous):
+    if previous["backups"] == 0:
+        return 0, 60  # Initial setup instead of a pause.
+    intended = min(previous["pauseSeconds"],
+                   previous["requestedSeconds"] - previous["elapsedSeconds"])
+    return max(0, intended - 0.05), intended + MAX_GAP
+
+
+def failure_details(row, previous):
+    # A failed attempt can already have changed every counter. Only the
+    # preceding checked cycle belongs to the verified prefix.
+    keys = ("elapsedSeconds", *COUNTS, *PEAKS, *DURATIONS, *UNKNOWN)
+    last = {k: previous[k] for k in keys if k in previous} if previous["backups"] else None
+    result = dict(lastComplete=last, attemptGap=None)
+    cycle = row.get("cycle")
+    if not isinstance(cycle, dict):
+        return result
+    seq, start = cycle.get("sequence"), cycle.get("startedSeconds")
+    if (integer(seq, 1) and seq == previous["backups"] + 1
+            and seconds(start, row["elapsedSeconds"]) and start >= previous["elapsedSeconds"]
+            and previous["elapsedSeconds"] < previous["requestedSeconds"]):
+        low, high = pause_bounds(previous)
+        gap = start - previous["elapsedSeconds"]
+        result["attemptGap"] = dict(sequence=seq, seconds=gap, minimum=low, maximum=high,
+                                    inRange=low <= gap <= high)
+    return result
+
+
 def check_cycle(row, prev):
     cycle = row["cycle"]
     names = {"sequence", "startedSeconds", "writerPid", "recoverySeconds", "handles",
@@ -105,11 +133,10 @@ def check_cycle(row, prev):
     start = cycle["startedSeconds"]
     require(seconds(start, row["elapsedSeconds"]), "invalid cycle start")
     gap = start - prev["elapsedSeconds"]
-    if prev["backups"] == 0:
-        require(0 <= gap <= 60, "unexpected setup delay")
-    else:
-        intended = min(row["pauseSeconds"], row["requestedSeconds"] - prev["elapsedSeconds"])
-        require(max(0, intended - 0.05) <= gap <= intended + MAX_GAP, "unexpected pause")
+    low, high = pause_bounds(prev)
+    kind = "setup delay" if prev["backups"] == 0 else "pause"
+    require(low <= gap <= high,
+            f"unexpected {kind} before cycle {cycle['sequence']}: {gap:.6f}s outside {low}..{high}s")
     duration = row["elapsedSeconds"] - start
     recovered = cycle["recoverySeconds"]
     require(0 < duration <= 180 and seconds(recovered, 60) and recovered > 0, "invalid recovery")
@@ -194,12 +221,15 @@ def validate(row, previous):
 def verify(stream, expected_digest=None):
     previous = None
     line_number = 0
+    failure = {}
     for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
         line_number += 1
         try:
             require(len(line) <= MAX_LINE and line.endswith(b"\n"), "oversized or truncated line")
             row = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
             validate(row, previous)
+            if row["status"] == "fail":
+                failure = failure_details(row, previous)
             if expected_digest is not None:
                 require(row["binarySha256"] == expected_digest, "binary digest mismatch")
         except (ValueError, OverflowError, RecursionError) as exc:
@@ -209,7 +239,7 @@ def verify(stream, expected_digest=None):
     state = previous["status"]
     version = previous.get("schemaVersion", 1)
     return dict(status="incomplete" if state == "running" else state, schemaVersion=version,
-                binaryChecked=expected_digest is not None, records=line_number,
+                binaryChecked=expected_digest is not None, records=line_number, **failure,
                 completed24h=version == 2 and state == "pass" and previous["completed24h"],
                 **{k: previous[k] for k in ("elapsedSeconds", "requestedSeconds", "binarySha256",
                                            *COUNTS, *PEAKS, *DURATIONS, *UNKNOWN) if k in previous})

@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import session_lifetime as life
 
@@ -32,6 +32,39 @@ def check(data):
 
 
 class WriterReport(unittest.TestCase):
+    def test_pause_runs_from_sample_time_including_report_writes(self):
+        now = 100
+        times = []
+        db, proc, clock = Mock(), Mock(), Mock()
+        db._proc = proc
+        proc.poll.return_value = None
+        db.info.side_effect = [dict(revision=i, audits=1) for i in range(3)]
+        clock.perf_counter = lambda: now
+        clock.perf_counter_ns = clock.time_ns = lambda: now * life.SECOND
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def write(**row):
+            times.append(row["elapsedNs"])
+            if row["revision"] == 1:
+                advance(3)
+
+        def exercise(_, i):
+            advance(1)
+            return i + 1
+
+        clock.sleep.side_effect = advance
+        with patch.object(life, "time", clock), patch.object(life.soak, "time", clock), \
+                patch.object(life.soak, "sample", return_value=(4, 512)), \
+                patch.object(life, "exercise", side_effect=exercise), \
+                patch.object(life.soak, "verify"):
+            self.assertEqual(life.run_batches(db, proc, Path(__file__), 10, 10, 1, None, write),
+                             (2, False))
+        self.assertEqual(times, [0, life.SECOND, 11 * life.SECOND])
+        clock.sleep.assert_called_once_with(6)
+
     def test_cache_counts_follow_the_observed_statements_and_stabilize(self):
         rows = records()
         rows[0]["kind"] = "writer-cache-v1"

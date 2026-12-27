@@ -62,6 +62,98 @@ def audit(rows):
 
 
 class SoakEvidence(unittest.TestCase):
+    def test_report_latency_is_part_of_the_pause_not_extra_sleep(self):
+        # Advance one virtual second per complete cycle. A slow flush after
+        # cycle 1 must not change its timestamp or reset the pause deadline.
+        def trial(path, flush):
+            now = 100
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            clock = Mock()
+            clock.time = clock.perf_counter = clock.monotonic = lambda: now
+            clock.sleep.side_effect = advance
+
+            def work(_cli, _path, batch, expected, stats, cycle):
+                advance(1)
+                n = cycle["sequence"]
+                stats.update(backups=n, acknowledged=n * batch, cancelled=n * batch, disconnects=n,
+                             maxHandles=1, maxPeakRssBytes=2, maxDiskBytes=3, slowestRecoverySeconds=1)
+                cycle.update(handles=1, peakRssBytes=2, diskBytes=3, recoverySeconds=1,
+                             writerPid=1 if stats["driverPid"] != 1 else 2,
+                             verifiedScore=expected - batch, scores=score_pair(0))
+                return expected - batch
+
+            def write(line, **options):
+                print(line, **options)
+                if (json.loads(line)["cycle"] or {}).get("sequence") == 1:
+                    advance(flush)
+
+            with patch.object(soak, "time", clock), patch.object(soak, "seed"), \
+                    patch.object(soak, "exercise", side_effect=work), \
+                    patch.object(soak, "print", write, create=True):
+                return soak.run(Path(__file__), path, 30, 1, 30)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "slow.jsonl"
+            self.assertEqual(trial(path, 7.25)["status"], "pass")
+            with path.open("rb") as stream:
+                result = verify(stream)
+            self.assertEqual((result["backups"], result["elapsedSeconds"]), (2, 31))
+            late = Path(tmp) / "late.jsonl"
+            with self.assertRaisesRegex(ValueError, "unexpected pause"):
+                trial(late, 35)
+            with late.open("rb") as stream:
+                result = verify(stream)
+            self.assertEqual(result["status"], "fail")
+            self.assertEqual(result["lastComplete"]["backups"], 1)
+            self.assertEqual(result["attemptGap"], dict(sequence=2, seconds=35, minimum=28.95,
+                                                        maximum=34, inRange=False))
+
+    def test_failed_attempt_does_not_extend_the_complete_prefix(self):
+        a, b, c, _ = records()
+        failed = dict(c, status="fail", error="ValueError", acknowledged=3, cancelled=7)
+        result = audit([a, b, failed])
+        self.assertFalse(result["completed24h"])
+        self.assertEqual(result["acknowledged"], 3)  # Preserve the original terminal counters.
+        self.assertEqual(result["lastComplete"]["acknowledged"], 2)
+        self.assertEqual(result["lastComplete"]["cancelled"], 2)
+        self.assertEqual(result["lastComplete"]["unconfirmedOld"], 1)
+        self.assertTrue(result["attemptGap"]["inRange"])
+        for cycle in (None, {}, {"sequence": True}, dict(c["cycle"], sequence=3),
+                      dict(c["cycle"], startedSeconds=True), dict(c["cycle"], startedSeconds=89),
+                      dict(c["cycle"], startedSeconds=211)):
+            with self.subTest(cycle=cycle):
+                tail = audit([a, b, dict(failed, cycle=cycle)])
+                self.assertEqual(tail["status"], "fail")
+                self.assertIsNone(tail["attemptGap"])
+                self.assertEqual(tail["lastComplete"], result["lastComplete"])
+        first = audit([a, dict(b, status="fail", error="OSError")])
+        self.assertIsNone(first["lastComplete"])
+        self.assertEqual(first["attemptGap"]["maximum"], 60)
+        a, b, c, _ = records(legacy=True, lost=False)
+        legacy = audit([a, b, dict(c, status="fail", error="OSError")])
+        self.assertEqual(legacy["lastComplete"]["backups"], 1)
+        self.assertIsNone(legacy["attemptGap"])
+        self.assertNotIn("lastComplete", audit(records()))
+        self.assertNotIn("attemptGap", audit([a, b]))
+
+    def test_failed_pause_diagnostic_uses_the_same_exact_boundaries(self):
+        a, b, c, _ = records()
+        for gap, allowed in ((29.9375, False), (30, True), (35, True), (35.0625, False)):
+            cycle = dict(c["cycle"], startedSeconds=b["elapsedSeconds"] + gap)
+            elapsed = cycle["startedSeconds"] + 90
+            row = dict(c, cycle=cycle, elapsedSeconds=elapsed, wallSeconds=elapsed)
+            failed = audit([a, b, dict(row, status="fail", error="ValueError")])
+            self.assertEqual(failed["attemptGap"]["inRange"], allowed)
+            if allowed:
+                self.assertEqual(audit([a, b, row])["status"], "incomplete")
+            else:
+                with self.assertRaisesRegex(ValueError, "unexpected pause before cycle 2"):
+                    audit([a, b, row])
+
     def test_stop_is_a_checked_terminal_not_a_timing_pass(self):
         a, b, c, _ = records()
         end = dict(b, status="stopped", cycle=None, stopReason="stop-file",
@@ -123,7 +215,7 @@ class SoakEvidence(unittest.TestCase):
 
     def test_marker_polls_do_not_shorten_wait(self):
         with patch.object(soak, "stop_requested", return_value=False), \
-                patch.object(soak.time, "monotonic", side_effect=[4, 4, 4.25, 4.375]), \
+                patch.object(soak.time, "perf_counter", side_effect=[4, 4, 4.25, 4.375]), \
                 patch.object(soak.time, "sleep") as nap:
             self.assertFalse(soak.wait_for_stop(Path("unused"), 0.375))
             self.assertEqual([c.args[0] for c in nap.call_args_list], [0.2, 0.125])

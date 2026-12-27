@@ -97,7 +97,8 @@ def run_batches(db, proc, path, seconds, interval, batch, marker, record, statem
                peakRssBytes=peak, fileBytes=path.stat().st_size)
         if revision:
             remaining_ns = seconds * SECOND - elapsed
-            stopped = soak.wait_for_stop(marker, min(interval, remaining_ns / SECOND))
+            stopped = soak.wait_for_stop(marker, min(interval, remaining_ns / SECOND),
+                                         since=(start + elapsed) / SECOND)
             if stopped or remaining_ns <= 0:
                 return revision, stopped
         for _ in range(batch):

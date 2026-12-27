@@ -50,18 +50,14 @@ def prepare_stop_file(marker, report):
     return marker
 
 
-def wait_for_stop(marker, delay):
-    """Only called between complete cycles. Use a monotonic deadline for short polls."""
-    if marker is None:
-        if delay > 0:
-            time.sleep(delay)
-        return False
-    deadline = time.monotonic() + delay
+def wait_for_stop(marker, delay, *, since=None):
+    """Measure the pause from the recorded sample, including the report flush."""
+    deadline = (time.perf_counter() if since is None else since) + delay
     while not stop_requested(marker):
-        remaining = deadline - time.monotonic()
+        remaining = deadline - time.perf_counter()
         if remaining <= 0:
             return False
-        time.sleep(min(0.2, remaining))
+        time.sleep(remaining if marker is None else min(0.2, remaining))
     return True
 
 
@@ -264,7 +260,8 @@ def run(cli, report, seconds, batch, pause, lost_receipt=False, *, stop_file=Non
                     record()
                     stats["cycle"] = None
                     remaining = seconds - stats["elapsedSeconds"]
-                    stopped = wait_for_stop(marker, min(pause, remaining))
+                    stopped = wait_for_stop(marker, min(pause, remaining),
+                                            since=start + stats["elapsedSeconds"])
                     if stopped or remaining <= 0:
                         break
             if stopped or stop_requested(marker):
