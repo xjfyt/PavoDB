@@ -2,7 +2,7 @@
 
 > **对应代码** — [派生表](src/index.rs) · [记录提交](src/records.rs) · [读取](src/reader/seek.rs) · [兼容回归](src/tests/index.rs)
 > **维护提示** — 修改元数据编码、表定义、不可变属性、统计口径或提交路径时，重跑新旧程序交替读写
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、适用范围
 
@@ -139,3 +139,29 @@ Windows 11 x64、Rust 1.98.1 release、每进程 128 MiB 提交量上限、种�
 | `auditNs`、`openNs` | 完整核验耗时，以及外层打开到核验成功的总耗时。`openNs` 由宿主记录，含 `auditNs` |
 
 计时分段取样，不在每条记录上读取时钟。逻辑键数不能换算成物理读盘次数。分配失败、稀疏身份和过宽端点可能改变检查路径。详见[分段、混合回退和损坏键回归](src/tests/rebuild_batches.rs)。
+
+## 七、稀疏身份与宽键对照
+
+[审计示例](examples/sparse_audit.rs)用[合成规则](examples/sparse/fixture.rs)生成等量节点和关系，每种各为基数加 5 条。基数须为 128 到 524288 之间的二次幂。用 262144、524288 对照两种规模。小于 262144 时走直接查键，仅用于快速复验。关系身份留有间隙，末条为 `u64::MAX`。
+
+| 负载 | 构造与预期 |
+|---|---|
+| `singleton` | 每个方向的每个端点恰好出现一次 |
+| `rare` | 每 128 条的第二条重复首条的端点，包括五条尾边中的第二条 |
+| `spaced` | 轮换基数的八分之一组端点，每组出现 8 或 9 次 |
+| `offset` | 沿用轮换端点。前四分之一基数的最后一条恰好用满 20 位偏移，下一条改用全宽键 |
+| `wide` | 在同一位置把源端点从 22 位最大值切换为首个超宽值，余下两端均超宽。此组还会少命中端点缓存 |
+
+```bash
+cargo test --locked -p pavodb-storage --lib sparse_audit
+cargo test --locked -p pavodb-storage --example sparse_audit
+cargo build --locked --release -p pavodb-storage --example sparse_audit
+target/release/examples/sparse_audit prepare rare 262144 rare.pavo
+target/release/examples/sparse_audit sample rare 262144 rare.pavo
+```
+
+`prepare` 只创建新文件，常驻建图后重新逐行读取，按独立端点扫描与每个主键 18 字节核对审计费用。准备阶段需要单独预留内存。`sample` 只读同一份文件，先在未计量扣费的预算下计时，再抽查边并另跑一次计量。两次命令的 `usage` 均为步数和字节，必须一致。抽查只验证负载特征，仍需在试验前后独立核对文件摘要。
+
+对照逐键版本 `439673d` 时，在隔离的旧版源码中放入相同的示例和合成规则，使用独立构建目录。两版交替启动新进程，核对相同输入下的非计时字段和程序身份。示例的 `ns.open` 只含只读打开，`ns.audit` 为随后的完整审计。每轮先把 `ns.edgePass` 与 `ns.finish` 相加再汇总，避免漏掉尾批。这个合计还包括关系解码和端点检查。
+
+[小批回归](src/tests/sparse_audit.rs)在两个方向的索引间隙分别补入多余键，同时删除另一项以维持总数，复核缺失身份和费用边界。6 MiB 上限只用于[邻接工作数组](src/index/audit.rs)，不包含端点缓存、排序开销或进程内存的其他部分。

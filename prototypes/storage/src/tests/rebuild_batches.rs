@@ -6,6 +6,9 @@ use crate::{
 use pavodb_contracts::{Direction, Field, json};
 use std::collections::BTreeMap;
 
+#[path = "sparse_audit.rs"]
+mod sparse_audit;
+
 const HIGH: u64 = u64::MAX - 1;
 const EDGES: [(u64, u64, u64); 7] = [
     (2, HIGH, 1),
