@@ -81,7 +81,8 @@ def _counters(report, length):
             "invalid I/O counters")
 
 
-def _metric(a, b):
+def paired_metric(a, b):
+    require(len(a) == len(b) and a, "expected complete pairs")
     # Preserve all pairs. A zero denominator makes the paired ratio undefined.
     ma, mb = median(a), median(b)
     result = dict(baselineMedian=ma, candidateMedian=mb, medianRatio=mb / ma if ma else None,
@@ -143,12 +144,12 @@ def review(path, swap=False):
     left, right = SIDES[::-1] if swap else SIDES
     metrics = {}
     for key in ("openMs", "seconds"):
-        metrics[key] = _metric([r[key] for r in grouped[left]], [r[key] for r in grouped[right]])
+        metrics[key] = paired_metric([r[key] for r in grouped[left]], [r[key] for r in grouped[right]])
 
     def cpu(side):
         return [r["userCpuSeconds"] + r["systemCpuSeconds"] for r in grouped[side]]
 
-    metrics["cpuSeconds"] = _metric(cpu(left), cpu(right))
+    metrics["cpuSeconds"] = paired_metric(cpu(left), cpu(right))
     return dict(pairs=pairs, builds=dict(baseline=builds[left], candidate=builds[right]),
                 os=common["os"], arch=common["arch"], fixture=common["fixture"],
                 operations=sum(counts.values()), metrics=metrics)

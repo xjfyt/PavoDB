@@ -1,6 +1,7 @@
 """Check 25 alternating supplier ACL changes and a full backup replay."""
 import argparse
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -92,17 +93,29 @@ def _query_digest():
     return digest.hexdigest()
 
 
+@lru_cache(maxsize=len(SIZES))
+def _reference_vectors(size):
+    return tuple((n, tuple(v), math.hypot(*v))
+                 for n, v in enumerate(_vectors(42, size)) if n % 8)
+
+
+@lru_cache(maxsize=len(SIZES) * UPDATES * PER_UPDATE)
+def _reference_order(size, public, q):
+    """Cache only seed-derived rankings, never worker data or validation results."""
+    # The positive query norm is common to all scores. The synthetic
+    # vectors are bounded, so the dot product needs no range rescaling.
+    scores = {n: math.fsum(x * y for x, y in zip(q, v)) / length
+              for n, v, length in _reference_vectors(size) if public or n != 1}
+    return tuple(sorted(scores, key=scores.__getitem__, reverse=True))
+
+
 def _reference_rankings(size):
-    """Recompute cosine order from the seeds and ACL schedule without using worker hits."""
-    vectors = {n: v for n, v in enumerate(_vectors(42, size)) if n % 8}
-    lengths = {n: math.hypot(*v) for n, v in vectors.items()}
+    """Yield independent lists on demand, including when comparing several reports."""
+    if type(size) is not int or size not in SIZES:
+        raise ValueError("invalid reference size")
     for i, q in enumerate(_vectors(QUERY_SEED, UPDATES * PER_UPDATE)):
         public = (i // PER_UPDATE) % 2 == 1
-        # The positive query norm is common to all scores. The synthetic
-        # vectors are bounded, so the dot product needs no range rescaling.
-        scores = {n: math.fsum(x * y for x, y in zip(q, v)) / lengths[n]
-                  for n, v in vectors.items() if public or n != 1}
-        yield sorted(scores, key=scores.__getitem__, reverse=True)
+        yield list(_reference_order(size, public, tuple(q)))
 
 
 def _ns(record, field):

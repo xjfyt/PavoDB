@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from refresh_index import _query_digest, _reference_rankings, main, summarize
+from refresh_index import _query_digest, _reference_order, _reference_rankings, main, summarize
 
 
 class SupplierReport(unittest.TestCase):
@@ -199,6 +199,34 @@ class SupplierReport(unittest.TestCase):
                 sample["trials"].append(dict(authorityNs=55, expected=expected[:],
                                              runs=runs[i % 4:] + runs[:i % 4]))
         return m
+
+    def test_reference_rows_are_lazy_independent_and_reused_across_reports(self):
+        _reference_order.cache_clear()
+        self.addCleanup(_reference_order.cache_clear)
+        small = _reference_rankings(128)
+        large = _reference_rankings(1280)
+        self.assertEqual(_reference_order.cache_info().currsize, 0)
+        first = next(small)
+        self.assertEqual(len(first), 111)
+        self.assertEqual(_reference_order.cache_info().misses, 1)
+        expected = first[:]
+        first.clear()
+        self.assertEqual(len(next(large)), 1119)
+        again = _reference_rankings(128)
+        self.assertEqual(next(again), expected)
+        self.assertEqual(next(again), next(small))
+        self.assertEqual(_reference_order.cache_info().misses, 3)
+        self.assertEqual(_reference_order.cache_info().hits, 2)
+        for _ in range(7):
+            last = next(small)
+        self.assertIn(1, last)  # The second ACL change made this supplier public.
+        self.assertNotIn(1, expected)
+
+    def test_reference_rejects_unsupported_sizes_even_after_cache_hit(self):
+        self.assertEqual(next(_reference_rankings(128)), next(_reference_rankings(128)))
+        for size in (128.0, True, 1, 256, 1281, None, []):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "invalid reference size"):
+                next(_reference_rankings(size))
 
     def test_widths_are_recomputed_from_visible_identities(self):
         for size in (128, 1280):
