@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import session_lifetime as life
 
 
-def records():
+def records(cache=False):
     info = dict(runId="1" * 32, writerPid=42)
     start = dict(info, kind="writer-v1", cliSha256="b" * 64, platform="linux", seconds=2,
                  interval=1, batch=4, started="2026-12-26T00:00:00+00:00")
@@ -18,9 +18,24 @@ def records():
         dict(info, kind="sample", elapsedNs=i * life.SECOND, wallNs=i * life.SECOND,
              revision=i * 4, score=life.INITIAL - i * 4, handles=9 - i,
              peakRssBytes=100 + i, fileBytes=512) for i in range(3)]
+    if cache:
+        start["kind"] = "writer-cache-v1"
+        for i, sample in enumerate(samples):
+            n = 1 if not i else 2
+            sample["statementCache"] = dict(entries=n, misses=n, hits=[0, 16, 33][i],
+                                            evictions=0, skipped=0, bytes=1000 * n,
+                                            maxEntries=16, maxBytes=2**20)
     end = dict(info, kind="closed", exitCode=0, reopenedScore=life.INITIAL - 8,
                acknowledged=8, cancelled=8, exhausted=8)
     return [start, *samples, end]
+
+
+def linux_records(cache=False):
+    rows = records(cache)
+    rows[0].update(kind="writer-cache-v2" if cache else "writer-v2", platform="Linux-test")
+    for i, sample in enumerate(rows[1:-1]):
+        sample.update(vmHwmBytes=(8, 4, 6)[i] * 1024, peakRssBytes=8192)
+    return rows
 
 
 def payload(rows):
@@ -57,7 +72,7 @@ class WriterReport(unittest.TestCase):
 
         clock.sleep.side_effect = advance
         with patch.object(life, "time", clock), patch.object(life.soak, "time", clock), \
-                patch.object(life.soak, "sample", return_value=(4, 512)), \
+                patch.object(life.soak, "sample", return_value=(4, 4096)), \
                 patch.object(life, "exercise", side_effect=exercise), \
                 patch.object(life.soak, "verify"):
             self.assertEqual(life.run_batches(db, proc, Path(__file__), 10, 10, 1, None, write),
@@ -66,13 +81,7 @@ class WriterReport(unittest.TestCase):
         clock.sleep.assert_called_once_with(6)
 
     def test_cache_counts_follow_the_observed_statements_and_stabilize(self):
-        rows = records()
-        rows[0]["kind"] = "writer-cache-v1"
-        for i, sample in enumerate(rows[1:-1]):
-            n = 1 if not i else 2
-            sample["statementCache"] = dict(entries=n, misses=n, hits=[0, 16, 33][i],
-                                            evictions=0, skipped=0, bytes=1000*n,
-                                            maxEntries=16, maxBytes=2**20)
+        rows = records(cache=True)
         self.assertEqual(check(payload(rows))["statementCache"], rows[-2]["statementCache"])
         for i, key, value in [(1, "misses", True), (1, "hits", 1), (2, "bytes", 999),
                               (2, "hits", 17), (3, "bytes", 2001), (3, "evictions", 1),
@@ -81,12 +90,72 @@ class WriterReport(unittest.TestCase):
             altered[i]["statementCache"][key] = value
             with self.assertRaises(ValueError):
                 check(payload(altered))
-        for invalid in [records()[0], dict(rows[0], kind="writer-cache-v2")]:
+        for invalid in [records()[0], dict(rows[0], kind="writer-cache-v3")]:
             with self.assertRaises(ValueError):
                 check(payload([invalid, *rows[1:]]))
         del rows[2]["statementCache"]
         with self.assertRaises(ValueError):
             check(payload(rows))
+
+    def test_collect_linux_hwm_keeps_each_counter_and_the_largest_seen(self):
+        with patch.object(life.sys, "platform", "linux"):
+            self.assertEqual(life.report_kind("writer"), "writer-v2")
+            high = 0
+            for raw, expected in ((8, 8), (4, 8), (6, 8), (9, 9)):
+                sample = life.rss_sample(raw * 1024, high)
+                self.assertEqual(sample, dict(vmHwmBytes=raw * 1024, peakRssBytes=expected * 1024))
+                high = sample["peakRssBytes"]
+            for value in (False, 0, -1, 123, 1.5):
+                with self.assertRaises(ValueError):
+                    life.rss_sample(value, high)
+        with patch.object(life.sys, "platform", "win32"):
+            self.assertEqual(life.report_kind("writer"), "writer-v1")
+            self.assertEqual(life.rss_sample(4096, 8192), dict(peakRssBytes=4096))
+
+    def test_linux_hwm_counts_adjacent_drops_with_or_without_cache(self):
+        for cache in (False, True):
+            with self.subTest(cache=cache):
+                rows = linux_records(cache)
+                summary = check(payload(rows))
+                self.assertEqual(summary["status"], "pass")
+                self.assertEqual(summary["vmHwmDrops"], 1)
+                self.assertEqual(summary["maximum"]["peakRssBytes"], 8192)
+                self.assertEqual(summary["last"]["peakRssBytes"], 8192)
+                self.assertEqual("statementCache" in summary, cache)
+        rows = linux_records(cache=True)
+        rows[-2]["statementCache"]["hits"] += 1
+        with self.assertRaises(ValueError):
+            check(payload(rows))
+
+    def test_writer_v1_keeps_its_monotonic_peak_rule_even_on_linux(self):
+        for cache in (False, True):
+            rows = records(cache)
+            rows[0]["platform"] = "Linux-test"
+            self.assertNotIn("vmHwmDrops", check(payload(rows)))
+            rows[-2]["peakRssBytes"] = 99
+            with self.subTest(cache=cache), self.assertRaises(ValueError):
+                check(payload(rows))
+
+    def test_writer_hwm_must_match_the_format_and_all_previous_samples(self):
+        for cache in (False, True):
+            for i, key, value in [
+                    (0, "platform", "Windows-test"), (0, "platform", "Linux"),
+                    (0, "kind", "writer-cache-v1" if cache else "writer-v1"),
+                    (1, "peakRssBytes", 9216), (2, "peakRssBytes", 4096),
+                    (3, "peakRssBytes", 6144), (3, "peakRssBytes", 9216),
+                    (2, "vmHwmBytes", 0), (2, "vmHwmBytes", -1024), (2, "vmHwmBytes", True),
+                    (2, "vmHwmBytes", 4096.0), (2, "vmHwmBytes", 4097),
+                    (3, "vmHwmBytes", 9216)]:
+                with self.subTest(cache=cache, i=i, key=key, value=value), self.assertRaises(ValueError):
+                    rows = linux_records(cache)
+                    rows[i][key] = value
+                    check(payload(rows))
+            rows = linux_records(cache)
+            rows[3].update(vmHwmBytes=9216, peakRssBytes=9216)
+            self.assertEqual(check(payload(rows))["maximum"]["peakRssBytes"], 9216)
+            del rows[2]["vmHwmBytes"]
+            with self.assertRaises(ValueError):
+                check(payload(rows))
 
     def test_stop_needs_one_complete_batch_and_confirmed_reopen(self):
         head, first, sample, tail, closed = records()
@@ -165,7 +234,8 @@ class WriterReport(unittest.TestCase):
         data = payload(r)
         for content in [b"", data[:-1], data + data, payload(r[:-1]), payload(r[1:]),
                         payload([*r[:2], *r[3:]]), payload([*r[:3], *r[2:]]),
-                        data.replace(b'{', b'{"kind":"x",', 1), b"x" * (life.MAX_LINE + 1)]:
+                        data.replace(b'{', b'{"kind":"x",', 1), b"x" * (life.MAX_LINE + 1),
+                        data.replace(b'"linux"', b'"\\ud800"'), data.replace(b'"linux"', b'1e999')]:
             with self.assertRaises(ValueError):
                 check(content)
 

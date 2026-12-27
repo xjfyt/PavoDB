@@ -120,6 +120,15 @@ def failure_details(row, previous):
     return result
 
 
+def check_pause(cycle, prev):
+    """Apply the same start deadline before execution and during offline review."""
+    gap = cycle["startedSeconds"] - prev["elapsedSeconds"]
+    low, high = pause_bounds(prev)
+    kind = "setup delay" if prev["backups"] == 0 else "pause"
+    require(low <= gap <= high,
+            f"unexpected {kind} before cycle {cycle['sequence']}: {gap:.6f}s outside {low}..{high}s")
+
+
 def check_cycle(row, prev):
     cycle = row["cycle"]
     names = {"sequence", "startedSeconds", "writerPid", "recoverySeconds", "handles",
@@ -132,11 +141,7 @@ def check_cycle(row, prev):
             "invalid writer PID")
     start = cycle["startedSeconds"]
     require(seconds(start, row["elapsedSeconds"]), "invalid cycle start")
-    gap = start - prev["elapsedSeconds"]
-    low, high = pause_bounds(prev)
-    kind = "setup delay" if prev["backups"] == 0 else "pause"
-    require(low <= gap <= high,
-            f"unexpected {kind} before cycle {cycle['sequence']}: {gap:.6f}s outside {low}..{high}s")
+    check_pause(cycle, prev)
     duration = row["elapsedSeconds"] - start
     recovered = cycle["recoverySeconds"]
     require(0 < duration <= 180 and seconds(recovered, 60) and recovered > 0, "invalid recovery")

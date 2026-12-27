@@ -11,13 +11,48 @@ import time
 import uuid
 
 import soak
-from verify_soak import MAX_LINE, fingerprint, integer, require, unique
+from result_json import read_object
+from verify_soak import MAX_LINE, fingerprint, integer, require
 from check_disk_clients import ALL, POINT, seed
 from pavodb import DiskSession, PavoError
 
 
 INITIAL = 2**63 - 1
 SECOND = 10**9
+
+
+def report_kind(name):
+    # Linux reports retain each approximate VmHWM counter alongside the
+    # largest reading observed for this child. The v1 contract is unchanged.
+    return name + ("-v2" if sys.platform.startswith("linux") else "-v1")
+
+
+def uses_vm_hwm(header):
+    linux = header["kind"].endswith("-v2")
+    require(not linux or header["platform"].startswith("Linux-"), "unexpected VmHWM source")
+    return linux
+
+
+def rss_sample(raw, high):
+    require(integer(raw, 1), "missing RSS counter")
+    if sys.platform.startswith("linux"):
+        require(raw % 1024 == 0, "invalid Linux VmHWM")
+        return dict(vmHwmBytes=raw, peakRssBytes=max(high, raw))
+    return dict(peakRssBytes=raw)
+
+
+def check_rss(item, old, linux):
+    """Validate one PID's readings and count a drop in adjacent raw samples."""
+    high = old["peakRssBytes"] if old else 0
+    peak = item["peakRssBytes"]
+    require(integer(peak, 1), "invalid peak RSS")
+    if not linux:
+        require(peak >= high, "decreased peak RSS")
+        return 0
+    raw = item["vmHwmBytes"]
+    require(integer(raw, 1) and raw % 1024 == 0 and peak == max(high, raw),
+            "invalid Linux VmHWM or cumulative peak")
+    return int(old is not None and raw < old["vmHwmBytes"])
 
 
 def exercise(db, revision):
@@ -81,7 +116,7 @@ def checked_cache(stats, previous, *, entries, lookups):
 
 
 def run_batches(db, proc, path, seconds, interval, batch, marker, record, statement_cache=False):
-    revision = 0
+    revision = high = 0
     previous = None
     while True:
         require(db._proc is proc and proc.poll() is None, "writer replaced or stopped")
@@ -94,13 +129,14 @@ def run_batches(db, proc, path, seconds, interval, batch, marker, record, statem
         else:
             start, wall = time.perf_counter_ns(), time.time_ns()
             elapsed = wall_elapsed = 0
-        extra = {}
+        extra = rss_sample(peak, high)
+        high = extra["peakRssBytes"]
         if statement_cache:
             previous = cache_sample(info.get("statementCache"), revision, revision // batch, previous)
             extra["statementCache"] = previous
         record(kind="sample", elapsedNs=elapsed, wallNs=wall_elapsed, **extra,
                revision=revision, score=INITIAL - revision, handles=handles,
-               peakRssBytes=peak, fileBytes=path.stat().st_size)
+               fileBytes=path.stat().st_size)
         if revision:
             remaining_ns = seconds * SECOND - elapsed
             stopped = soak.wait_for_stop(marker, min(interval, remaining_ns / SECOND),
@@ -132,7 +168,7 @@ def run(cli, report, seconds, interval, batch, *, stop_file=None, statement_cach
                                  statement_cache=statement_cache) as db:
                     proc = db._proc
                     soak.verify(db, INITIAL, 0)
-                    kind = "writer-cache-v1" if statement_cache else "writer-v1"
+                    kind = report_kind("writer-cache" if statement_cache else "writer")
                     record(kind=kind, cliSha256=digest, platform=platform.platform(),
                            seconds=seconds, interval=interval, batch=batch,
                            started=datetime.now(timezone.utc).isoformat())
@@ -159,7 +195,8 @@ class IncompleteRun(ValueError):
 def verify(stream, digest):
     """Check one complete run, including the initial sample and clean close."""
     header = None
-    samples = elapsed = last_wall = 0
+    samples = elapsed = last_wall = drops = 0
+    old = None
     status = None
     counters = ("handles", "peakRssBytes", "fileBytes")
     cache = None
@@ -167,11 +204,12 @@ def verify(stream, digest):
     for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
         require(status is None and len(line) <= MAX_LINE and line.endswith(b"\n"),
                 "extra or bad record")
-        r = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
+        r = read_object(line)
         require(type(r) is dict and identity <= r.keys() and integer(r["writerPid"], 1, 2**32 - 1),
                 "invalid writer identity")
         if header is None:
-            require(r["kind"] in ("writer-v1", "writer-cache-v1") and set(r) == identity | {
+            require(r["kind"] in ("writer-v1", "writer-cache-v1", "writer-v2", "writer-cache-v2")
+                    and set(r) == identity | {
                 "cliSha256", "platform", "seconds", "interval", "batch", "started"}, "bad header")
             require(isinstance(r["runId"], str) and re.fullmatch("[0-9a-f]{32}", r["runId"])
                     and isinstance(r["platform"], str) and r["platform"].strip()
@@ -180,6 +218,7 @@ def verify(stream, digest):
             require(digest == r["cliSha256"], "CLI digest mismatch")
             check_limits(r["seconds"], r["interval"], r["batch"])
             duration = r["seconds"] * SECOND
+            linux = uses_vm_hwm(r)
             header = r
             continue
         require(r["runId"] == header["runId"] and r["writerPid"] == header["writerPid"],
@@ -203,7 +242,9 @@ def verify(stream, digest):
             status = "stopped" if stopped else "pass"
             continue
         fields = {"elapsedNs", "wallNs", "revision", "score", *counters}
-        if header["kind"] == "writer-cache-v1":
+        if linux:
+            fields.add("vmHwmBytes")
+        if header["kind"].startswith("writer-cache-"):
             cache = cache_sample(r.pop("statementCache", None), samples * header["batch"], samples, cache)
         require(r["kind"] == "sample" and set(r) == identity | fields
                 and all(integer(r[k]) for k in fields) and all(r[k] > 0 for k in counters),
@@ -221,11 +262,12 @@ def verify(stream, digest):
                     "missing or delayed batch")
         else:
             require(gap == r["wallNs"] == 0, "nonzero initial sample")
+        drops += check_rss(r, old, linux)
+        old = r
         last = {k: r[k] for k in counters}
         if not samples:
             first = maximum = last
         else:
-            require(last["peakRssBytes"] >= maximum["peakRssBytes"], "decreased peak RSS")
             maximum = {k: max(maximum[k], last[k]) for k in counters}
         elapsed, last_wall = r["elapsedNs"], r["wallNs"]
         samples += 1
@@ -235,6 +277,8 @@ def verify(stream, digest):
     if status == "fail":
         return dict(status=status, error=failure, samples=samples, cliSha256=digest)
     extra = {"statementCache": cache} if cache is not None else {}
+    if linux:
+        extra["vmHwmDrops"] = drops
     return dict(status=status, cliSha256=digest, platform=header["platform"], samples=samples,
                 elapsedSeconds=elapsed / SECOND, requestedSeconds=header["seconds"],
                 acknowledged=revision, cancelled=revision, exhausted=revision,

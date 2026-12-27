@@ -14,7 +14,8 @@ import uuid
 
 import soak
 from result_json import read_object
-from session_lifetime import INITIAL, SECOND, IncompleteRun, check_limits, checked_cache
+from session_lifetime import (INITIAL, SECOND, IncompleteRun, check_limits, check_rss,
+                              checked_cache, report_kind, rss_sample, uses_vm_hwm)
 from verify_soak import MAX_LINE, fingerprint, integer, require
 from check_disk_clients import ALL, POINT, seed
 from pavodb import DiskSession, PavoError
@@ -49,14 +50,14 @@ def exercise(paused, peer):
     point(peer, 3, 30)
 
 
-def observe(db, proc, split_hits):
+def observe(db, proc, split_hits, high):
     require(db._proc is proc and proc.poll() is None, "reader replaced or stopped")
     info = db.info()
     require(info["writable"] is False and info["revision"] == 0 and info["audits"] == 1,
             "reader changed")
     handles, peak = soak.sample(proc)
-    return dict(handles=handles, peakRssBytes=peak, splitHits=split_hits,
-                statementCache=info["statementCache"])
+    return dict(handles=handles, splitHits=split_hits,
+                statementCache=info["statementCache"], **rss_sample(peak, high))
 
 
 class Progress:
@@ -66,7 +67,7 @@ class Progress:
         self.header = h = header
         require(set(h) == {"kind", "runId", "readerPids", "cliSha256", "fileSha256",
                            "started", "platform", "seconds", "interval"}
-                and h["kind"] == "shared-readers-v1", "bad header")
+                and h["kind"] in ("shared-readers-v1", "shared-readers-v2"), "bad header")
         require(isinstance(h["runId"], str) and re.fullmatch("[0-9a-f]{32}", h["runId"])
                 and isinstance(h["platform"], str) and h["platform"].strip()
                 and isinstance(h["started"], str) and h["started"].endswith("+00:00")
@@ -76,6 +77,8 @@ class Progress:
             for v in (digest, h["fileSha256"])), "invalid digest")
         check_limits(h["seconds"], h["interval"], 1)
         self.elapsed = self.wall = self.samples = 0
+        self.linux = uses_vm_hwm(h)
+        self.drops = [0, 0]
         self.first = self.last = self.maximum = None
         self.identity(h)
 
@@ -109,10 +112,13 @@ class Progress:
             require(elapsed == wall == 0, "nonzero initial time")
         readers = r["readers"]
         require(isinstance(readers, list) and len(readers) == 2, "missing reader measurements")
+        fields = {"handles", "peakRssBytes", "splitHits", "statementCache"}
+        if self.linux:
+            fields.add("vmHwmBytes")
+        drops = []
         for i, item in enumerate(readers):
-            require(isinstance(item, dict) and set(item) == {
-                "handles", "peakRssBytes", "splitHits", "statementCache"}
-                and integer(item["handles"], 1) and integer(item["peakRssBytes"], 1)
+            require(isinstance(item, dict) and set(item) == fields
+                and integer(item["handles"], 1)
                 and integer(item["splitHits"]), "invalid counters")
             # After the initial ALL each round adds two scans and three POINTs.
             old = self.last[i] if n else None
@@ -122,7 +128,7 @@ class Progress:
             # its peer three. Both children must account only for their own work.
             require(item["splitHits"] == (5 * (n - 1) + 1 + i if n else 0),
                     "unexpected per-reader cache hits")
-            require(not n or item["peakRssBytes"] >= old["peakRssBytes"], "decreased peak RSS")
+            drops.append(check_rss(item, old, self.linux))
         require(readers[0]["statementCache"] == readers[1]["statementCache"],
                 "unequal caches after swapping roles")
         if not n:
@@ -131,6 +137,7 @@ class Progress:
         for high, item in zip(self.maximum, readers):
             for k in high:
                 high[k] = max(high[k], item[k])
+        self.drops = [total + step for total, step in zip(self.drops, drops)]
         self.last = readers
         self.elapsed, self.wall = elapsed, wall
         self.samples += 1
@@ -155,6 +162,8 @@ class Progress:
                 and all(integer(r[k]) for k in ("reopenedScore", "cancelled", "exhausted"))
                 and r["reopenedScore"] == INITIAL and r["cancelled"] == r["exhausted"] == n * 2,
                 "incomplete rounds, close or reopen")
+        if self.linux:
+            result["vmHwmDrops"] = self.drops
         return dict(result, status="stopped" if stopped else "pass", rounds=n,
                     elapsedSeconds=self.elapsed / SECOND, requestedSeconds=self.header["seconds"],
                     fileSha256=r["fileSha256"], cancelled=n * 2, exhausted=n * 2,
@@ -198,7 +207,7 @@ def run(cli, report, seconds, interval, *, stop_file=None):
                         path, cli=cli, statement_cache=True, profile_open=True)) for _ in range(2)]
                     procs = [db._proc for db in readers]
                     identity = dict(runId=uuid.uuid4().hex, readerPids=[p.pid for p in procs])
-                    header = dict(identity, kind="shared-readers-v1", seconds=seconds,
+                    header = dict(identity, kind=report_kind("shared-readers"), seconds=seconds,
                                   interval=interval, cliSha256=digest, fileSha256=original,
                                   platform=platform.platform(),
                                   started=datetime.now(timezone.utc).isoformat())
@@ -209,8 +218,9 @@ def run(cli, report, seconds, interval, *, stop_file=None):
                     hits = [0, 0]
                     while True:
                         n = progress.samples
-                        stats = [observe(db, proc, count)
-                                 for db, proc, count in zip(readers, procs, hits)]
+                        stats = [observe(db, procs[i], hits[i],
+                                         progress.last[i]["peakRssBytes"] if n else 0)
+                                 for i, db in enumerate(readers)]
                         current = fingerprint(path)
                         if n:
                             elapsed = time.perf_counter_ns() - start

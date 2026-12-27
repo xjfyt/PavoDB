@@ -32,6 +32,18 @@ def records():
     return [header, *samples, end]
 
 
+def linux_records():
+    rows = records()
+    rows[0].update(kind="shared-readers-v2", platform="Linux-test")
+    # Reader 0 recovers partway after a drop. Reader 1 reaches a new peak.
+    readings = ((8, 4), (6, 4), (7, 9))
+    for n, sample in enumerate(rows[1:-1]):
+        for i, raw in enumerate(readings[n]):
+            sample["readers"][i].update(vmHwmBytes=raw * 1024,
+                                         peakRssBytes=(raw if i else 8) * 1024)
+    return rows
+
+
 def payload(rows):
     return b"".join(json.dumps(r).encode() + b"\n" for r in rows)
 
@@ -55,6 +67,42 @@ class ReaderReport(unittest.TestCase):
         self.assertEqual(summary["first"][0]["handles"], 5)
         self.assertEqual(summary["last"][1]["handles"], 7)
         self.assertEqual(summary["last"][0]["statementCache"]["hits"], 9)
+
+    def test_linux_hwm_is_tracked_for_each_reader_separately(self):
+        summary = check(linux_records())
+        self.assertEqual(summary["status"], "pass")
+        self.assertEqual(summary["vmHwmDrops"], [1, 0])
+        self.assertEqual([r["peakRssBytes"] for r in summary["maximum"]], [8192, 9216])
+
+    def test_reader_v1_keeps_its_monotonic_peak_rule_even_on_linux(self):
+        rows = records()
+        rows[0]["platform"] = "Linux-test"
+        self.assertNotIn("vmHwmDrops", check(rows))
+        rows[-2]["readers"][0]["peakRssBytes"] = 99
+        with self.assertRaises(ValueError):
+            check(rows)
+
+    def test_reader_hwm_must_match_the_format_and_all_previous_samples(self):
+        for i, side, key, value in [
+                (1, 0, "peakRssBytes", 9216), (2, 0, "peakRssBytes", 6144),
+                (3, 0, "peakRssBytes", 7168), (3, 0, "peakRssBytes", 9216),
+                (3, 1, "peakRssBytes", 4096), (2, 0, "vmHwmBytes", 0),
+                (2, 0, "vmHwmBytes", -1024), (2, 0, "vmHwmBytes", True),
+                (2, 0, "vmHwmBytes", 6144.0), (2, 0, "vmHwmBytes", 6145)]:
+            with self.subTest(i=i, side=side, key=key, value=value), self.assertRaises(ValueError):
+                rows = linux_records()
+                rows[i]["readers"][side][key] = value
+                check(rows)
+        for header in (dict(platform="Windows-test"), dict(platform="Linux"),
+                       dict(kind="shared-readers-v1")):
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                rows = linux_records()
+                rows[0].update(header)
+                check(rows)
+        rows = linux_records()
+        del rows[2]["readers"][1]["vmHwmBytes"]
+        with self.assertRaises(ValueError):
+            check(rows)
 
     def test_reject_invalid_or_mixed_streams(self):
         rows = records()

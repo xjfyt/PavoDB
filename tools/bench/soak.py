@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from pavodb import DiskSession
 from check_disk_clients import ALL, POINT, seed
 from workload_process import windows_metrics
-from verify_soak import DAY, STOPPED_EXIT, fingerprint, score_pair, validate
+from verify_soak import DAY, STOPPED_EXIT, check_pause, fingerprint, score_pair, validate
 
 
 # Popen.kill uses TerminateProcess(..., 1) on Windows and SIGKILL on POSIX.
@@ -254,6 +254,9 @@ def run(cli, report, seconds, batch, pause, lost_receipt=False, *, stop_file=Non
                                  handles=0, peakRssBytes=0, probePid=None, probeRecoverySeconds=None,
                                  outcome=None)
                     stats["cycle"] = cycle
+                    # Preserve the late start for diagnosis without issuing
+                    # another transaction once the time bound is already lost.
+                    check_pause(cycle, previous)
                     value = exercise(cli, path, batch, value, stats, cycle)
                     if fingerprint(cli) != stats["binarySha256"]:
                         raise RuntimeError("binary changed")

@@ -65,7 +65,7 @@ class SoakEvidence(unittest.TestCase):
     def test_report_latency_is_part_of_the_pause_not_extra_sleep(self):
         # Advance one virtual second per complete cycle. A slow flush after
         # cycle 1 must not change its timestamp or reset the pause deadline.
-        def trial(path, flush):
+        def trial(path, flush, work_calls):
             now = 100
 
             def advance(seconds):
@@ -79,6 +79,7 @@ class SoakEvidence(unittest.TestCase):
             def work(_cli, _path, batch, expected, stats, cycle):
                 advance(1)
                 n = cycle["sequence"]
+                work_calls.append(n)
                 stats.update(backups=n, acknowledged=n * batch, cancelled=n * batch, disconnects=n,
                              maxHandles=1, maxPeakRssBytes=2, maxDiskBytes=3, slowestRecoverySeconds=1)
                 cycle.update(handles=1, peakRssBytes=2, diskBytes=3, recoverySeconds=1,
@@ -98,19 +99,46 @@ class SoakEvidence(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "slow.jsonl"
-            self.assertEqual(trial(path, 7.25)["status"], "pass")
+            calls = []
+            self.assertEqual(trial(path, 7.25, calls)["status"], "pass")
+            self.assertEqual(calls, [1, 2])
             with path.open("rb") as stream:
                 result = verify(stream)
             self.assertEqual((result["backups"], result["elapsedSeconds"]), (2, 31))
             late = Path(tmp) / "late.jsonl"
+            calls.clear()
             with self.assertRaisesRegex(ValueError, "unexpected pause"):
-                trial(late, 35)
+                trial(late, 35, calls)
+            self.assertEqual(calls, [1])
             with late.open("rb") as stream:
                 result = verify(stream)
             self.assertEqual(result["status"], "fail")
             self.assertEqual(result["lastComplete"]["backups"], 1)
+            self.assertEqual((result["backups"], result["acknowledged"]), (1, 1))
             self.assertEqual(result["attemptGap"], dict(sequence=2, seconds=35, minimum=28.95,
                                                         maximum=34, inRange=False))
+
+    def test_late_setup_records_the_gap_without_starting_the_first_batch(self):
+        clock = Mock()
+        clock.time = clock.perf_counter = Mock(return_value=0)
+
+        def slow_seed(_cli, _path):
+            clock.time.return_value = 61
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(soak, "time", clock), \
+                patch.object(soak, "seed", slow_seed), patch.object(soak, "exercise") as work:
+            path = Path(tmp) / "late-setup.jsonl"
+            with self.assertRaisesRegex(ValueError, "unexpected setup delay before cycle 1"):
+                soak.run(Path(__file__), path, 120, 1, 30, lost_receipt=True)
+            work.assert_not_called()
+            with path.open("rb") as stream:
+                result = verify(stream)
+            self.assertEqual(result["status"], "fail")
+            self.assertIsNone(result["lastComplete"])
+            self.assertEqual(result["attemptGap"], dict(sequence=1, seconds=61, minimum=0,
+                                                        maximum=60, inRange=False))
+            for field in ("backups", "acknowledged", "disconnects", "unconfirmedOld", "unconfirmedNew"):
+                self.assertEqual(result[field], 0)
 
     def test_failed_attempt_does_not_extend_the_complete_prefix(self):
         a, b, c, _ = records()
