@@ -2,7 +2,7 @@
 
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`scripts/check-docs.py`、`tools/`
 > **维护提示** — 工作区成员、构建工具或校验脚本改变时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、集中检查
 
@@ -59,11 +59,15 @@ git diff --cached --check
 
 ```bash
 cargo test --locked -p pavodb-storage maintenance::
+cargo test --locked -p pavodb-storage --example sparse_audit
+cargo test --locked -p pavodb --test snapshot_query --test import_batches
 cargo test --locked -p pavodb --test disk_profile --test disk_profile_cli --test disk_import --test disk_import_cli
 cargo test --locked -p pavodb-knowledge --test validation_qualified --test validation_paths --test validation_datetime --test validation_pattern --test refresh_index
-cargo build --locked --release -p pavodb --example profile_sessions --example disk_import
+cargo build --locked --release -p pavodb --example profile_sessions --example disk_import --example statement_cache
 cargo build --locked --release -p pavodb-knowledge --example refresh_index
 ```
+
+对[语句缓存](../../tools/bench/statement-cache.md)用同一份已关闭的合成图交替执行。对[稀疏邻接](../../tools/bench/README.md)先从基数 128 验证流程，再单独准备能触发批次路径的规模。两个驱动都要求新的报告路径。日期和容器特性另按[日期复核](../../tools/conformance/README.md)和 [M23 定点对照](../../tools/conformance/m23-boundaries.md)保留原分母。
 
 ### 2、可选的版本间性能对照
 
@@ -107,12 +111,15 @@ python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 
 ## 四、首个预览包
 
-[Preview build](../../.github/workflows/preview.yml) 仅手动触发。Windows x64 与 Ubuntu x86_64 在编译前先运行[验收清单检查](../../tools/acceptance/test_registry.py)，核对固定断言来源。新增客户端用例应放在独立测试文件中，例如 [TypeScript 写入回归](../../tools/typescript/disk.test.ts)。编译前还会核对合成归档及开库计量的回归用例。清单检查通过后再跑默认工作区、双客户端单元与批写故障测试、[六组整数边界复验](../../tools/conformance/check_json_boundaries.py)、恢复及短测，随后上传 CI 构建产物。完整 200 项核心验收另跑。
+[Preview build](../../.github/workflows/preview.yml) 仅手动触发。Windows x64 与 Ubuntu x86_64 在编译前先运行[验收清单检查](../../tools/acceptance/test_registry.py)，核对固定断言来源。新增客户端用例应放在独立测试文件中，例如 [TypeScript 写入回归](../../tools/typescript/disk.test.ts)。编译前还核对合成归档、格式断言、配对计量、缓存和恢复报告的回归用例。清单检查通过后再跑默认工作区、稀疏审计示例、[格式矩阵](../../scripts/check_formats.py)、单进程写入与停止回归、双客户端单元与批写故障测试、[六入口整数与重名字段复验](../../tools/conformance/check_json_boundaries.py)、恢复演练及独立核对的短测，随后上传 CI 构建产物。完整 200 项核心验收另跑。
 
 任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本校验随仓保存的[固定上游 MIT 声明](../../scripts/Oxigraph-LICENSE-MIT.txt)及源提交，可离线打包。
 
 ```bash
 cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge
+cargo build --locked --release -p pavodb-storage --example compatibility_fixtures
+# Windows 下为可执行文件加 .exe。格式报告需用新路径。
+python3 scripts/check_formats.py --cli target/release/pavo --fixtures target/release/examples/compatibility_fixtures --report formats.json
 python3 tools/python/check_disk_clients.py --cli target/release/pavo
 python3 tools/conformance/check_json_boundaries.py --bin-dir target/release
 python3 scripts/package-preview.py --revision "$(git rev-parse HEAD)"
