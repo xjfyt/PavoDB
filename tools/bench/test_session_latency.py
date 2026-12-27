@@ -34,6 +34,8 @@ def replies(plan, cached):
                     entries=2 if final else 0, bytes=3200 if final else 0,
                     hits=1301 if final else 0, misses=2 if final else 0,
                     evictions=0, skipped=0, maxEntries=16, maxBytes=2**20)
+        if kind == "write":
+            terminal = dict(terminal, encodedBytes=90)
         yield encode(terminal)
 
 
@@ -159,6 +161,10 @@ class Latency(unittest.TestCase):
             trial[index] = encode(dict(json.loads(trial[index]), **{field: value}))
             with self.subTest(index=index, field=field):
                 self.reject(trial)
+        for key in ("error", "commitUnknown", "message"):
+            bad = frames.copy()
+            bad[27] = encode({**json.loads(bad[27]), key: True})
+            self.reject(bad)
         self.reject(frames[:22] + frames[23:])
         self.reject(frames[:-1])
         self.reject(frames[:-1] + [frames[-1].rstrip(b"\n")])
@@ -237,6 +243,63 @@ class Latency(unittest.TestCase):
                         self.assertRaises(Failure):
                     latency.run(args, report)
                 self.assertIs(report[field], False)
+
+    def test_private_copy_cleans_up_and_checks_identities_on_body_failure(self):
+        spec = signature("large", "long-tail")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(latency, "install",
+                                                               return_value="mock") as install:
+            root = Path(tmp).resolve()
+            source, cli = root / "graph.pavo", root / "worker"
+            source.write_bytes(b"initial")
+            cli.write_bytes(b"worker")
+            marker = root / "workload-rebuilt.json"
+            marker.write_bytes(encode(state(source, spec)))
+            args = SimpleNamespace(cli=cli, workspace=root, scale="large", windows_sparse_copy=False)
+            report = {}
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with latency.private_copy(args, spec, report) as (worker, db):
+                    self.assertEqual(worker, cli)
+                    self.assertEqual(db.parent.parent, root)
+                    self.assertFalse(db.samefile(source))
+                    self.assertEqual(db.read_bytes(), source.read_bytes())
+                    db.write_bytes(b"partial")
+                    raise RuntimeError("interrupted")
+            install.assert_called_once_with(128 * 2**20)
+            self.assertFalse(db.parent.exists())
+            self.assertEqual(report["fixture"], state(source, spec))
+            self.assertEqual(report["limitContext"], "mock")
+            self.assertIs(report["sparseCopy"], False)
+            for field in ("sourceUnchanged", "markerUnchanged", "cliUnchanged"):
+                self.assertIs(report[field], True)
+            marker.write_bytes(b"{}")
+            with self.assertRaises(Failure), latency.private_copy(args, spec, {}):
+                self.fail("unexpected entry with a mismatched marker")
+            install.assert_called_once()
+
+    def test_reopen_write_count_checks_both_targets_and_keeps_control_fixed(self):
+        initial = dict(nodes=100, edges=1000, logicalBytes=10000)
+        default = latency.reopen_frames(initial)
+        self.assertEqual(default, latency.reopen_frames(initial, writes=100))
+        metrics = dict(exit=0, peakRssBytes=4096, streamFileBytes={"stderr": 0})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(latency.meter, "execute") as worker:
+            db = Path(tmp) / "clone.pavo"
+            db.write_bytes(b"closed")
+            for bad in (-1, 102, True, False, 1.0, "1", None):
+                with self.subTest(bad=bad), self.assertRaises(Failure):
+                    latency.reopen("cli", db, initial, 60, writes=bad)
+            worker.assert_not_called()
+            for writes in (0, 1, 99, 100, 101):
+                frames = list(default)
+                frames[1] = dict(default[1], rows=[[1, 1_000_001 + writes]])
+                frames[3] = dict(default[3], rows=[[2, 1_000_002 + writes]])
+                with self.subTest(writes=writes):
+                    self.assertEqual(latency.reopen_frames(initial, writes=writes), frames)
+                    worker.return_value = metrics, b"".join(map(encode, frames)), ""
+                    result = latency.reopen("cli", db, initial, 60, writes=writes)
+                    self.assertEqual(result["verifiedNodes"], 3)
+                    self.assertEqual(worker.call_args.kwargs["script"], latency.reopen_script())
+                    with self.assertRaises(Failure):
+                        latency.reopen("cli", db, initial, 60, writes=(writes + 1) % 102)
 
     def test_reopen_checks_both_changes_control_and_fresh_session(self):
         initial = dict(nodes=100, edges=1000, logicalBytes=10000)

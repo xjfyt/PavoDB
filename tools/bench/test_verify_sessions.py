@@ -163,5 +163,8 @@ class ReviewSessions(unittest.TestCase):
                      lambda d: d["initial"].update(writable=1),
                      lambda d: d["initial"].update(revision=False),
                      lambda d: d["initial"].update(nodes=9999),
+                     lambda d: d["initial"].update(commitUnknown=False),
+                     lambda d: d["initial"].update(logicalBytes=2**32 + 1),
+                     lambda d: d["process"].update(timeoutSeconds=3600),
                      lambda d: d["initial"].update(logicalBytes=True)):
             self.reject(self.make(change=edit))

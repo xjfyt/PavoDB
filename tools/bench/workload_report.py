@@ -41,6 +41,28 @@ def exact(actual, expected, context):
             f"unexpected {context}")
 
 
+# The fixed P1 queries return at most 25 rows per page.
+P1_FRAME_BYTES = 64 * 1024
+
+
+def check_session_terminal(kind, frame, expected):
+    """A successful terminal must never double as an error or a partial batch."""
+    if kind == "info":
+        conflicts = {"error", "code", "message", "complete", "columns", "rows", "changed",
+                     "encodedBytes", "commitUnknown", "profile"}
+        require(not conflicts.intersection(frame), "conflicting info fields")
+        # The audited owner also reports timings, sizes and optional counters.
+        frame = {k: frame[k] for k in expected if k in frame}
+    elif kind == "write":
+        size = frame.get("encodedBytes")
+        require(type(size) is int and size > 0, "expected a nonempty two-key write")
+        expected = dict(expected, encodedBytes=size)
+    elif expected["type"] == "error" and "message" in frame:
+        require(isinstance(frame["message"], str), "invalid error message")
+        expected = dict(expected, message=frame["message"])
+    exact(frame, expected, f"{kind} terminal")
+
+
 def distribution_ns(summary, expected):
     if not expected:
         require(summary is None, "empty population must not report latency")

@@ -13,7 +13,7 @@ import disk_session
 from result_json import read_object
 from session_latency import FRAME, TOTAL, build_plan, reopen_frames, reopen_script, summarize, verify_final
 import workload_process
-from workload_report import SIZES, exact, signature
+from workload_report import SIZES, check_session_terminal, exact, signature
 
 
 def _digest(value, length=64):
@@ -48,7 +48,7 @@ def _plan(report):
 
     info = report["initial"]
     expected = plan[0][1][2]
-    exact({k: info[k] for k in expected}, expected, "initial owner")
+    check_session_terminal("info", info, expected)
     exact(info["format"], 2, "indexed fixture format")
     exact(info["limits"]["maxGraphBytes"], 2**32, "graph limit")
     require(type(info["epoch"]) is int and info["epoch"] >= 0 and _positive(info["logicalBytes"])

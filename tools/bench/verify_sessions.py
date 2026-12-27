@@ -13,7 +13,7 @@ from bench import Failure, fingerprint, require
 from compare_sessions import CLOCK_SLACK_SECONDS, DRIVER, METER, SIDES, measure, schedule, summarize
 from disk_session import requests, transcript
 from result_json import read_object
-from workload_report import SIZES, exact, signature
+from workload_report import SIZES, check_session_terminal, exact, signature
 
 
 def _read(path):
@@ -45,16 +45,18 @@ def _plan(common):
     info = common["initial"]
     require(isinstance(info, dict), "invalid initial frame")
     expected = plan[0][1][2]
-    exact({k: info[k] for k in expected}, expected, "initial info")
+    check_session_terminal("info", info, expected)
     exact(info["format"], 2, "indexed fixture format")
     require(type(info["epoch"]) is int and info["epoch"] >= 0, "invalid epoch")
     exact(info["limits"]["maxGraphBytes"], 2**32, "graph limit")
-    require(type(info["logicalBytes"]) is int and info["logicalBytes"] > 0, "invalid logical size")
+    require(type(info["logicalBytes"]) is int and 0 < info["logicalBytes"] <= 2**32,
+            "invalid logical size")
     return spec, Counter(k for k, _ in plan), len(script)
 
 
 def _counters(report, length):
     p = report["process"]
+    require("timeoutSeconds" not in p, "session timed out")
     exact(p["streamFileBytes"]["stdin"], length, "stdin length")
     exact(p["streamFileBytes"]["stderr"], 0, "diagnostic bytes")
     exact(report["stderr"], "", "diagnostics")

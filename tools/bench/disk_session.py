@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -12,9 +13,10 @@ import tempfile
 
 from bench import Failure, fingerprint, require
 from limit_worker import install
+from result_json import read_object
 from workload import TARGET, SUFFIX, revision, state
 from workload_process import execute
-from workload_report import SIZES, exact, signature
+from workload_report import P1_FRAME_BYTES, SIZES, check_session_terminal, exact, signature
 
 POINT = "MATCH (v:V {id:$id}) RETURN v.id AS id, v.score AS score"
 TWO = "MATCH (:V {id:1})-[:E]->(:V)-[:E]->(v:V) RETURN v.id AS id LIMIT 100"
@@ -78,20 +80,25 @@ def transcript(plan):
 
 
 def validate(plan, raw, report):
-    lines = iter(raw.splitlines())
+    lines = io.BytesIO(raw)
+
+    def receive():
+        line = lines.readline(P1_FRAME_BYTES + 1)
+        require(len(line) <= P1_FRAME_BYTES and line.endswith(b"\n"), "incomplete or oversized response")
+        return read_object(line)
+
     report["outputSha256"] = hashlib.sha256(raw).hexdigest()
     for i, (kind, (_, batches, terminal)) in enumerate(plan):
         for batch in batches:
-            exact(json.loads(next(lines, b"null")), batch, f"batch {i} ({kind})")
-        frame = json.loads(next(lines, b"null"))
-        require(isinstance(frame, dict), f"missing terminal {i} ({kind})")
-        exact({k: frame[k] for k in terminal}, terminal, f"terminal {i} ({kind})")
+            exact(receive(), batch, f"batch {i} ({kind})")
+        frame = receive()
+        check_session_terminal(kind, frame, terminal)
         if kind == "info":
             if i == 0:
                 require(type(frame["openMs"]) in (int, float) and math.isfinite(frame["openMs"])
                         and frame["openMs"] > 0, "invalid open timing")
-                require(type(frame["logicalBytes"]) is int and frame["logicalBytes"] > 0,
-                        "missing logical size")
+                require(type(frame["logicalBytes"]) is int and 0 < frame["logicalBytes"] <= 2**32,
+                        "invalid logical size")
                 report["initial"] = frame
             else:
                 exact(frame, {**report["initial"], "revision": 100}, "stable audited owner")
@@ -111,7 +118,9 @@ def run(args, report):
     source = root / "graph.pavo"
     before = state(source, spec)
     marker = root / ("workload-rebuilt.json" if args.scale == "large" else "workload-input.json")
-    exact(json.loads(marker.read_bytes()), before, "fixture")
+    require(marker.is_file() and not marker.is_symlink() and marker.stat().st_size <= 64 * 1024,
+            "invalid fixture marker")
+    exact(read_object(marker.read_bytes()), before, "fixture")
     report.update(fixture=before, cliSha256=fingerprint(cli), limitBytes=128 * 2**20)
     report["limitContext"] = install(report["limitBytes"])
     with tempfile.TemporaryDirectory(dir=root, prefix="p1-") as tmp:
@@ -126,7 +135,10 @@ def run(args, report):
         exact(fingerprint(cli), report["cliSha256"], "binary changed")
         validate(plan, raw, report)
         exact(metrics["exit"], 0, "worker exit")
+        require("timeoutSeconds" not in metrics, "writer timed out")
         sizes = metrics["streamFileBytes"]
+        exact(sizes["stderr"], 0, "diagnostic bytes")
+        exact(error, "", "worker diagnostics")
         exact(sizes["stdin"], len(script.encode()), "stdin length")
         exact(sizes["stdout"], len(raw), "stdout length")
 

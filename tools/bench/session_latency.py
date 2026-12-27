@@ -1,6 +1,7 @@
 """Measure P1 request-to-terminal latency over pipes on a checked private K0 copy."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -22,11 +23,10 @@ from limit_worker import install
 from result_json import read_object
 from workload import SUFFIX, TARGET, revision, state
 import workload_process as meter
-from workload_report import SIZES, exact, signature
+from workload_report import P1_FRAME_BYTES, SIZES, check_session_terminal, exact, signature
 
 
-# This fixed transcript has small, bounded batches (up to 25 rows).
-FRAME = 64 * 1024
+FRAME = P1_FRAME_BYTES
 TOTAL = 2 * 1024**2
 
 
@@ -211,34 +211,35 @@ def reopen_script():
     return "".join(json.dumps(f, separators=(",", ":")) + "\n" for f in frames)
 
 
-def reopen_frames(initial):
+def reopen_frames(initial, *, writes=100):
     """Required info fields followed by the three exact batch and terminal pairs."""
+    require(type(writes) is int and 0 <= writes <= 101, "invalid reopen write count")
     info = {k: initial[k] for k in ("nodes", "edges", "logicalBytes")}
     info.update(type="done", writable=False, hasIndexes=True, audits=1,
                 pinnedRevision=None, revision=0)
     expected = [info]
     for key in (1, 2, 3):
-        score = 1_000_000 + key + (100 if key <= 2 else 0)
+        score = 1_000_000 + key + (writes if key <= 2 else 0)
         expected.append(dict(type="batch", columns=["id", "score"], rows=[[key, score]]))
         expected.append(dict(type="done", revision=0))
     return expected
 
 
-def reopen(cli, database, initial, timeout):
+def reopen(cli, database, initial, timeout, *, writes=100):
     """Recheck the durable values on a fresh, read-only handle outside the timer."""
+    expected = reopen_frames(initial, writes=writes)
     before = fingerprint(database)
     command = [cli, "--disk-session", database, "--max-graph-bytes", "4294967296"]
     process, raw, error = meter.execute(command, database.parent, script=reopen_script(), timeout=timeout)
     require("timeoutSeconds" not in process and process["exit"] == 0, "read-only reopen failed")
     require(not error and process["streamFileBytes"]["stderr"] == 0, "diagnostics on reopen")
     require(0 < process["peakRssBytes"] <= 128 * 2**20, "invalid reopen peak RSS")
-    expected = reopen_frames(initial)
     lines = raw.split(b"\n")
     require(len(lines) == len(expected) + 1 and lines[-1] == b""
             and all(0 < len(s) < FRAME for s in lines[:-1]),
             "unexpected reopen frames")
     info = read_object(lines[0])
-    exact({k: info[k] for k in expected[0]}, expected[0], "new read-only owner")
+    check_session_terminal("info", info, expected[0])
     for i, frame in enumerate(expected[1:], 1):
         exact(read_object(lines[i]), frame, f"reopen response {i}")
     exact(fingerprint(database), before, "file changed on read-only reopen")
@@ -246,8 +247,9 @@ def reopen(cli, database, initial, timeout):
                 process=process, verifiedNodes=3)
 
 
-def run(args, report):
-    spec = signature(args.scale, args.distribution)
+@contextmanager
+def private_copy(args, spec, report):
+    """Yield the CLI and a disposable clone. The process limit lasts for the driver."""
     cli = args.cli.resolve(strict=True)
     root = args.workspace.resolve(strict=True)
     source = root / "graph.pavo"
@@ -257,9 +259,7 @@ def run(args, report):
             "invalid fixture marker")
     exact(read_object(marker.read_bytes()), before, "fixture")
     report.update(fixture=before, cliSha256=fingerprint(cli), markerSha256=fingerprint(marker),
-                  limitBytes=128 * 2**20, statementCache=args.statement_cache,
-                  pinWrites=args.pin_writes, sparseCopy=args.windows_sparse_copy,
-                  verifyReopen=args.verify_reopen or args.windows_sparse_copy)
+                  limitBytes=128 * 2**20, sparseCopy=args.windows_sparse_copy)
     report["limitContext"] = install(report["limitBytes"])
     try:
         with tempfile.TemporaryDirectory(dir=root, prefix="latency-") as tmp:
@@ -268,12 +268,7 @@ def run(args, report):
             if args.windows_sparse_copy:
                 mark_sparse(db)
             exact(state(db, spec), before, "private copy")
-            cmd = [cli, "--disk-session", db, "--write", "--max-graph-bytes", "4294967296"]
-            if args.statement_cache:
-                cmd.append("--statement-cache")
-            measure(cmd, tmp, build_plan(spec, args.pin_writes), report, args.timeout)
-            if report["verifyReopen"]:
-                report["reopen"] = reopen(cli, db, report["initial"], args.timeout)
+            yield cli, db
             if args.windows_sparse_copy:
                 require(db.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_SPARSE_FILE,
                         "sparse attribute lost")
@@ -283,6 +278,19 @@ def run(args, report):
         report["cliUnchanged"] = fingerprint(cli) == report["cliSha256"]
         require(report["sourceUnchanged"] and report["markerUnchanged"] and report["cliUnchanged"],
                 "fixture, marker or CLI changed")
+
+
+def run(args, report):
+    spec = signature(args.scale, args.distribution)
+    report.update(statementCache=args.statement_cache, pinWrites=args.pin_writes,
+                  verifyReopen=args.verify_reopen or args.windows_sparse_copy)
+    with private_copy(args, spec, report) as (cli, db):
+        cmd = [cli, "--disk-session", db, "--write", "--max-graph-bytes", "4294967296"]
+        if args.statement_cache:
+            cmd.append("--statement-cache")
+        measure(cmd, db.parent, build_plan(spec, args.pin_writes), report, args.timeout)
+        if report["verifyReopen"]:
+            report["reopen"] = reopen(cli, db, report["initial"], args.timeout)
 
 
 def main(argv=None):
