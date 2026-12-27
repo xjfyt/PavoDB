@@ -24,7 +24,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = r#"pavo [OPTIONS] [DATABASE.pavo | :memory:]
 pavo [--max-graph-bytes N] [--max-open-records N] --copy SOURCE NEW_DIRECTORY
 pavo --disk-session DATABASE [--write] [--profile-open] [--statement-cache] [--max-graph-bytes N]
-pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json [--query-steps N] [--query-bytes N]
+pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json [--max-graph-bytes N] [--query-steps N] [--query-bytes N]
+pavo --import-series-preview DATABASE --source NAME --input SERIES.json [--max-graph-bytes N] [--max-open-records N] [--query-steps N] [--query-bytes N]
 pavo --disk-query DATABASE -c QUERY [--explain | --profile [--timing]] [--batch-rows N] [--query-steps N] [--query-bytes N]
 pavo --records info|nodes|edges DATABASE [--after ID] [--limit N] [--max-graph-bytes N]
 pavo --indexes verify DATABASE [--profile] [--max-graph-bytes N] [--query-bytes N]
@@ -39,7 +40,8 @@ pavo --indexes rebuild DATABASE [--property TABLE FIELD ... | --clear-properties
   --profile-open       Include the initial audit in disk-session info replies
   --statement-cache    Keep parsed disk-session queries (16 entries, 1 MiB)
   --disk-import-preview  Preview one insert-only batch on a closed, indexed v2 file
-  --input BATCH.json   UTF-8 object with nodes and edges arrays (4 MiB, 4096 rows total)
+  --import-series-preview  Load a read-only graph and preview up to 64 batches in sequence
+  --input FILE         UTF-8 JSON, 4 MiB per file, 4096 rows per batch, 65536 rows per series
   --disk-query         Read-only v2 MATCH subset with -c, no full-load fallback
   --explain            Show the disk plan without visiting records
   --profile            Report actual work with --disk-query or --indexes verify (JSON)
@@ -290,6 +292,7 @@ impl Options {
                         | "--max-open-records"
                         | "--disk-query"
                         | "--disk-import-preview"
+                        | "--import-series-preview"
                         | "--query-bytes"
                         | "--query-steps"
                         | "--batch-rows"
@@ -476,7 +479,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "--disk-import-preview") {
-        return disk_import::run(&args[1..]);
+        return disk_import::run(disk_import::Mode::Disk, &args[1..]);
+    }
+    if args.first().is_some_and(|s| s == "--import-series-preview") {
+        return disk_import::run(disk_import::Mode::Series, &args[1..]);
     }
     if args.first().is_some_and(|s| s == "--disk-session") {
         return disk_session::run(&args[1..]);

@@ -103,6 +103,36 @@ pavo --indexes verify graph.pavo
 
 `pavo --disk-import-preview DATABASE --source NAME --sequence N --input BATCH.json` 在已索引的 v2 副本上核对一批计划插入的节点与边。完整审计后按需读键，不写数据或推进收据。批次上限为 4 MiB、节点与边合计 4096 行。可选 `--max-graph-bytes`、`--query-steps` 和 `--query-bytes`。业务拒绝会输出报告并以非零状态退出。行级拒绝按节点组或关系组分别给出从 1 起的行号。空批、跳号、同序号异内容等批级拒绝的 `row` 为 `null`。输入示例、预算、已提交批次重放及不支持更正等限制见[可恢复导入](../10-developer-api/02-resumable-import.md)。
 
+### 6、在同一份快照上试算多批
+
+需要在第二批引用第一批计划插入的节点时，使用 `--import-series-preview`。它通过 `Database::open_read_only_with_options` 将现有数据库完整读入内存，用一次调用连续试算同一个来源的批次。全程不创建数据库、不取得写者、不做恢复。大图应先估算常驻内存。只需核对单个插入批次且有索引时，可用上一节的按需命令。
+
+假设闭库副本 `demo.pavo` 已有空表 `V(id INT64 PRIMARY KEY)` 和 `E(FROM V TO V)`，来源 `crm` 还没有收据。保存以下 UTF-8 文件为 `series.json`。
+
+```json
+{"batches":[
+  {"sequence":1,"nodes":[
+    {"label":"V","properties":{"id":1}},
+    {"label":"V","properties":{"id":2}}
+  ],"edges":[]},
+  {"sequence":2,"nodes":[],"edges":[
+    {"label":"E","source":["V",1],"target":["V",2],"properties":{}}
+  ]}
+]}
+```
+
+```bash
+pavo --import-series-preview demo.pavo --source crm --input series.json
+```
+
+[Python 客户端](../../tools/python/README.md)的 `preview_import_series` 和 [TypeScript 客户端](../../tools/typescript/README.md)的 `previewImportSeries` 可以使用同一对文件。客户端返回含业务拒绝的完整结果。截断、计数或位置矛盾、预算不足以及进程异常均不返回部分结果。两端报告上限为 16 MiB，调用期间应保持输入文件不变。
+
+输出一个 JSON 对象。上例的 `position` 为 0，`projectedPosition` 为 2。`batches` 按输入顺序列出各批的 `sequence`、`status`、实际与预计位置、变更计数和 `rejections`。第一批预计插入两个节点，第二批预计插入一条关系。重复运行仍从位置 0 开始。
+
+- 只有 `ready` 更新预计位置。`duplicate` 命中已提交或本次临时收据。`rejected` 丢弃该批全部变化，后续仍会检查，可用同一序号修正。只要有一批被拒绝，即使后来修正，仍会输出完整报告并以非零状态退出。
+- 每份输入上限 4 MiB、1 至 64 批、合计最多 65,536 行，每批最多 4,096 行。序号写在各批对象中。格式不符、未知字段、重复字段、超过输入上限或预算耗尽时不输出部分报告。空的 `nodes` 与 `edges` 组合会得到批级拒绝。
+- 完整打开受 `--max-open-records` 和 `--max-graph-bytes` 约束。全部批次共享 `--query-steps` 和 `--query-bytes`，默认 2,000,000 步和 128 MiB。查询预算不限制完整开库的进程内存。`ready` 只表示本批通过逻辑校验。预览不试写，无法确认提交后的单条记录是否超过 8 MiB、逻辑总量是否仍在上限内或磁盘空间是否充足。实际提交前重新核对收据与状态，详见[可恢复导入](../10-developer-api/02-resumable-import.md)。
+
 ## 二、浏览器
 
 [启动与协议](../../prototypes/hosts/README.md) 使用 Python 标准库。默认仅提供健康检查，显式选择 `--ui viewer` 后，从新建小图库的关闭副本加载只读查询结果。HTTP 请求只能使用固定模板，不能传 Cypher、路径或写操作。服务只监听本机，无登录和租户隔离，禁止将其暴露到公网。
