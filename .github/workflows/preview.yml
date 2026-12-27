@@ -38,12 +38,14 @@ jobs:
       - run: rustup show active-toolchain
       - run: python scripts/check-docs.py
       - run: python -m unittest discover -s tools/acceptance -p test_registry.py
+      - run: python -m unittest discover -s scripts -p test_check_platform.py
       - run: python -m unittest discover -s scripts -p test_check_preview.py
       - run: python -m unittest discover -s scripts -p test_check_formats.py
       - run: python -m unittest discover -s tools/bench -p test_compare_sessions.py
       - run: python -m unittest discover -s tools/bench -p test_verify_sessions.py
       - run: python -m unittest discover -s tools/bench -p test_session_latency.py
       - run: python -m unittest discover -s tools/bench -p test_compare_audit.py
+      - run: python -m unittest discover -s tools/bench -p test_compare_retrieval.py
       - run: python -m unittest discover -s tools/bench -p test_statement_cache.py
       - run: python -m unittest discover -s tools/bench -p test_verify_soak.py
       - run: cargo fmt --all --check
@@ -67,7 +69,8 @@ jobs:
         env:
           PAVO_RUNNER: ${{ matrix.runner }}
           PAVO_CLI: ${{ matrix.cli }}
-      - run: python tools/python/check_disk_clients.py --cli ${{ matrix.cli }}
+      - run: python tools/python/check_disk_clients.py --check-import-series --cli ${{ matrix.cli }}
+      - run: python tools/bench/compare_retrieval.py --cli ${{ matrix.cli }} --report "${{ runner.temp }}/retrieval.json"
       - run: python tools/conformance/check_json_boundaries.py --bin-dir target/release
       - run: python tools/bench/recovery_drill.py --bin-dir target/release --report drill.json
       - run: python tools/bench/soak.py --cli ${{ matrix.cli }} --seconds 30 --pause 1 --report soak.jsonl

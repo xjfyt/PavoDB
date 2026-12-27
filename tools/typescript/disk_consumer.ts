@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { Wire } from "./wire.ts";
 
 const [, , cli, path, receiptFile] = process.argv;
-const { all, point } = JSON.parse(readFileSync(0, "utf8"));
+const { all, point, series: input } = JSON.parse(readFileSync(0, "utf8"));
 async function rejected(task: Promise<unknown>) {
   try { await task; } catch (e) {
     if (e instanceof PavoError) return e.stage;
@@ -85,6 +85,11 @@ async function discardReceipt(file: string, target: number) {
   } finally { await recovered.close(); }
 }
 
+let series;
+if (input) {
+  const { previewImportSeries } = await import("./pavodb.ts");
+  series = await previewImportSeries(input.database, "crm", input.file, {cli});
+}
 const lost = receiptFile
   ? [await discardReceipt(receiptFile, 999), await discardReceipt(receiptFile, 3)] : undefined;
 
@@ -125,7 +130,7 @@ try {
     const {audits, pinnedRevision, statementCache: cache} = await writer.info();
     if (pinnedRevision !== null) throw new Error("snapshot still held");
     console.log(JSON.stringify({scan, denied, missing, pages, first, after, budget,
-      recovered, plan, revision, changed, before, now, audits, profiles, warm, cachedPlan, cache, lost},
+      recovered, plan, revision, changed, before, now, audits, profiles, warm, cachedPlan, cache, lost, series},
       (_, v) => typeof v === "bigint" ? {i64: String(v)} : v));
   } finally { await writer.close(); }
 } finally { await read.close(); }

@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ["pavodb", "pavodb-knowledge", "pavodb-server", "pavodb-ffi", "pavodb-runner"]
 WINDOWS = sys.platform == "win32"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+# Format 1 of check-platform.py, matching tools/acceptance/run_core.py's FULL_CHECKS.
+FULL_CHECKS = {"cli-paths", "c-abi", "exports", "http", "python", "viewer", "jsonl", "commit-crash",
+               "docs", "platform-tests", "ffi-tests", "format", "lint", "workspace", "minimal", "build"}
 
 
 def command(*args):
@@ -71,25 +74,92 @@ def verify_clients(base, cli):
     # Ignore PYTHONPATH and site packages so a source checkout cannot supply a
     # missing client. Keep the directory containing the staged script on sys.path.
     subprocess.run([sys.executable, "-E", "-S", "-B", "-X", "utf8", clients / "python/check_disk_clients.py",
-                    "--cli", base / "bin" / cli], cwd=base, stdin=subprocess.DEVNULL,
+                    "--check-import-series", "--cli", base / "bin" / cli], cwd=base, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, check=True, timeout=180)
 
 
-def package(directory, out, revision, *, check_clients=False):
+def read_report(path, kind):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate report key")
+        return obj
+
+    def invalid_constant(_):
+        raise ValueError("invalid JSON number")
+
+    try:
+        if not path.is_file():
+            raise ValueError("expected a regular report file")
+        return json.loads(path.read_bytes(), object_pairs_hook=unique, parse_constant=invalid_constant)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"invalid or unreadable {kind} report") from error
+
+
+def verify_platform(path, revision, lock, programs, files):
+    """Bind the four platform-tested binaries to the bytes about to be staged."""
+    doc = read_report(path, "platform")
+    if (not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] != 1
+            or doc.get("automated") != "PASS" or doc.get("profile") != "release"
+            or doc.get("smokeOnly") is not False):
+        raise ValueError("expected a passing full release platform report")
+    checks = doc.get("checks")
+    if (not isinstance(checks, list) or len(checks) != len(FULL_CHECKS)
+            or any(not isinstance(row, dict) or row.get("status") != "PASS"
+                   or not isinstance(row.get("id"), str) for row in checks)
+            or {row["id"] for row in checks} != FULL_CHECKS):
+        raise ValueError("incomplete platform checks")
+    header = doc.get("platform")
+    if (not isinstance(header, dict) or header.get("dirty") is not False or header.get("commit") != revision
+            or header.get("lockSha256") != sha(lock) or header.get("system") != platform.system()
+            or header.get("machine") != platform.machine()):
+        raise ValueError("platform source, lock or host mismatch")
+    if (ROOT / ".git").exists() and (command("git", "rev-parse", "HEAD") != revision
+                                     or command("git", "status", "--porcelain")):
+        raise ValueError("dirty or mismatched source checkout")
+    artifacts = doc.get("artifacts")
+    for label in ("pavo", "pavo-runner", "pavodb-server", "ffi"):
+        name = programs[label]
+        item = artifacts.get(label) if isinstance(artifacts, dict) else None
+        if (not isinstance(item, dict) or item.get("name") != name
+                or item.get("sha256") != sha(files["bin/" + name])):
+            raise ValueError(f"platform binary mismatch: {label}")
+
+
+def verify_companions(path, programs, files):
+    """The preserved companions have copy digests only, without platform test results."""
+    doc = read_report(path, "companion")
+    names = [name for key, name in programs.items() if key in ("pavo-knowledge", "ffi-import")]
+    if (not isinstance(doc, dict) or doc.keys() != {"platformChecked", "sha256"}
+            or doc["platformChecked"] is not False or not isinstance(doc["sha256"], dict)
+            or doc["sha256"].keys() != set(names)):
+        raise ValueError("invalid companion report")
+    for name in names:
+        if doc["sha256"][name] != sha(files["bin/" + name]):
+            raise ValueError(f"companion binary mismatch: {name}")
+
+
+def package(directory, out, revision, *, check_clients=False, platform_report=None, companion_report=None):
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("provide the exact source commit")
     if platform.machine().lower() not in ("x86_64", "amd64") or sys.platform not in ("win32", "linux"):
         raise ValueError("unsupported target")
     target = "windows-x86_64" if WINDOWS else "linux-x86_64-gnu"
     stem = f"pavodb-{VERSION}-{target}"
-    programs = [name + (".exe" if WINDOWS else "") for name in
-                ("pavo", "pavo-runner", "pavo-knowledge", "pavodb-server")]
-    programs.append("pavodb_ffi.dll" if WINDOWS else "libpavodb_ffi.so")
+    programs = {name: name + (".exe" if WINDOWS else "") for name in
+                ("pavo", "pavo-runner", "pavo-knowledge", "pavodb-server")}
+    programs["ffi"] = "pavodb_ffi.dll" if WINDOWS else "libpavodb_ffi.so"
     if WINDOWS:
-        programs.append("pavodb_ffi.dll.lib")
-    files = {"bin/" + name: (directory / name).read_bytes() for name in programs}
-    if command((directory / programs[0]).resolve(), "--version") != "pavo " + VERSION:
-        raise ValueError("wrong CLI version")
+        programs["ffi-import"] = "pavodb_ffi.dll.lib"
+    files = {"bin/" + name: (directory / name).read_bytes() for name in programs.values()}
+    lock = (ROOT / "Cargo.lock").read_bytes()
+    if platform_report is not None:
+        verify_platform(platform_report, revision, lock, programs, files)
+        sibling = platform_report.with_name("companions.json")
+        if sibling != companion_report and (sibling.exists() or sibling.is_symlink()):
+            verify_companions(sibling, programs, files)
+    if companion_report is not None:
+        verify_companions(companion_report, programs, files)
     files["include/pavodb.h"] = (ROOT / "crates/pavodb-ffi/include/pavodb.h").read_bytes()
     for path in ["python/pavodb.py", "python/inspect_disk.py", "typescript/pavodb.ts",
                  "typescript/disk.ts", "typescript/wire.ts", "typescript/package.json"]:
@@ -105,7 +175,7 @@ Python 客户端见 clients/python，TypeScript 客户端需要 Node.js 24 或�
 """.encode()
     manifest = dict(version=VERSION, target=target, source=revision, rustc=command("rustc", "-V"),
                     profile="release", features="default", packages=PACKAGES,
-                    lockSha256=sha((ROOT / "Cargo.lock").read_bytes().replace(b"\r\n", b"\n")),
+                    lockSha256=sha(lock.replace(b"\r\n", b"\n")),
                     files={name: sha(data) for name, data in files.items()})
     files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     out.mkdir(parents=True, exist_ok=True)
@@ -118,8 +188,10 @@ Python 客户端见 clients/python，TypeScript 客户端需要 Node.js 24 或�
             path.write_bytes(data)
             if name.startswith("bin/"):
                 path.chmod(0o755)
+        if command(base / "bin" / programs["pavo"], "--version") != "pavo " + VERSION:
+            raise ValueError("wrong CLI version")
         if check_clients:
-            verify_clients(base, programs[0])
+            verify_clients(base, programs["pavo"])
         if WINDOWS:
             with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as z:
                 for name in files:
@@ -150,7 +222,13 @@ if __name__ == "__main__":
     p.add_argument("--revision", required=True)
     p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     p.add_argument("--out", type=Path, default=ROOT / "dist")
+    p.add_argument("--platform-report", type=Path,
+                   help="require a matching full release platform report and check any adjacent companions.json")
+    p.add_argument("--companion-report", type=Path,
+                   help="check pavo-knowledge and the Windows import library by copy hash only, "
+                        "without claiming individual platform tests")
     p.add_argument("--check-clients", action="store_true",
                    help="exercise staged clients with the staged CLI and Node.js 24+ before archiving")
     args = p.parse_args()
-    package(args.bin_dir, args.out, args.revision, check_clients=args.check_clients)
+    package(args.bin_dir, args.out, args.revision, check_clients=args.check_clients,
+            platform_report=args.platform_report, companion_report=args.companion_report)

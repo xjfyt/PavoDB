@@ -142,7 +142,18 @@ def check_snapshot(cli, path):
         raise RuntimeError("incorrect parameterized snapshot")
 
 
-def check(cli):
+def series_input():
+    # The last batch updates a node present only in the projected state.
+    first = dict(sequence=1, nodes=[dict(label="V", properties={"id": 4})], edges=[])
+    bad = dict(sequence=2, nodes=[dict(label="Missing", properties={"id": 4})], edges=[])
+    retry = dict(sequence=2, nodes=[dict(label="V", properties={"id": 4, "score": 42})], edges=[])
+    return json.dumps(dict(batches=[first, first, bad, retry])).encode()
+
+
+def check(cli, *, check_import_series=False):
+    if check_import_series:
+        from pavodb import preview_import_series
+
     with tempfile.TemporaryDirectory() as tmp:
         a, b = [Path(tmp) / (s + "图🦚.pavo") for s in ("py", "ts")]
         seed(cli, a)
@@ -152,8 +163,25 @@ def check(cli):
             shutil.copyfile(a, path)
         py = catalog(cli, a)
         py["lost"] = [discard_receipt(cli, c, key) for key in (999, 3)]
-        raw = subprocess.check_output(["node", TS, cli, b, d], timeout=90,
-                                      input=json.dumps(dict(all=ALL, point=POINT)).encode())
+        request = dict(all=ALL, point=POINT)
+        if check_import_series:
+            db_path, file = Path(tmp) / "preview.pavo", Path(tmp) / "series.json"
+            original, data = b.read_bytes(), series_input()
+            db_path.write_bytes(original)
+            file.write_bytes(data)
+            request["series"] = dict(database=str(db_path), file=str(file))
+            report = py["series"] = preview_import_series(db_path, "crm", file, cli=cli)
+            counts = [(row["status"], row["projectedPosition"], row["inserted"], row["updated"])
+                      for row in report["batches"]]
+            if (report["position"] != 0 or report["projectedPosition"] != 2
+                    or counts != [("ready", 1, 1, 0), ("duplicate", 1, 0, 0),
+                                  ("rejected", 1, 0, 0), ("ready", 2, 0, 1)]):
+                raise RuntimeError(("incorrect import series preview", report))
+            if db_path.read_bytes() != original or file.read_bytes() != data:
+                raise RuntimeError("Python import preview modified a file")
+        raw = subprocess.check_output(["node", TS, cli, b, d], timeout=90, input=json.dumps(request).encode())
+        if check_import_series and (db_path.read_bytes() != original or file.read_bytes() != data):
+            raise RuntimeError("TypeScript import preview modified a file")
         ts = json.loads(raw, object_hook=lambda o: int(o["i64"]) if list(o) == ["i64"] else o)
         # Exact JSON type comparison (Python considers true == 1).
         if json.dumps(py, sort_keys=True) != json.dumps(ts, sort_keys=True):
@@ -202,4 +230,6 @@ def check(cli):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True)
-    print(json.dumps(check(parser.parse_args().cli.resolve()), sort_keys=True))
+    parser.add_argument("--check-import-series", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(check(args.cli.resolve(), check_import_series=args.check_import_series), sort_keys=True))

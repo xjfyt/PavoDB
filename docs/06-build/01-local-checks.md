@@ -118,16 +118,25 @@ python3 tools/semantics/run_knowledge.py --report "$reports/knowledge.json"
 任务只有仓库读取权限，不会创建标签、发布 Release 或上传注册表。在本机可对空输出目录执行下列命令。使用 Python 3.11 及以上，第三方声明按锁定依赖收集。Oxigraph 两个包未内附声明，脚本校验随仓保存的[固定上游 MIT 声明](../../scripts/Oxigraph-LICENSE-MIT.txt)及源提交，可离线打包。
 
 ```bash
-cargo build --locked --release -p pavodb -p pavodb-ffi -p pavodb-server -p pavodb-runner -p pavodb-knowledge
+python3 scripts/check-platform.py --release --preserve-binaries artifacts/candidate
 cargo build --locked --release -p pavodb-storage --example compatibility_fixtures
-# Windows 下为可执行文件加 .exe。格式报告需用新路径。
-python3 scripts/check_formats.py --cli target/release/pavo --fixtures target/release/examples/compatibility_fixtures --report formats.json
-python3 tools/python/check_disk_clients.py --cli target/release/pavo
-python3 tools/conformance/check_json_boundaries.py --bin-dir target/release
-python3 scripts/package-preview.py --check-clients --revision "$(git rev-parse HEAD)"
+# Windows 可执行文件加 .exe。示例使用默认 Cargo 目标目录，报告均须使用新路径。
+bin=artifacts/candidate/release
+python3 scripts/check_formats.py --cli "$bin/pavo" --fixtures target/release/examples/compatibility_fixtures --report artifacts/formats.json
+python3 tools/python/check_disk_clients.py --check-import-series --cli "$bin/pavo"
+python3 tools/conformance/check_json_boundaries.py --bin-dir "$bin"
+python3 tools/bench/compare_retrieval.py --cli "$bin/pavo" --report artifacts/retrieval.json
+python3 scripts/package-preview.py --check-clients --revision "$(git rev-parse HEAD)" \
+  --bin-dir "$bin" --platform-report artifacts/candidate/platform.json \
+  --companion-report artifacts/candidate/companions.json
 ```
 
-手动工作流在压缩前开启 `--check-clients`，本地运行该选项需要 Node.js 24+。打包脚本在独立临时目录中用待装包的 `pavo`、Python 和 TypeScript 模块做[双客户端对照](../../tools/python/check_disk_clients.py)，另起进程检查快照工具接受正确参数、拒绝同名参数。检查失败时不创建本次归档。两个测试脚本不收入包内。省略该选项仍做原有的版本和归档字节回读检查。只有可信的本地构建才执行此步骤，收到外部归档时先做下述离线核对。
+本机示例先做[完整平台检查](02-platform-validation.md)并保留候选。已有同一份候选时，从 `cargo build` 生成格式夹具开始。需要先跑[核心验收](03-core-acceptance.md)时，也使用该副本。双客户端与[精确检索](../../tools/bench/README.md)均以这份 CLI 为准。
+
+- 打包时指定 `--platform-report`，脚本要求同系统、架构、提交和锁文件的干净发布构建通过全部 16 项。打包目录中的 CLI、运行器、服务及动态库都须与报告同名且 SHA-256 相同。在 Git 工作区还会检查当前提交和工作树。无 Git 元数据的源码目录只能核对声明的提交，需另行确认来源。
+- 脚本同时核对平台报告旁已有的 `companions.json`。示例显式指定 `--companion-report`，配套报告缺失时也会拒绝。单独使用该选项只核对配套文件摘要。若显式指定其他报告，两份都须相符。两个参数都省略时仍可独立打包。
+- 版本核对直接运行暂存的 CLI。Linux 的系统临时目录禁止执行时，先把 `TMPDIR` 指到可执行的私有临时目录。请只对可信构建执行打包。收到外部归档时先做下述离线核对。
+- 手动工作流和本机示例都启用 `--check-clients`，需要 Node.js 24+。脚本在压缩前从暂存目录执行[双客户端对照](../../tools/python/check_disk_clients.py)，含多批预览的新增、重复、拒绝与改正后重试，并确认输入和数据库字节未变。快照工具另查同名参数。检查失败时不创建本次归档，两个测试脚本不收入包内。省略此选项仍检查版本并回读归档。
 
 [打包脚本](../../scripts/package-preview.py)只接受当前架构的默认 release 配置。使用已复核的干净源码，保持仓库版本、源码提交、锁文件和实际二进制一致。另跑核心与知识验收、千万边按需会话以及[连续恢复](../05-maintenance/02-recovery.md)，分别记录平台、运行时长和差异。工作区测试会重新编译部分可执行文件，先冻结候选，再以副本验收。Windows 程序使用 `.exe`，Linux 另核对实际引用的 glibc 符号。
 
