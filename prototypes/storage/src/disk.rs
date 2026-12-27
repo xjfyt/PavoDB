@@ -1,14 +1,14 @@
 //! The redb address space starts after the versioned PavoDB header.
 use super::{CommitStats, StoreOptions, records, storage};
-use pavodb_contracts::{Graph, Result};
+use pavodb_contracts::{Budget, Graph, Result};
 use redb::{
-    BackendError, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, StorageBackend,
-    TableDefinition, WriteTransaction,
+    BackendError, Database, DatabaseError, ReadOnlyDatabase, ReadTransaction, ReadableDatabase,
+    ReadableTable, StorageBackend, TableDefinition, WriteTransaction,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAGIC: &[u8; 8] = b"PavoDB\r\n";
 const VERSION: u64 = 2;
@@ -44,18 +44,80 @@ pub(super) fn open_reader(path: &Path) -> Result<ReadOnlyDatabase> {
         .map_err(storage)
 }
 
-/// Take one exclusive lock for the entire maintenance operation. Unlike a
-/// normal writable open this does not materialize the graph or create a file.
-pub(super) fn open_maintenance(path: &Path) -> Result<Database> {
+fn maintenance_payload(path: &Path) -> Result<Payload> {
     let (backend, _) = Payload::open(path, Mode::Existing)?;
     if backend.header_size == 16 {
         return Err(storage("index maintenance requires a v2 file"));
     }
+    Ok(backend)
+}
+
+/// Take one exclusive lock for the entire maintenance operation. Unlike a
+/// normal writable open this does not materialize the graph or create a file.
+pub(super) fn open_maintenance(path: &Path) -> Result<Database> {
     Database::builder()
         .set_cache_size(16 * 1024 * 1024)
         .set_check_integrity_on_open(true)
-        .create_with_backend(backend)
+        .create_with_backend(maintenance_payload(path)?)
         .map_err(storage)
+}
+
+/// Reject an ineligible, cleanly closed snapshot before redb can perform a
+/// repair or update its shutdown marker. Keep the *same* exclusive lock
+/// across both opens, including the interval when no redb handle exists.
+pub(super) fn open_point_writer(
+    path: &Path,
+    budget: &Budget,
+    preflight: impl FnOnce(&ReadTransaction) -> Result<()>,
+) -> Result<Database> {
+    let payload = Arc::new(maintenance_payload(path)?);
+    let mut builder = Database::builder();
+    builder
+        .set_cache_size(16 * 1024 * 1024)
+        .set_check_integrity_on_open(true);
+    match builder.open_read_only_with_backend(Probe(Arc::clone(&payload))) {
+        Ok(reader) => {
+            preflight(&reader.begin_read().map_err(storage)?)?;
+            reader.close().map_err(storage)?;
+            // The read-only open has already checked the committed trees.
+            // No path lookup or lock handoff can change the verified file.
+            builder.set_check_integrity_on_open(false);
+        }
+        // A read-only handle cannot recover an interrupted writer. Only this
+        // case goes through the existing integrity-checked repair path.
+        Err(DatabaseError::RepairAborted) => {}
+        Err(err) => return Err(storage(err)),
+    }
+    let backend = Arc::try_unwrap(payload).map_err(|_| storage("point probe still active"))?;
+    budget.check()?;
+    builder.create_with_backend(backend).map_err(storage)
+}
+
+// Closing the probe does not drop the shared Payload, whose Unix destructor
+// would explicitly unlock the file even if another descriptor still existed.
+#[derive(Debug)]
+struct Probe(Arc<Payload>);
+
+impl StorageBackend for Probe {
+    fn len(&self) -> redb::Result<u64, BackendError> {
+        self.0.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> redb::Result<(), BackendError> {
+        self.0.read(offset, out)
+    }
+
+    fn set_len(&self, _: u64) -> redb::Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> redb::Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    fn sync_data(&self) -> redb::Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
 }
 
 impl Disk {

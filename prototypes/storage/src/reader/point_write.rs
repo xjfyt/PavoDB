@@ -45,21 +45,26 @@ struct Version {
 }
 
 // The catalogue is the only graph-wide structure held by a point snapshot.
-// Bound it before decoding untrusted definitions or collecting them in memory.
-fn check_catalogue(catalogue: &Catalogue, budget: &Budget) -> Result<()> {
+// Bound both views before decoding definitions. Charge the same locked
+// catalogue only once, on the first view that can read it.
+fn check_catalogue(catalogue: &Catalogue, charge: Option<&Budget>) -> Result<()> {
     if catalogue.len().map_err(storage)? > 1024 {
         return Err(unsupported("point writer supports at most 1024 tables"));
     }
     let mut remaining = 1 << 20;
     for item in catalogue.iter().map_err(storage)? {
-        budget.tick(1)?;
+        if let Some(budget) = charge {
+            budget.tick(1)?;
+        }
         let (_, raw) = item.map_err(storage)?;
         let len = raw.value().len();
         if len > remaining {
             return Err(unsupported("point writer catalogue exceeds 1 MiB"));
         }
         remaining -= len;
-        budget.charge(len)?;
+        if let Some(budget) = charge {
+            budget.charge(len)?;
+        }
     }
     Ok(())
 }
@@ -84,28 +89,20 @@ impl Version {
         })
     }
 
-    fn audited(
-        db: &Database,
+    fn initial(
+        tx: &ReadTransaction,
         options: StoreOptions,
-        budget: &Budget,
-        report: Option<&mut IndexAudit>,
+        charge: Option<&Budget>,
     ) -> Result<Self> {
-        let tx = db.begin_read().map_err(storage)?;
         let catalogue = tx.open_table(records::CATALOG).map_err(storage)?;
-        check_catalogue(&catalogue, budget)?;
-        let reader = RecordReader::from_records(&tx, options)?;
+        check_catalogue(&catalogue, charge)?;
+        let reader = RecordReader::from_records(tx, options)?;
         if reader.schemas().any(|s| !s.constraints.is_empty()) {
             return Err(unsupported(
                 "point writer does not accept constrained catalogues",
             ));
         }
-        let version = Self::indexed(&tx, reader, catalogue)?;
-        if let Some(profile) = report {
-            *profile = version.reader.verify_indexes_profiled(budget)?;
-        } else {
-            version.reader.verify_indexes(budget)?;
-        }
-        Ok(version)
+        Self::indexed(tx, reader, catalogue)
     }
 
     // Only the immutable, decoded catalogue can be shared across versions.
@@ -158,6 +155,8 @@ impl Version {
 impl PointWriter {
     /// Exclusively open an existing indexed v2 file. Validation charges the
     /// catalogue, entities, endpoints and index keys to the supplied budget.
+    /// Cleanly closed, unindexed files are rejected without writing. An
+    /// interrupted file may require recovery before its indexes can be checked.
     pub fn open(path: impl AsRef<Path>, budget: &Budget) -> Result<Self> {
         Self::open_with_options(path, StoreOptions::default(), budget)
     }
@@ -190,8 +189,18 @@ impl PointWriter {
         report: Option<&mut IndexAudit>,
     ) -> Result<Self> {
         budget.check()?;
-        let db = disk::open_maintenance(path)?;
-        let version = Version::audited(&db, options, budget, report)?;
+        let mut charge = Some(budget);
+        let db = disk::open_point_writer(path, budget, |tx| {
+            Version::initial(tx, options, charge.take()).map(drop)
+        })?;
+        // Reopen and check every table on the writable handle. If recovery
+        // was necessary the read-only callback never ran, so charge here.
+        let version = Version::initial(&db.begin_read().map_err(storage)?, options, charge)?;
+        if let Some(profile) = report {
+            *profile = version.reader.verify_indexes_profiled(budget)?;
+        } else {
+            version.reader.verify_indexes(budget)?;
+        }
         Ok(Self {
             current: RwLock::new(Some(Arc::new(version))),
             writer: Mutex::new(()),

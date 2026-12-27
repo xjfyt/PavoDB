@@ -1,7 +1,8 @@
 use super::*;
 use crate::{RecordKind, Store, tests::Fixture};
 use pavodb_contracts::{Direction, Props, Schema, json};
-use redb::TableDefinition;
+use redb::{TableDefinition, TableHandle};
+use std::fs;
 use std::process::{self, Command};
 
 fn seed(path: &Path, constrained: bool) -> Result<()> {
@@ -255,6 +256,159 @@ fn exclusive_lease_and_lost_ack_pin_old_reads_but_seal_new_ones() -> Result<()> 
 }
 
 #[test]
+fn corrupt_committed_page_cannot_be_promoted_to_a_writable_open() -> Result<()> {
+    let f = Fixture::new();
+    seed(&f.0, false)?;
+    let mut raw = fs::read(&f.0).unwrap();
+    // Change one scalar in the only committed node page. The JSON and its
+    // encoded length remain valid. Only the storage checksum can detect it.
+    let needle = br#""score":20"#;
+    let offsets = raw
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(i, s)| (s == needle).then_some(i))
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), 1);
+    raw[offsets[0] + needle.len() - 1] = b'1';
+    fs::write(&f.0, &raw).unwrap();
+    let modified = fs::metadata(&f.0).unwrap().modified().ok();
+    assert!(RecordReader::open(&f.0).is_err());
+    let budget = Budget::default();
+    assert!(PointWriter::open(&f.0, &budget).is_err());
+    assert!(fs::read(&f.0).unwrap() == raw);
+    assert!(PointWriter::open_profiled(&f.0, StoreOptions::default(), &budget).is_err());
+    assert!(fs::read(&f.0).unwrap() == raw);
+    assert_eq!(fs::metadata(&f.0).unwrap().modified().ok(), modified);
+    Ok(())
+}
+
+#[test]
+fn unindexed_v2_rejected_without_writing_until_explicit_rebuild() -> Result<()> {
+    let f = Fixture::new();
+    seed(&f.0, false)?;
+    edit(&f, |tx| {
+        // Reproduce a v2 file that has never had any derived tables.
+        let mut meta = tx.open_table(records::META).map_err(storage)?;
+        let mut raw = meta
+            .get(records::KEY)
+            .map_err(storage)?
+            .unwrap()
+            .value()
+            .to_vec();
+        assert_eq!(raw.pop(), Some(b'\n'));
+        meta.insert(records::KEY, raw.as_slice()).map_err(storage)?;
+        drop(meta);
+        let indexes: Vec<_> = tx
+            .list_tables()
+            .map_err(storage)?
+            .filter(|table| table.name().starts_with("ix1_"))
+            .collect();
+        assert_eq!(indexes.len(), 4);
+        for table in indexes {
+            assert!(tx.delete_table(table).map_err(storage)?);
+        }
+        Ok(())
+    })?;
+    let budget = Budget::default();
+    let options = StoreOptions::default();
+    let before = fs::read(&f.0).unwrap();
+    let modified = fs::metadata(&f.0).unwrap().modified().ok();
+    assert!(!RecordReader::open(&f.0)?.has_indexes());
+    for error in [
+        PointWriter::open(&f.0, &budget).err(),
+        PointWriter::open_with_options(&f.0, options, &budget).err(),
+        PointWriter::open_profiled(&f.0, options, &budget).err(),
+    ] {
+        let error = error.expect("accepted a v2 file without indexes");
+        assert_eq!(error.stage, "storage");
+        assert!(error.message.contains("requires current v2 indexes"));
+    }
+    assert!(fs::read(&f.0).unwrap() == before);
+    assert_eq!(fs::metadata(&f.0).unwrap().modified().ok(), modified);
+    RecordReader::rebuild_indexes(&f.0, options, &budget)?;
+    PointWriter::open(&f.0, &budget)?.set_i64("V", &json!("b"), "score", 21, &budget)?;
+    reopen(&f.0, 21)
+}
+
+#[test]
+fn probe_holds_exclusive_lock_and_cancellation_prevents_promotion() -> Result<()> {
+    let f = fixture()?;
+    let before = fs::read(&f.0).unwrap();
+    let budget = Budget::default();
+    let result = disk::open_point_writer(&f.0, &budget, |_| {
+        assert!(RecordReader::open(&f.0).is_err());
+        assert!(Store::open_existing(&f.0).is_err());
+        budget.cancel();
+        Ok(())
+    });
+    assert!(matches!(result, Err(e) if e.stage == "cancelled"));
+    assert!(fs::read(&f.0).unwrap() == before);
+    reopen(&f.0, 20)
+}
+
+#[test]
+#[cfg(unix)]
+fn writable_open_keeps_the_locked_file_when_its_path_is_replaced() -> Result<()> {
+    let original = fixture()?;
+    let moved = Fixture::new();
+    let db = disk::open_point_writer(&original.0, &Budget::default(), |_| {
+        fs::rename(&original.0, &moved.0).map_err(storage)?;
+        fs::write(&original.0, b"replacement").map_err(storage)?;
+        Ok(())
+    })?;
+    let contender = fs::File::open(&moved.0).map_err(storage)?;
+    assert!(contender.try_lock_shared().is_err());
+    assert_eq!(fs::read(&original.0).unwrap(), b"replacement");
+    drop(db);
+    contender.try_lock_shared().map_err(storage)?;
+    drop(contender);
+    reopen(&moved.0, 20)
+}
+
+#[test]
+fn point_open_charges_one_catalogue_and_one_index_audit() -> Result<()> {
+    let f = fixture()?;
+    let (budget, expected) = Budget::default().metered();
+    {
+        let db = disk::open_reader(&f.0)?;
+        let tx = db.begin_read().map_err(storage)?;
+        let catalogue = tx.open_table(records::CATALOG).map_err(storage)?;
+        for row in catalogue.iter().map_err(storage)? {
+            budget.tick(1)?;
+            budget.charge(row.map_err(storage)?.1.value().len())?;
+        }
+    }
+    RecordReader::open(&f.0)?.verify_indexes(&budget)?;
+    let (steps, bytes) = expected.used();
+    let (tight, actual) = Budget::new(steps, bytes).metered();
+    let (_writer, _audit) = PointWriter::open_profiled(&f.0, StoreOptions::default(), &tight)?;
+    assert_eq!(actual.used(), expected.used());
+    Ok(())
+}
+
+#[test]
+fn unknown_v2_index_marker_is_rejected_before_writable_open() -> Result<()> {
+    let f = fixture()?;
+    edit(&f, |tx| {
+        let mut meta = tx.open_table(records::META).map_err(storage)?;
+        let mut raw = meta
+            .get(records::KEY)
+            .map_err(storage)?
+            .unwrap()
+            .value()
+            .to_vec();
+        raw.push(b'\t');
+        meta.insert(records::KEY, raw.as_slice()).map_err(storage)?;
+        Ok(())
+    })?;
+    let before = fs::read(&f.0).unwrap();
+    assert!(matches!(PointWriter::open(&f.0, &Budget::default()),
+        Err(e) if e.stage == "storage" && e.message.contains("unknown v2 index format")));
+    assert!(fs::read(&f.0).unwrap() == before);
+    Ok(())
+}
+
+#[test]
 fn unknown_layout_and_equal_count_stale_indexes_are_not_accepted() -> Result<()> {
     let b = Budget::default();
     for case in 0..6 {
@@ -298,10 +452,18 @@ fn unknown_layout_and_equal_count_stale_indexes_are_not_accepted() -> Result<()>
             }
             Ok(())
         })?;
+        // Only the first three failures are detected by the layout check.
+        let before = (case < 3).then(|| fs::read(&f.0).unwrap());
         assert!(
             PointWriter::open(&f.0, &b).is_err(),
             "accepted bad layout {case}"
         );
+        if let Some(bytes) = before {
+            assert!(
+                fs::read(&f.0).unwrap() == bytes,
+                "changed bad layout {case}"
+            );
+        }
         assert_eq!(score(&RecordReader::open(&f.0)?, "b")?, 20);
     }
     let missing = Fixture::new();
@@ -340,7 +502,9 @@ fn same_width_legacy_rewrite_requires_explicit_index_recovery() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(RecordReader::open(&f.0)?.info(), before);
+    let bytes = fs::read(&f.0).unwrap();
     assert!(PointWriter::open(&f.0, &b).is_err());
+    assert!(fs::read(&f.0).unwrap() == bytes);
     assert_eq!(score(&RecordReader::open(&f.0)?, "b")?, 22);
     indexes(&f, "label")?;
     let writer = PointWriter::open(&f.0, &b)?;
@@ -385,10 +549,14 @@ fn point_process_exit_before_or_after_durable_commit_recovers_whole_record() -> 
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(exit));
-        let recovered = PointWriter::open(&f.0, &Budget::default())?;
+        let (recovery_budget, recovery_cost) = Budget::default().metered();
+        let recovered = PointWriter::open(&f.0, &recovery_budget)?;
         assert_eq!(score(&*recovered.snapshot()?, "b")?, expected);
         assert_eq!(score(&*recovered.snapshot()?, "根")?, first);
         drop(recovered);
+        let (clean_budget, clean_cost) = Budget::default().metered();
+        drop(PointWriter::open(&f.0, &clean_budget)?);
+        assert_eq!(recovery_cost.used(), clean_cost.used());
         reopen(&f.0, expected)?;
     }
     Ok(())
