@@ -9,12 +9,12 @@
 本开发版使用 Node.js 24+ 的原生 TypeScript 支持和内置模块。客户端通过标准输入输出与同一检出的 [pavo-runner](../../prototypes/runner/README.md) 通信。直接从仓库根目录运行，无需安装 npm 依赖。
 
 ```bash
-cargo build --locked -p pavodb-runner
+cargo build --locked -p pavodb-runner -p pavodb
 node tools/typescript/graphrag.ts
 node --test tools/typescript/pavodb.test.ts tools/typescript/disk.test.ts
 ```
 
-示例构建内存图，以“树冠覆盖”为主题起点，返回两篇文章和“图 1”“第 6 页”。示例与测试默认使用本仓 `target/debug/pavo-runner`，可用 `PAVO_RUNNER` 覆盖。接入外部项目需显式传递可信的运行器路径或设置该环境变量。保留 `pavodb.ts` 与 `wire.ts` 的相对位置，使用 ESM 加载。本目录尚未发布到注册表。
+示例构建内存图，以“树冠覆盖”为主题起点，返回两篇文章和“图 1”“第 6 页”。示例与测试默认使用本仓 `target/debug/pavo-runner`，可用 `PAVO_RUNNER` 覆盖。接入外部项目需显式传递可信的运行器路径或设置该环境变量。将 `pavodb.ts`、`wire.ts` 和 `disk.ts` 放在同一目录，使用 ESM 加载。`pavodb.ts` 会加载磁盘模块，即使只使用普通会话也需要这三个文件。本目录尚未发布到注册表。
 
 ## 二、使用会话
 
@@ -69,6 +69,8 @@ try {
 
 ## 五、按需会话
 
+在仓库根目录的 Bash 中，先按[独立命令行示例](../../docs/11-hosts/00-overview.md)用 `target/debug/pavo` 在临时目录创建含三行 `V` 的图。留在同一个终端，执行 `export PAVO_DEMO="$dir/demo.pavo"`。下列两个示例分别保存为仓库根目录的 `.mts` 文件，用 Node.js 运行。使用解压包时将导入路径改为 `./clients/typescript/` 下的同名文件，程序改为 `bin/pavo`。Windows 给程序名加 `.exe`。
+
 在 Node.js 24+ 上使用同版本 `pavo` 打开已有索引的 v2 文件。每次请求默认超时 120 秒。一次只允许一个请求，提前退出迭代时等待取消应答。
 
 `query` 收齐所有批次并核对结束帧后才返回。用 `pages` 逐批读取时，正常迭代结束前的行都是暂定结果。中途报错请丢弃已收批次。查询每页 1 至 4096 行，空集保留一批列头。`explain: true` 始终单批返回计划，计划行数可以超过指定页长。页长参数仍须为 1 至 4096。
@@ -80,8 +82,8 @@ try {
 `DiskSession.set` 失败时检查 `PavoError.commitUnknown`。为真表示写入可能已落盘，客户端已关闭会话。请重开文件，按主键核对整批实际值，再决定是否重试。提交阶段出错、提交后刷新快照失败、超时或应答丢失都按此处理。旧版 [CLI](../../docs/11-hosts/03-disk-session.md) 的 `set` 存储错误缺少 `commitUnknown` 时也按结果不明处理。明确标记为 `false` 的提交前存储错误及参数或权限拒绝允许继续使用会话。
 
 ```ts
-import { DiskSession } from "./pavodb.ts";
-const db = await DiskSession.open({cli: "target/release/pavo", path: "graph.pavo"});
+import { DiskSession } from "./tools/typescript/pavodb.ts";
+const db = await DiskSession.open({cli: "target/debug/pavo", path: process.env.PAVO_DEMO!});
 try {
   for await (const page of db.pages("MATCH (v:V) RETURN v.id", {}, {pageSize: 32})) {
     console.log(page.rows);
@@ -99,19 +101,19 @@ try {
 使用配套的 [CLI](../../docs/11-hosts/03-disk-session.md)。`profileOpen: true` 在 `info()` 中保留首次完整审计的 `openAudit`。`profile()` 只执行一次，除列和行外还返回快照修订和执行统计。默认只计数。`timing: true` 增加首行、末行、总耗时及消费耗时，单位为纳秒。消费时间包含在总耗时内。空集的首末行时间为 `null`。
 
 ```ts
-import { DiskSession } from "./pavodb.ts";
-import { ProfileError } from "./disk.ts";
+import { DiskSession } from "./tools/typescript/pavodb.ts";
+import { ProfileError } from "./tools/typescript/disk.ts";
 
 const db = await DiskSession.open({
-  cli: "target/release/pavo", path: "graph.pavo", profileOpen: true, statementCache: true,
+  cli: "target/debug/pavo", path: process.env.PAVO_DEMO!, profileOpen: true, statementCache: true,
 });
 try {
   console.log((await db.info()).openAudit);
   const point = "MATCH (v:V {id:$id}) RETURN v.id";
-  await db.query(point, {id: 2});
+  console.log((await db.query(point, {id: 2})).rows); // [[2]]
   const result = await db.profile(point, {id: 1}, {timing: true});
-  console.log((await db.info()).statementCache?.hits);
-  console.log(result.revision, result.rows, result.profile.operators);
+  console.log((await db.info()).statementCache?.hits); // 1
+  console.log(result.revision, result.rows, result.profile.operators); // 0, [[1]], 计划与实耗
   let count = 0;
   for await (const page of db.pages("MATCH (v:V) RETURN v.id", {}, {pageSize: 1, onProfile: console.log})) {
     if (++count === 2) break;

@@ -1,7 +1,7 @@
 # PavoDB
 
 > **维护提示** — 当前能力、限制和运行命令变化时更新
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 **PavoDB is an experimental embedded property graph database written in Rust.** Use parameterized Cypher through Rust, the C ABI, a standalone CLI or a local HTTP or Bolt 5.4 server.
 
@@ -11,7 +11,7 @@ PavoDB 面向嵌入式图存储与独立数据库服务。当前为 **开发预�
 
 ## 一、运行一个图
 
-使用预览包时，先核对 `SHA256SUMS`。持有可信源码、完整提交和归档摘要时，可用 Python 3.11 及以上版本[离线核对归档与包内文件](docs/06-build/01-local-checks.md)。解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
+使用预览包时，从可信渠道单独取得完整提交号和归档的 SHA-256。使用对应的可信源码和 Python 3.11 及以上版本[离线核对归档与包内文件](docs/06-build/01-local-checks.md)。解压后从包内运行 `bin/pavo --version` 和 `bin/pavo :memory: -c "RETURN 42 AS answer"`。Windows 使用 `.\bin\pavo.exe`。客户端、原生库及头文件请使用同一版本。
 
 从源码构建时安装 Rust 1.98.1，在仓库根目录执行 `cargo run --locked --example cycle`。它建立一个两点环，查询长度为 1 至 3 的路径，输出 `[[1],[2],[2]]`。
 
@@ -39,7 +39,22 @@ Get-Content -LiteralPath examples/knowledge.cypher -Encoding utf8 | .\target\deb
 .\target\debug\pavo.exe --disk-query $db --profile -c 'MATCH (p:Paper {id:2}) RETURN p.name'
 ```
 
-### 3、查看快照
+### 3、复用同一条点查
+
+在上面的 Bash 终端运行 `target/debug/pavo --disk-session "$work/demo.pavo" --statement-cache`，或在 PowerShell 中运行 `.\target\debug\pavo.exe --disk-session $db --statement-cache`。在新会话逐行输入，等每行返回后再发下一行。每批结果都要用 `next` 确认。
+
+```jsonl
+{"op":"info"}
+{"op":"query","query":"MATCH (p:Paper {id:$id}) RETURN p.name","params":{"id":2}}
+{"op":"next"}
+{"op":"query","query":"MATCH (p:Paper {id:$id}) RETURN p.name","params":{"id":1}}
+{"op":"next"}
+{"op":"info"}
+```
+
+依次读到“夏季气温记录”和“城市树木调查”。最后一条的 `statementCache` 应显示 `misses` 和 `hits` 各为 1。会话只复用语法树，每次都按参数读取数据。缓存默认关闭，语句原文可能保留到淘汰或退出。更多选项见[磁盘会话](docs/11-hosts/03-disk-session.md)。完成后关闭标准输入，Bash 按 Ctrl+D，Windows 控制台按 Ctrl+Z 后回车。
+
+### 4、查看快照
 
 以下命令使用 Bash。浏览器示例需要 Python 3.9+，打开终端输出的本机地址即可浏览快照。
 
