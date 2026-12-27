@@ -8,6 +8,8 @@
 
 换机后请先看[跨系统验证与交接](02-platform-validation.md)，可在根目录用 `python3 scripts/check-platform.py` 生成验证报告。
 
+[Git 属性](../../.gitattributes)把 `Cargo.lock`、随包 C 头文件和 TypeScript 客户端固定为 LF。已有工作区可能仍保留旧换行，可用 `git ls-files --eol Cargo.lock crates/pavodb-ffi/include/pavodb.h tools/typescript` 核对。交接时优先用干净检出构建。平台与核心报告读取锁文件原始字节，知识报告和预览清单按 LF 核对。摘要不同时保留原报告，逐字节检查差异后重新验证，勿直接替换摘要。
+
 在根目录执行。推荐使用独立的 Python 虚拟环境，不继承全局站点包。测试涉及标准流的逐字节比对，若运行 `python -c "pass"` 就产生输出，先检查解释器启动配置。用于精确构造输出的[样本进程](../../tools/bench/test_limit_worker.py)使用 `-I -S`，实际运行器、计量脚本和参考库仍按各自的配置启动。
 
 首次构建需要下载 Rust 依赖。默认 `cargo build --locked` 仅构建嵌入式项目及其命令行。全工作区额外包含 C 动态库、独立服务、JSONL、知识扩展与 Relate 对照，建议独立记录两种耗时。

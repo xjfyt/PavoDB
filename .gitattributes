@@ -3,4 +3,8 @@
 *.toml text eol=lf
 *.md text eol=lf
 *.py text eol=lf
+/Cargo.lock text eol=lf
+/crates/pavodb-ffi/include/pavodb.h text eol=lf
+/tools/typescript/*.ts text eol=lf
+/tools/typescript/package.json text eol=lf
 *.png binary
