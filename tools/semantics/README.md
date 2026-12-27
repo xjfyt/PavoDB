@@ -1,7 +1,7 @@
 # 独立语义验证
 
 > **维护提示** — 固定语料版本、引擎、断言或分母变更时同步检查原始报告
-> **最后验证** — 2026-12-26
+> **最后验证** — 2026-12-27
 
 ## 一、RDF 1.1
 
@@ -47,6 +47,20 @@ python tools/semantics/shacl_extended.py --checkout "$fixtures/data-shapes" --cl
 已记录的独立对照中，Jena 有 50 项符合 W3C 预期。`path/path-sequence-002` 的两条结果中，W3C 使用三段列表 `(p1 p2 p3)`，Jena 使用嵌套列表 `((p1 p2) p3)`。`jenaPathDiagnostic` 标出结构差异，比较时保留原结构。[合成报告测试](test_shacl_reports.py)复查这项差异和 `uniqueLang-001` 的值差异，确保诊断不会把失败计为通过。
 
 退出码 1 表示存在差异、执行错误或清单不完整，上述路径差异也会触发。以 `--candidate-only` 替代 `--jena` 时只检查 W3C。退出码 2 表示仍有未支持项且没有其他差异。只有所选对照的 51 项全部匹配才返回 0。
+
+### 2、独立合成对照
+
+[合成工具](shacl_controls.py)只使用脚本内的 10 组小图及手工约定的预期，沿用上述 Python、Java 和 Jena 版本。程序对每组输入分别调用真实 CLI 和 Jena，形状与数据分开保存，预期图只交给比较器。无需 W3C 工作树，结果不并入 47 项、51 项或知识清单。
+
+```bash
+python tools/semantics/shacl_controls.py --cli target/release/pavo-knowledge --java "$JAVA_HOME/bin/java" --jena "$JENA_HOME" --report "$reports/shacl-controls.json"
+```
+
+- 3 组逆向路径区分同一节点重复引用、两个独立的同形表达式，以及两条违规共用一个路径节点。合成预期保留输入中的共享关系。
+- 4 组正向路径分别按三段平铺、左嵌套、右嵌套和反序检查。前三组到达同一 IRI 并违反字面量要求，反序没有到达值。复合路径显式开启 `complexPaths`。
+- 3 组 `uniqueLang` 分别预期 0、1、2 条违规。每个重复的语言标签报一次，预期省略具体值。没有语言标签的文字不参与计数。
+
+报告保留合成输入、预期、实际结果及路径三元组。前后核对 CLI、Java 启动程序和 Jena 库目录内各 JAR 的 SHA-256。两方各与合成预期严格比较，另以 `matchesJena` 记录相互对照。排除路径或值后的比较仅用于诊断。全部相符返回 0，完整执行且存在差异返回 1。任一方拒绝、执行错误或文件身份变化返回 2，优先于差异。单项失败仍记录另一方的观测。清单及模拟比较见[合成回归](test_shacl_controls.py)。
 
 ## 三、知识工作流与回归
 
