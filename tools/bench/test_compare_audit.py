@@ -28,6 +28,8 @@ class SparseAuditRecords(unittest.TestCase):
             ("wide-spaced", 128, dict(direct=133, wide=0)),
             ("wide", 128, dict(direct=133, wide=0, hits=63)),
             ("singleton", 262144, dict(packed=262149, wide=0)),
+            ("permuted", 128, dict(direct=133, wide=0)),
+            ("permuted", 262144, dict(packed=262149, wide=0)),
             ("rare", 524288, dict(packed=524293, wide=0)),
             ("spaced", 262144, dict(packed=262149, wide=0)),
             ("offset", 262144, dict(packed=65536, wide=196613)),
@@ -122,20 +124,21 @@ class SparseAuditPairs(unittest.TestCase):
 
 
 class SparseAuditProcesses(unittest.TestCase):
-    def invoke(self, mutate=None):
+    def invoke(self, mutate=None, shape="singleton"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         output = root / "out.json"
-        args = ["--base", "128", "--shape", "singleton", "--pairs", "2",
+        args = ["--base", "128", "--shape", shape, "--pairs", "2",
                 "--candidate-first", "--report", str(output)]
         for side in ("baseline", "candidate"):
             (root / side).write_text(side, encoding="utf-8")
             args.extend(["--" + side, str(root / side), "--" + side + "-revision", "c" * 40])
-        prepare, sample = records("singleton", 128, wide=0, direct=133)
+        prepare, sample = records(shape, 128, wide=0, direct=133)
 
         def worker(item, command, cwd):
-            exe, mode, _, _, db = command
+            exe, mode, actual, base, db = command
+            self.assertEqual((actual, base), (shape, 128))
             if mode == "prepare":
                 self.assertFalse(db.exists())
                 db.write_bytes(b"graph")
@@ -151,6 +154,16 @@ class SparseAuditProcesses(unittest.TestCase):
             code = a.main(args)
         self.assertEqual(code, int(mutate is not None))
         return args, output
+
+    def test_permuted_is_distinct_even_with_identical_adjacency_paths(self):
+        _, output = self.invoke(shape="permuted")
+        result = json.loads(output.read_bytes())
+        self.assertEqual(result["shape"], "permuted")
+        for base in a.BASES:
+            self.assertEqual(a.paths("permuted", base), a.paths("singleton", base))
+        sample = dict(result["runs"][0]["payload"], shape="singleton")
+        with self.assertRaises(Failure):
+            a.validate(sample, "permuted", 128, "sample", result["prepare"]["payload"])
 
     def test_keeps_input_identity_and_never_replaces_a_report(self):
         args, output = self.invoke()

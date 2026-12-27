@@ -98,6 +98,11 @@ fn run(prepare: bool, spec: Spec, path: &Path) -> Result<Value> {
         });
         let split = spec.base / 4;
         for i in [0, 1, spec.base / 8, split - 1, split, n - 1] {
+            // Edge identities alone cannot tell permuted from singleton.
+            let (id, expected) = spec.node(i);
+            if r.get(RecordKind::Node, id, &Budget::default())? != Some(expected) {
+                return Err("wrong fixture node".into());
+            }
             let (id, expected) = spec.row(i);
             if r.get(RecordKind::Edge, id, &Budget::default())? != Some(expected) {
                 return Err("wrong fixture shape".into());
@@ -115,7 +120,7 @@ fn run(prepare: bool, spec: Spec, path: &Path) -> Result<Value> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "expected prepare|sample singleton|rare|spaced|offset|wide|wide-singleton|wide-spaced BASE FILE";
+    let usage = "expected prepare|sample singleton|permuted|rare|spaced|offset|wide|wide-singleton|wide-spaced BASE FILE";
     let prepare = match args.next().as_deref().and_then(|s| s.to_str()) {
         Some("prepare") => true,
         Some("sample") => false,
@@ -133,6 +138,39 @@ fn main() -> Result<()> {
     }
     println!("{}", run(prepare, Spec { shape, base }, Path::new(&path))?);
     Ok(())
+}
+
+#[test]
+fn permuted_changes_only_the_primary_key_order_in_the_prefix() {
+    for base in [128, 262_144, 524_288] {
+        let spec = Spec {
+            shape: Shape::Permuted,
+            base,
+        };
+        let original = Spec {
+            shape: Shape::Singleton,
+            base,
+        };
+        assert_eq!(spec.primary_key(0), 1);
+        assert!(spec.primary_key(1) > spec.primary_key(2));
+        let mut seen = vec![false; base as usize];
+        for i in 0..base {
+            let key = spec.primary_key(i);
+            assert!((1..=base).contains(&key));
+            assert!(!std::mem::replace(&mut seen[(key - 1) as usize], true));
+            assert_eq!(spec.edge(i), original.edge(i));
+        }
+        for i in [0, 1, 2, base / 2, base - 1] {
+            let (id, row) = spec.node(i);
+            assert_eq!(id, i + 1);
+            assert_eq!(row["_id"], id);
+            assert_eq!(row["id"], spec.primary_key(i));
+        }
+        for i in base..spec.count() {
+            assert_eq!(spec.node(i), original.node(i));
+            assert_eq!(spec.edge(i), original.edge(i));
+        }
+    }
 }
 
 #[test]

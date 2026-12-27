@@ -200,7 +200,56 @@ impl Packed {
     }
 }
 
+// A single read cursor can cover nodes inserted in primary-key order.
+// Compare the actual encoded key, not the logical order of its components.
+// A different insertion order is valid: retry that key and all later keys
+// by exact lookup. Never infer that a node is absent from cursor position.
+enum Primary<'a> {
+    Start,
+    Scan(redb::Cursor<'a, &'static [u8], u64>, u64),
+    Direct,
+}
+
+impl<'a> Primary<'a> {
+    fn get(
+        &mut self,
+        table: &'a ReadOnlyTable<&'static [u8], u64>,
+        key: &[u8],
+        budget: &Budget,
+    ) -> Result<Option<u64>> {
+        if matches!(self, Self::Start) {
+            // An unbounded start avoids copying a possibly large first key.
+            *self = Self::Scan(
+                table
+                    .lower_bound(std::ops::Bound::<&[u8]>::Unbounded)
+                    .map_err(storage)?,
+                table.len().map_err(storage)?,
+            );
+            budget.check()?;
+        }
+        if let Self::Scan(cursor, remaining) = self {
+            if let Some((actual, id)) = cursor.next().map_err(storage)?
+                && actual.value() == key
+            {
+                let id = id.value();
+                // The entry count was checked on open. Release the cursor
+                // after the final node, before the edge pass.
+                if *remaining <= 1 {
+                    *self = Self::Direct;
+                } else {
+                    *remaining -= 1;
+                }
+                return Ok(Some(id));
+            }
+            *self = Self::Direct;
+            budget.check()?;
+        }
+        Ok(table.get(key).map_err(storage)?.map(|v| v.value()))
+    }
+}
+
 pub(crate) struct Audit<'a> {
+    primary: Primary<'a>,
     tables: &'a Tables,
     graph: &'a Graph,
     budget: &'a Budget,
@@ -225,6 +274,7 @@ impl<'a> Audit<'a> {
             graph,
             budget,
             counts,
+            primary: Primary::Direct,
             dense: None,
             packed: None,
             edges: Vec::new(),
@@ -241,6 +291,9 @@ impl<'a> Audit<'a> {
         span: Option<&RangeInclusive<u64>>,
     ) -> Self {
         let limit = rows.min(REBUILD_ROWS);
+        if limit != 0 {
+            self.primary = Primary::Start;
+        }
         self.dense = span.and_then(|s| Dense::new(s, edge_count, self.graph.next_id(), limit));
         if self.dense.is_none() && limit != 0 && edge_count >= limit as u64 {
             self.limit = limit;
@@ -278,14 +331,7 @@ impl<'a> Audit<'a> {
             .as_ref()
             .ok_or_else(inconsistent)?;
         let key = primary_key(label, &row[pk], self.budget)?;
-        if self
-            .tables
-            .primary
-            .get(key.as_slice())
-            .map_err(storage)?
-            .map(|v| v.value())
-            != Some(id)
-        {
+        if self.primary.get(&self.tables.primary, &key, self.budget)? != Some(id) {
             return Err(storage(format!("primary index disagrees with node {id}")));
         }
         if let Some(properties) = &self.tables.properties {

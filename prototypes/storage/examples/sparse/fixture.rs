@@ -9,6 +9,7 @@ const MAX_NODE: u64 = (1 << 22) - 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     Singleton,
+    Permuted,
     Rare,
     Spaced,
     Offset,
@@ -18,8 +19,9 @@ pub enum Shape {
 }
 
 impl Shape {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Singleton,
+        Self::Permuted,
         Self::Rare,
         Self::Spaced,
         Self::Offset,
@@ -31,6 +33,7 @@ impl Shape {
     pub fn name(self) -> &'static str {
         match self {
             Self::Singleton => "singleton",
+            Self::Permuted => "permuted",
             Self::Rare => "rare",
             Self::Spaced => "spaced",
             Self::Offset => "offset",
@@ -62,9 +65,22 @@ impl Spec {
         }
     }
 
+    pub(super) fn primary_key(self, i: u64) -> u64 {
+        if self.shape == Shape::Permuted && i < self.base {
+            // Odd multiplication permutes residues modulo every allowed
+            // power of two. Key 1 stays first, but key 2 is never second.
+            1 + ((i * 413_911) & (self.base - 1))
+        } else {
+            self.node_id(i)
+        }
+    }
+
     pub fn node(self, i: u64) -> (u64, Value) {
         let id = self.node_id(i);
-        (id, json!({"_id":id, "_label":"V", "id":id}))
+        (
+            id,
+            json!({"_id":id, "_label":"V", "id":self.primary_key(i)}),
+        )
     }
 
     pub fn edge(self, i: u64) -> (u64, u64, u64) {
@@ -83,7 +99,9 @@ impl Spec {
             normal(i)
         };
         let (a, b) = match self.shape {
-            Shape::Singleton | Shape::WideSingleton => (i, (i + 1) % self.count()),
+            Shape::Singleton | Shape::Permuted | Shape::WideSingleton => {
+                (i, (i + 1) % self.count())
+            }
             Shape::WideSpaced => {
                 // Eight uses per active endpoint per full batch. Even the
                 // five-edge tail repeats both endpoints in each direction.

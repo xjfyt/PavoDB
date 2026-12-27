@@ -90,6 +90,94 @@ fn bill(
     )
 }
 
+fn primary_walk_fixture(shuffle: bool) -> Result<Fixture> {
+    let f = Fixture::new();
+    let mut tx = Store::create_new(&f.0)?.begin()?;
+    let g = tx.graph();
+    for (name, ty) in [("N", "INT64"), ("字", "STRING")] {
+        let schema = json!({
+            "name":name, "primary_key":"key", "endpoints":[],
+            "fields":[{"name":"key","ty":ty}]
+        });
+        g.create_table(serde_json::from_value(schema).unwrap(), false)?;
+    }
+    // Nonnegative keys come first in the signed integer's byte encoding.
+    // Keep node IDs and the first two live keys identical in both orders.
+    let mut rows = [
+        ("N", json!(0)),
+        ("N", json!(1)),
+        ("N", json!(2)),
+        ("N", json!(i64::MAX)),
+        ("N", json!(i64::MIN)),
+        ("N", json!(-1)),
+        ("字", json!("")),
+        ("字", json!("a\0b")),
+        ("字", json!("雪")),
+    ];
+    if shuffle {
+        rows.swap(3, 7);
+    }
+    for (label, key) in rows {
+        g.insert_node_id(label, Props::from_iter([("key".into(), key)]))?;
+    }
+    g.delete(2, false)?;
+    tx.commit()?;
+    Ok(f)
+}
+
+#[test]
+fn primary_walk_matches_point_lookups_across_labels_and_deletions() -> Result<()> {
+    for shuffle in [false, true] {
+        let f = primary_walk_fixture(shuffle)?;
+        let r = RecordReader::open(&f.0)?;
+        let (ok, steps, bytes) = bill(&r, uncached, 32, 4096);
+        ok?;
+        assert_eq!(steps, 8);
+        for (s, n) in [(steps, bytes), (steps - 1, bytes), (steps, bytes - 1)] {
+            let direct = bill(&r, uncached, s, n);
+            assert_eq!(bill(&r, RecordReader::verify_indexes, s, n), direct);
+            assert_eq!(bill(&r, profiled, s, n), direct);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn primary_walk_rejects_duplicate_and_replaced_keys_with_unchanged_ids() -> Result<()> {
+    // Preserve node and index counts, raw lengths, and physical IDs. Even if
+    // the cursor finds the right node ID, it must also match the entire key.
+    for (shuffle, id, key) in [
+        (false, 3, json!(0)),
+        (false, 9, json!("金")),
+        (true, 9, json!("金")),
+    ] {
+        let f = primary_walk_fixture(shuffle)?;
+        {
+            let db = disk::open_maintenance(&f.0)?;
+            let tx = db.begin_write().map_err(storage)?;
+            {
+                let mut nodes = tx.open_table(records::NODES).map_err(storage)?;
+                let raw = nodes.get(id).map_err(storage)?.unwrap().value().to_vec();
+                let mut row: Value = serde_json::from_slice(&raw).unwrap();
+                row["key"] = key;
+                let changed = serde_json::to_vec(&row).unwrap();
+                assert_eq!(changed.len(), raw.len());
+                nodes.insert(id, changed.as_slice()).map_err(storage)?;
+            }
+            tx.commit().map_err(storage)?;
+        }
+        let r = RecordReader::open(&f.0)?;
+        let direct = bill(&r, uncached, 32, 4096);
+        assert_eq!(
+            direct.0,
+            Err(storage(format!("primary index disagrees with node {id}")))
+        );
+        assert_eq!(bill(&r, RecordReader::verify_indexes, 32, 4096), direct);
+        assert_eq!(bill(&r, profiled, 32, 4096), direct);
+    }
+    Ok(())
+}
+
 #[test]
 fn index_audit_matches_every_uncached_work_and_byte_boundary() -> Result<()> {
     let f = fixture()?;

@@ -15,7 +15,7 @@ from compare_sessions import SIDES, schedule
 from profile_sessions import measured, natural
 from workload_report import exact
 
-SHAPES = ("singleton", "rare", "spaced", "offset", "wide", "wide-singleton", "wide-spaced")
+SHAPES = ("singleton", "permuted", "rare", "spaced", "offset", "wide", "wide-singleton", "wide-spaced")
 BASES = (128, 262144, 524288)
 CLOCKS = ("open", "audit", "nodePass", "edgePass", "finish")
 
